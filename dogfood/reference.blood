@@ -3,7 +3,8 @@ namespace axiom.dogfood.reference
 // Dogfood subject B: independent Reference implementation of the ax-json-1 canonical
 // serializer. Shares only the parsed+reversed Value with the production subject; the
 // escaping, integer formatting, recursive traversal and byte-order key sort are written
-// separately so drift in production canonical_json shows up as a compare violation.
+// separately so drift in production canonical_json shows up as a compare discrepancy
+// (needs_decision without an active rule).
 
 priv fn ref_less_bytes(a: str, b: str) -> bool {
     let n = if a.len() < b.len() { a.len() } else { b.len() }

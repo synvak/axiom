@@ -34,6 +34,21 @@ priv fn dogfood_top_int(raw: str, key: str) -> i64 {
     }
 }
 
+priv fn dogfood_top_bool(raw: str, key: str) -> bool {
+    let parsed = try {
+        parse_strict_json(raw)?
+    } catch {
+        ParseError { .. } => return false
+    }
+    match parsed {
+        .Object(entries) => match obj_field(entries, key) {
+            .Some(.Bool(b)) => b
+            _ => false
+        }
+        _ => false
+    }
+}
+
 priv fn dogfood_counts_int(raw: str, key: str) -> i64 {
     let parsed = try {
         parse_strict_json(raw)?
@@ -60,16 +75,28 @@ test "dogfood_golden_corpus_records_inspects_and_replays_fixture_evidence" {
         for fixture in fixtures {
             let expected = if fixture == "errores" { EXIT_INCONCLUSIVE } else { EXIT_NEEDS_DECISION }
             let expected_status = if fixture == "errores" { "inconclusive" } else { "needs_decision" }
+            let expected_planned = if fixture == "errores" { 3 } else { 2 }
+            let expected_ok = if fixture == "errores" { 0 } else { 1 }
+            let expected_inconclusive = if fixture == "errores" { 2 } else { 0 }
+            let expected_attempts = if fixture == "descuentos" { 12 } else { 18 }
             let cmp = dispatch_cli([
                 "compare", "--recorded", "tests/fixtures/${fixture}.json",
                 "--store", store.clone(), "--fixture-demo", "--format", "json",
             ])
             assert cmp.exit_code == expected
+            assert cmp.stderr.is_empty()
             let run_id = dogfood_top_str(cmp.stdout, "run_id")
             let ev_id = dogfood_top_str(cmp.stdout, "evidence_id")
             assert run_id.starts_with("run_")
             assert ev_id.starts_with("ev_")
             assert dogfood_top_str(cmp.stdout, "status") == expected_status
+            assert dogfood_top_int(cmp.stdout, "attempts") == expected_attempts
+            assert dogfood_counts_int(cmp.stdout, "planned") == expected_planned
+            assert dogfood_counts_int(cmp.stdout, "ok") == expected_ok
+            assert dogfood_counts_int(cmp.stdout, "needs_decision") == 1
+            assert dogfood_counts_int(cmp.stdout, "inconclusive") == expected_inconclusive
+            assert dogfood_counts_int(cmp.stdout, "violation") == 0
+            assert dogfood_counts_int(cmp.stdout, "skipped") == 0
 
             let ins = dispatch_cli([
                 "inspect", "--store", store.clone(), "--run", run_id.clone(),
@@ -78,19 +105,27 @@ test "dogfood_golden_corpus_records_inspects_and_replays_fixture_evidence" {
             assert ins.exit_code == EXIT_OK
             assert dogfood_top_str(ins.stdout, "format") == "inspect/1"
             assert dogfood_top_str(ins.stdout, "mode") == "compare"
+            assert dogfood_top_str(ins.stdout, "source") == "fixture"
             assert dogfood_top_str(ins.stdout, "run_id") == run_id
             assert dogfood_top_str(ins.stdout, "evidence_id") == ev_id
-            assert dogfood_top_int(ins.stdout, "bytes_verified") == -1
-            assert ins.stdout.contains("\"bytes_verified\":true")
-            assert dogfood_top_int(ins.stdout, "planned") == dogfood_counts_int(cmp.stdout, "planned")
+            assert dogfood_top_bool(ins.stdout, "bytes_verified")
+            assert dogfood_top_int(ins.stdout, "planned") == expected_planned
+            assert dogfood_top_int(ins.stdout, "cases") == expected_planned
+            assert dogfood_top_int(ins.stdout, "attempts") == expected_attempts
 
             let rep = dispatch_cli([
                 "replay", "--store", store.clone(), "--run", run_id,
                 "--fixture-demo", "--format", "json",
             ])
             assert rep.exit_code == expected
+            assert rep.stderr.is_empty()
             assert dogfood_top_str(rep.stdout, "status") == expected_status
-            assert dogfood_counts_int(rep.stdout, "planned") == dogfood_counts_int(cmp.stdout, "planned")
+            assert dogfood_top_int(rep.stdout, "attempts") == expected_attempts
+            assert dogfood_counts_int(rep.stdout, "planned") == expected_planned
+            assert dogfood_counts_int(rep.stdout, "ok") == expected_ok
+            assert dogfood_counts_int(rep.stdout, "needs_decision") == 1
+            assert dogfood_counts_int(rep.stdout, "inconclusive") == expected_inconclusive
+            assert dogfood_counts_int(rep.stdout, "violation") == 0
             assert dogfood_counts_int(rep.stdout, "skipped") == 0
         }
         let _ = try std.sys.Fs.remove_tree(store)
@@ -99,8 +134,10 @@ test "dogfood_golden_corpus_records_inspects_and_replays_fixture_evidence" {
 
 test "dogfood_canon_reference_matches_production_canonical_json" {
     provide { std.os.Libc, std.sys.Host } {
+        let catalog = "target/test_dogfood_canon_catalog.json"
+        let _ = try std.sys.Fs.remove(catalog)
         std.sys.write_text(
-            "target/dogfood_canon_catalog.json",
+            catalog,
             "{\"subjects\":[{\"id\":\"canon_ref\",\"path\":\"target/subjects/dogfood_canon_reference\"},{\"id\":\"canon_cur\",\"path\":\"target/subjects/dogfood_canon_current\"}]}",
         )?
         let store = "target/test_dogfood_canon_store"
@@ -108,7 +145,7 @@ test "dogfood_canon_reference_matches_production_canonical_json" {
         let cmp = dispatch_cli([
             "compare", "--old", "canon_ref", "--new", "canon_cur",
             "--schema", "tests/fixtures/dogfood_canon_schema.json",
-            "--catalog", "target/dogfood_canon_catalog.json",
+            "--catalog", catalog.clone(),
             "--cases", "60", "--seed", "42",
             "--store", store.clone(), "--fixture-demo", "--format", "json",
         ])
@@ -134,7 +171,7 @@ test "dogfood_canon_reference_matches_production_canonical_json" {
         assert ins.exit_code == EXIT_OK
         assert dogfood_top_str(ins.stdout, "mode") == "compare"
         assert dogfood_top_str(ins.stdout, "evidence_id") == ev_id
-        assert ins.stdout.contains("\"bytes_verified\":true")
+        assert dogfood_top_bool(ins.stdout, "bytes_verified")
         assert dogfood_top_int(ins.stdout, "planned") == 60
         assert dogfood_top_int(ins.stdout, "cases") == 60
         assert dogfood_top_int(ins.stdout, "attempts") == 360
@@ -149,5 +186,6 @@ test "dogfood_canon_reference_matches_production_canonical_json" {
         assert dogfood_counts_int(rep.stdout, "ok") == 60
         assert dogfood_counts_int(rep.stdout, "violation") == 0
         let _ = try std.sys.Fs.remove_tree(store)
+        let _ = try std.sys.Fs.remove(catalog)
     }
 }

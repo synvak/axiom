@@ -30,7 +30,7 @@
   "external_gates": [
     "External blind adversarial review on 3e72c80: APTO (0C/0H/0M/0L)",
     "External blind adversarial review on d3caf83: APTO (0C/0H/0M/1L REV5-B01 non-blocking)",
-    "PR #1 CI green; ready to merge to main"
+    "PR #1 CI green and merged into main as 35af454"
   ],
   "next_action": "Cerrar/revisar PR de dogfooding (feat/dogfood-differential) con CI verde; mantener 0.2.0 en revisión y REV5-B01 como mejora futura no bloqueante. Leer docs/HANDOFF.md."
 }

@@ -4,8 +4,13 @@
   "properties": {
     "z_id": {
       "type": "integer",
-      "minimum": -1000000,
-      "maximum": 1000000
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "z_zero": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 0
     },
     "a_text": {
       "type": "string",
@@ -14,6 +19,8 @@
         "quote\"back\\slash",
         "line\nbreak",
         "tab\tctrl\u0001",
+        "nul\u0000byte",
+        "us\u001funit",
         "del\u007f-c1\u0085",
         "uni-ñ-λ-😀"
       ]
@@ -23,22 +30,50 @@
     },
     "n_items": {
       "type": "array",
-      "minItems": 1,
-      "maxItems": 3,
+      "minItems": 0,
+      "maxItems": 4,
       "items": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "z": {
+          "Z": {
             "type": "boolean"
           },
           "a": {
             "type": "null"
+          },
+          "a0": {
+            "type": "null"
+          },
+          "k\"\\\u0001": {
+            "type": "null"
+          },
+          "ñ": {
+            "type": "null"
           }
         },
-        "required": ["a", "z"]
+        "required": [
+          "Z",
+          "a",
+          "a0",
+          "k\"\\\u0001",
+          "ñ"
+        ]
       }
+    },
+    "empty_obj": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {},
+      "required": []
     }
   },
-  "required": ["z_id", "a_text", "m_flag", "n_items"]
+  "required": [
+    "z_id",
+    "z_zero",
+    "a_text",
+    "m_flag",
+    "n_items",
+    "empty_obj"
+  ]
 }
