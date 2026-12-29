@@ -87,13 +87,14 @@ priv fn verify_subject_live(
     suite: RegressionSuite,
     cat: TrustedCatalog,
     subject_id: str,
-) -> ComparisonResult needs { std.sys.Process } fails { VerifyError } {
+) -> ComparisonResult needs { std.sys.Fs, std.sys.Process } fails { VerifyError } {
     if suite.cases.is_empty() {
         fail VerifyError { message: "regression suite has no applicable rules (empty suite rejected)" }
     }
     if catalog_lookup(cat, subject_id).is_none() {
         fail VerifyError { message: "subject '$subject_id' is not registered in trusted catalog" }
     }
+    let pinned_cat = pin_catalog_identities(cat)
 
     let rs = RuleScope {
         scope: suite.scope.clone()
@@ -113,7 +114,7 @@ priv fn verify_subject_live(
     for c in suite.cases {
         let attempts: Vec<Attempt> = []
         for _ in 0..3 {
-            attempts.push(observe_subject_process(cat, subject_id, c.input, mut budget))
+            attempts.push(observe_subject_process(pinned_cat, subject_id, c.input, mut budget))
         }
         let rc = RecordedCase {
             id: c.rule_id.clone()

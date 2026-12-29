@@ -207,11 +207,58 @@ priv fn parse_spec_node(v: Value, path: str, is_root: bool, depth: u64) -> Domai
     }
 }
 
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_JSON_NODES + 1 || b > MAX_JSON_NODES + 1 {
+        return MAX_JSON_NODES + 1
+    }
+    let s = a + b
+    if s > MAX_JSON_NODES + 1 { MAX_JSON_NODES + 1 } else { s }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    let limit = MAX_JSON_NODES + 1
+    if a > limit || b > limit {
+        return limit
+    }
+    if a > limit / b {
+        return limit
+    }
+    a * b
+}
+
+priv fn max_nodes_for_spec(spec: DomainSpec) -> u64 {
+    match spec {
+        .Null => 1
+        .Bool => 1
+        .Int { .. } => 1
+        .StrEnum { .. } => 1
+        .Array { item, max_items, .. } => {
+            let child_max = max_nodes_for_spec(item.get())
+            sat_add_u64(1, sat_mul_u64(max_items, child_max))
+        }
+        .Object { props } => {
+            let total: u64 = 1
+            for p in props {
+                total = sat_add_u64(total, max_nodes_for_spec(p.spec))
+            }
+            total
+        }
+    }
+}
+
 priv fn parse_domain_spec(raw: str) -> DomainSpec fails { DomainError } {
     let v = try { parse_strict_json(raw)? } catch {
         ParseError { message, .. } => fail dom_err("", "invalid JSON schema: $message")
     }
-    parse_spec_node(v, "", true, 0)?
+    let spec = parse_spec_node(v, "", true, 0)?
+    // A04: Saturating structural upper bound prevents exponential memory blowup during generation
+    if max_nodes_for_spec(spec) > MAX_JSON_NODES {
+        fail dom_err("", "domain worst-case generated node count exceeds MAX_JSON_NODES (65536)")
+    }
+    spec
 }
 
 @derive(Copy)

@@ -61,3 +61,24 @@ test "e014_json_followed_by_trailing_text_is_protocol_error" {
         assert res == Attempt.Err(.InvalidJson)
     }
 }
+
+test "a01_and_a05_binary_digest_mismatch_blocked_and_global_budget_cap_enforced" {
+    provide { std.sys.Host } {
+        // A01: Mismatched expected_digest refuses to execute binary -> SpawnError
+        let tampered_cat = TrustedCatalog {
+            subjects: [TrustedSubject {
+                id: "inv_dedup"
+                binary_path: "target/subjects/inv_dedup"
+                expected_digest: .Some("stat:999:999:999")
+            }]
+        }
+        let budget = budget_new(5, 2000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let blocked = observe_subject_process(tampered_cat, "inv_dedup", inp, mut budget)
+        assert blocked == Attempt.Err(.SpawnError)
+
+        // A05: Budget never exceeds MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS
+        let capped = budget_new(600000, 2000)
+        assert capped.max_attempts == MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS
+    }
+}

@@ -29,16 +29,21 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
                     for it in items {
                         match it {
                             .Object(se) => {
-                                check_allowed_keys(se, ["id", "path"], "catalog subject")?
+                                check_allowed_keys(se, ["id", "path", "digest"], "catalog subject")?
                                 let sid = expect_id_field(se, "id")?
                                 let spath = expect_str_field(se, "path")?
                                 if spath.is_empty() {
                                     fail rec_err("catalog subject '$sid' has empty path")
                                 }
+                                let sdig: Option<str> = match obj_field(se, "digest") {
+                                    .Some(.Str(d)) => .Some(d)
+                                    .Some(_) => fail rec_err("catalog subject '$sid' digest must be a string")
+                                    .None => .None
+                                }
                                 if !seen.insert(sid.clone()) {
                                     fail rec_err("duplicate catalog subject '$sid'")
                                 }
-                                out.push(TrustedSubject { id: move sid, binary_path: move spath })
+                                out.push(TrustedSubject { id: move sid, binary_path: move spath, expected_digest: move sdig })
                             }
                             _ => fail rec_err("catalog subject entry must be an object")
                         }
@@ -115,7 +120,7 @@ priv fn observe_case_live_recorded(
     case_id: str,
     input: Value,
     mut budget: Budget,
-) -> LiveObservedCase needs { std.sys.Process } {
+) -> LiveObservedCase needs { std.sys.Fs, std.sys.Process } {
     let series: Vec<SubjectSeries> = []
     for sid in subject_ids {
         let attempts: Vec<Attempt> = []
@@ -142,7 +147,7 @@ priv fn observe_case_live(
     case_id: str,
     input: Value,
     mut budget: Budget,
-) -> CaseOutcome needs { std.sys.Process } {
+) -> CaseOutcome needs { std.sys.Fs, std.sys.Process } {
     observe_case_live_recorded(cat, subject_ids, case_id, input, mut budget).outcome
 }
 
@@ -152,7 +157,8 @@ priv fn run_live_campaign_with_evidence(
     subject_ids: [str],
     num_cases: u64,
     seed: u64,
-) -> LiveCampaignOutput needs { std.sys.Process } {
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process } {
+    let pinned_cat = pin_catalog_identities(cat)
     let essential_cap = num_cases * subject_ids.len() * 3
     let essential_budget = budget_new(essential_cap, 2000)
     let shrink_budget = budget_new(36, 2000)
@@ -162,14 +168,14 @@ priv fn run_live_campaign_with_evidence(
     for idx in 0..num_cases {
         let cid = "case_$idx"
         let input = generate_case_value(spec, seed, idx)
-        let obs = observe_case_live_recorded(cat, subject_ids, cid, input, mut essential_budget)
+        let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget)
         let outcome = obs.outcome
         let rec_case = obs.recorded
 
         if outcome.category == .NeedsDecision {
             if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
                 let shrunk = shrink_case_events(spec, outcome.input, sig, 6) { cand =>
-                    observe_case_live(cat, subject_ids, cid, cand, mut shrink_budget)
+                    observe_case_live(pinned_cat, subject_ids, cid, cand, mut shrink_budget)
                 }
                 if shrunk.accepted_steps > 0 {
                     if shrunk.reduced_outcome is .Some(red_out) {
@@ -205,6 +211,6 @@ priv fn run_live_campaign(
     subject_ids: [str],
     num_cases: u64,
     seed: u64,
-) -> ComparisonResult needs { std.sys.Process } {
+) -> ComparisonResult needs { std.sys.Fs, std.sys.Process } {
     run_live_campaign_with_evidence(spec, cat, subject_ids, num_cases, seed).comparison
 }

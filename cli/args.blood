@@ -131,9 +131,8 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() {
             return rejected("generation or live-subject flags cannot be combined with '--recorded'")
         }
-        let raw = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => return rejected("cannot read recording file")
-            std.Malformed { .. } => return rejected("recording file is not valid UTF-8")
+        let raw = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
+            StoreError { message, .. } => return rejected("cannot read recording file: $message")
         }
         let rec = try { parse_recording(raw)? } catch {
             RecordingError { message } => return rejected("invalid recording: $message")
@@ -185,17 +184,15 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         return rejected("live compare requires '--catalog <path>' (ADR-011 trusted catalog)")
     }
 
-    let schema_raw = try { std.sys.Fs.read_text(sp)? } catch {
-        std.sys.IoError { .. } => return rejected("cannot read schema file")
-        std.Malformed { .. } => return rejected("schema file is not valid UTF-8")
+    let schema_raw = try { read_text_bounded(sp, MAX_JSON_BYTES)? } catch {
+        StoreError { message, .. } => return rejected("cannot read schema file: $message")
     }
     let spec = try { parse_domain_spec(schema_raw)? } catch {
         DomainError { path, message } => return rejected("invalid domain schema at '$path': $message")
     }
 
-    let cat_raw = try { std.sys.Fs.read_text(cp)? } catch {
-        std.sys.IoError { .. } => return rejected("cannot read catalog file")
-        std.Malformed { .. } => return rejected("catalog file is not valid UTF-8")
+    let cat_raw = try { read_text_bounded(cp, MAX_JSON_BYTES)? } catch {
+        StoreError { message, .. } => return rejected("cannot read catalog file: $message")
     }
     let cat = try { parse_trusted_catalog(cat_raw)? } catch {
         RecordingError { message } => return rejected("invalid catalog: $message")
@@ -209,6 +206,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     let num_cases = cases_opt ?? 100
+    if num_cases * 6 > MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS {
+        return rejected("requested campaign exceeds global essential budget cap ($MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS attempts)")
+    }
     let seed = seed_opt ?? 42
     let live = run_live_campaign_with_evidence(spec, cat, [old_id, new_id], num_cases, seed)
     let final_comp = if store_opt is .Some(sdir) {
@@ -289,9 +289,8 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         if store_root.is_some() || run_id_opt.is_some() {
             return rejected("'--recorded' cannot be combined with '--store' or '--run'")
         }
-        let raw = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => return rejected("cannot read recording file")
-            std.Malformed { .. } => return rejected("recording file is not valid UTF-8")
+        let raw = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
+            StoreError { message, .. } => return rejected("cannot read recording file: $message")
         }
         let rep = try { replay_from_raw("replay_file", raw)? } catch {
             RecordingError { message } => return rejected("invalid recording: $message")
@@ -383,9 +382,8 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
     let rs = RuleScope { scope: sc.clone(), domain: dom.clone(), policy: PROFILE_VALUE }
     let suite = project_regression_suite(log, rs)
 
-    let cat_raw = try { std.sys.Fs.read_text(cp)? } catch {
-        std.sys.IoError { .. } => return rejected("cannot read catalog file")
-        std.Malformed { .. } => return rejected("catalog file is not valid UTF-8")
+    let cat_raw = try { read_text_bounded(cp, MAX_JSON_BYTES)? } catch {
+        StoreError { message, .. } => return rejected("cannot read catalog file: $message")
     }
     let cat = try { parse_trusted_catalog(cat_raw)? } catch {
         RecordingError { message } => return rejected("invalid catalog: $message")

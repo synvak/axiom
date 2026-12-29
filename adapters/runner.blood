@@ -1,9 +1,13 @@
 namespace axiom
 
+pub const MAX_STDERR_BYTES: u64 = 65536
+pub const MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS: u64 = 6000
+
 @derive(Eq)
 pub struct TrustedSubject {
     pub id: str
     pub binary_path: str
+    pub expected_digest: Option<str> = .None
 }
 
 @derive(Eq)
@@ -20,8 +24,13 @@ pub struct Budget {
 }
 
 priv fn budget_new(max_attempts: u64, attempt_timeout_ms: u64) -> Budget {
-    Budget {
+    let capped = if max_attempts > MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS {
+        MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS
+    } else {
         max_attempts
+    }
+    Budget {
+        max_attempts: capped
         used_attempts: 0
         rejected_attempts: 0
         attempt_timeout_ms
@@ -37,13 +46,44 @@ priv fn budget_reserve(mut b: Budget) -> bool {
     true
 }
 
-priv fn catalog_lookup(cat: TrustedCatalog, subject_id: str) -> Option<str> {
+priv fn catalog_lookup_subject(cat: TrustedCatalog, subject_id: str) -> Option<TrustedSubject> {
     for s in cat.subjects {
         if s.id == subject_id {
-            return .Some(s.binary_path.clone())
+            return .Some(s.clone())
         }
     }
     .None
+}
+
+priv fn catalog_lookup(cat: TrustedCatalog, subject_id: str) -> Option<str> {
+    match catalog_lookup_subject(cat, subject_id) {
+        .Some(s) => .Some(s.binary_path)
+        .None => .None
+    }
+}
+
+priv fn compute_binary_identity(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    .Some("stat:${st.len}:${st.inode}:${st.modified.ns}")
+}
+
+priv fn pin_catalog_identities(cat: TrustedCatalog) -> TrustedCatalog needs { std.sys.Fs } {
+    let pinned: Vec<TrustedSubject> = []
+    for s in cat.subjects {
+        let dig: Option<str> = match s.expected_digest {
+            .Some(d) => .Some(d.clone())
+            .None => compute_binary_identity(s.binary_path)
+        }
+        pinned.push(TrustedSubject {
+            id: s.id.clone()
+            binary_path: s.binary_path.clone()
+            expected_digest: move dig
+        })
+    }
+    TrustedCatalog { subjects: move pinned }
 }
 
 priv fn observe_subject_process(
@@ -51,23 +91,52 @@ priv fn observe_subject_process(
     subject_id: str,
     input: Value,
     mut budget: Budget,
-) -> Attempt needs { std.sys.Process } {
+) -> Attempt needs { std.sys.Fs, std.sys.Process } {
     if !budget_reserve(mut budget) {
         return Attempt.Err(.Cancelled)
     }
-    let .Some(bin_path) = catalog_lookup(cat, subject_id) else {
+    let .Some(subj) = catalog_lookup_subject(cat, subject_id) else {
         return Attempt.Err(.SpawnError)
+    }
+
+    // A01: Verify binary identity before spawning so a modified artifact is never executed
+    if subj.expected_digest is .Some(expected_id) {
+        let actual_id = compute_binary_identity(subj.binary_path)
+        if actual_id != .Some(expected_id) {
+            return Attempt.Err(.SpawnError)
+        }
+    }
+
+    let resolved_bin = match try std.sys.Fs.resolve(subj.binary_path) {
+        .Ok(p) => p
+        .Err(_) => subj.binary_path.clone()
+    }
+
+    // A02: Isolate each attempt in a clean temporary working directory
+    let (seed_pid, seed_seq) = std.sys.Fs.temp_seed(subject_id)
+    let work_dir = "/tmp/axiom_attempt_${seed_pid}_${seed_seq}_${budget.used_attempts}"
+    let has_work_dir = try {
+        std.sys.Fs.make_dir_all(work_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
     }
 
     let payload = "${canonical_json(input)}\n"
     let payload_bytes = std.bytes.of_str(payload)
 
-    let cmd = std.sys.command(bin_path)
+    let cmd = std.sys.command(resolved_bin)
     cmd.env = .Some([])
+    if has_work_dir {
+        cmd.cwd = work_dir.clone()
+    }
     std.sys.timeout(mut cmd, budget.attempt_timeout_ms * 1000000)
 
     let child = try { std.sys.spawn_stdin(cmd)? } catch {
         std.sys.IoError { kind, .. } => {
+            if has_work_dir {
+                let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+            }
             if kind == .TimedOut {
                 return Attempt.Err(.Timeout)
             }
@@ -84,6 +153,9 @@ priv fn observe_subject_process(
 
     if write_err is .Some(kind) {
         std.sys.PipeChild.abort(move child)
+        if has_work_dir {
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
         if kind == .TimedOut {
             return Attempt.Err(.Timeout)
         }
@@ -92,11 +164,18 @@ priv fn observe_subject_process(
 
     let out = try { std.sys.PipeChild.close(move child)? } catch {
         std.sys.IoError { kind, .. } => {
+            if has_work_dir {
+                let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+            }
             if kind == .TimedOut {
                 return Attempt.Err(.Timeout)
             }
             return Attempt.Err(.SpawnError)
         }
+    }
+
+    if has_work_dir {
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 
     if out.timed_out {
@@ -113,7 +192,8 @@ priv fn observe_subject_process(
         .Unknown => return Attempt.Err(.Nonzero)
     }
 
-    if out.stdout.len() > MAX_JSON_BYTES {
+    // A03: Enforce both 1 MiB stdout cap and 64 KiB stderr cap
+    if out.stdout.len() > MAX_JSON_BYTES || out.stderr.len() > MAX_STDERR_BYTES {
         return Attempt.Err(.OutputLimit)
     }
 
