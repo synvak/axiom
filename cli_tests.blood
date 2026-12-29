@@ -234,3 +234,170 @@ test "r3_resolve_multiple_questions_requires_explicit_question_and_rejects_orpha
         assert orphan_cmp.exit_code == EXIT_REJECTED
     }
 }
+
+test "r4_recorded_shared_meta_and_verification_rule_coverage" {
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.remove("target/r4_ver.meta.json")
+        let _ = try std.sys.Fs.remove("target/r4_ver_part.meta.json")
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let rule = expectation_rule_new("e_r4_sib", rs, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [rule] })
+
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("target/r4_sibling_rec.json", rec)?
+        std.sys.write_text("target/r4_sibling_rec.meta.json", meta)?
+
+        // compare --recorded must use sibling recording_meta/1 (shared loader), not raw green.
+        let cmp = dispatch_cli(["compare", "--recorded", "target/r4_sibling_rec.json", "--format", "json"])
+        assert cmp.exit_code == EXIT_VIOLATION
+        assert cmp.stderr.is_empty()
+        assert cmp.stdout.contains("\"status\":\"violation\"")
+        assert cmp.stdout.contains("\"source\":\"imported\"")
+
+        // Corrupt sibling metadata fails closed.
+        std.sys.write_text("target/r4_sibling_rec.meta.json", "{\"format\":\"recording_meta/1\"}")?
+        let bad = dispatch_cli(["compare", "--recorded", "target/r4_sibling_rec.json", "--format", "json"])
+        assert bad.exit_code == EXIT_REJECTED
+        assert bad.stdout.is_empty()
+        assert bad.stderr.contains("metadata")
+
+        // verification/1 without effective rules/meta is never ObservedOk.
+        let ver_one = "{\"format\":\"verification/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subject\":\"s1\",\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}"
+        std.sys.write_text("target/r4_ver.json", ver_one)?
+        let no_meta = dispatch_cli(["compare", "--recorded", "target/r4_ver.json", "--format", "json"])
+        assert no_meta.exit_code == EXIT_REJECTED
+        assert no_meta.stderr.contains("judgment")
+
+        let rule2 = expectation_rule_new("e_r4_ver", RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)
+        std.sys.write_text("target/r4_ver.meta.json", serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [rule2] }))?
+        let judged = dispatch_cli(["compare", "--recorded", "target/r4_ver.json", "--format", "json"])
+        assert judged.exit_code == EXIT_VIOLATION
+        assert judged.stdout.contains("\"status\":\"violation\"")
+
+        // Partial rule coverage still rejects verification evidence instead of false-green cases.
+        let ver_two = "{\"format\":\"verification/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subject\":\"s1\",\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"id\":\"c2\",\"input\":{\"initial\":20},\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}"
+        std.sys.write_text("target/r4_ver_part.json", ver_two)?
+        let rule_part = expectation_rule_new("e_r4_part", RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)
+        std.sys.write_text("target/r4_ver_part.meta.json", serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [rule_part] }))?
+        let partial = dispatch_cli(["compare", "--recorded", "target/r4_ver_part.json", "--format", "json"])
+        assert partial.exit_code == EXIT_REJECTED
+        assert partial.stderr.contains("applicable")
+
+        let res_partial = dispatch_cli(["resolve", "--recorded", "target/r4_ver_part.json"])
+        assert res_partial.exit_code == EXIT_REJECTED
+        assert res_partial.stderr.contains("applicable")
+    }
+}
+
+test "r4_terminal_controls_escaped_in_text_replay_resolve_and_proposal_json" {
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.remove("target/r4_ctrl_rec.meta.json")
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"label\":\"a\\u0085b\\u007fc\\u001bd\",\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"label\":\"x\\u009by\",\"stock\":4}},{\"kind\":\"value\",\"value\":{\"label\":\"x\\u009by\",\"stock\":4}},{\"kind\":\"value\",\"value\":{\"label\":\"x\\u009by\",\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"label\":\"y\\u0085z\",\"stock\":5}},{\"kind\":\"value\",\"value\":{\"label\":\"y\\u0085z\",\"stock\":5}},{\"kind\":\"value\",\"value\":{\"label\":\"y\\u0085z\",\"stock\":5}}]}]}]}"
+        std.sys.write_text("target/r4_ctrl_rec.json", rec)?
+
+        let cmp_txt = dispatch_cli(["compare", "--recorded", "target/r4_ctrl_rec.json", "--format", "text"])
+        assert cmp_txt.exit_code == EXIT_NEEDS_DECISION
+        assert !cmp_txt.stdout.contains("\u{85}")
+        assert !cmp_txt.stdout.contains("\u{7f}")
+        assert !cmp_txt.stdout.contains("\u{1b}")
+        assert cmp_txt.stdout.contains("\\u0085")
+        assert cmp_txt.stdout.contains("\\u007f")
+
+        let cmp_json = dispatch_cli(["compare", "--recorded", "target/r4_ctrl_rec.json", "--format", "json"])
+        assert cmp_json.exit_code == EXIT_NEEDS_DECISION
+        assert !cmp_json.stdout.contains("\u{85}")
+        assert !cmp_json.stdout.contains("\u{7f}")
+        assert !cmp_json.stdout.contains("\u{1b}")
+        assert cmp_json.stdout.contains("\"status\":\"needs_decision\"")
+
+        // With empty recording metadata replay still renders the need-decision case in text.
+        std.sys.write_text("target/r4_ctrl_rec.meta.json", serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] }))?
+        let rep_txt = dispatch_cli(["replay", "--recorded", "target/r4_ctrl_rec.json", "--format", "text"])
+        assert rep_txt.exit_code == EXIT_NEEDS_DECISION
+        assert !rep_txt.stdout.contains("\u{85}")
+        assert !rep_txt.stdout.contains("\u{7f}")
+        assert !rep_txt.stdout.contains("\u{1b}")
+        assert rep_txt.stdout.contains("\\u0085")
+
+        let list_txt = dispatch_cli(["resolve", "--recorded", "target/r4_ctrl_rec.json"])
+        assert list_txt.exit_code == EXIT_NEEDS_DECISION
+        assert !list_txt.stdout.contains("\u{85}")
+        assert !list_txt.stdout.contains("\u{7f}")
+        assert !list_txt.stdout.contains("\u{1b}")
+        assert list_txt.stdout.contains("\\u0085")
+
+        let prop = dispatch_cli([
+            "resolve", "--recorded", "target/r4_ctrl_rec.json",
+            "--question", "q_1", "--option", "1", "--proposal-id", "p_ctrl",
+        ])
+        assert prop.exit_code == EXIT_OK
+        assert !prop.stdout.contains("\u{85}")
+        assert !prop.stdout.contains("\u{7f}")
+        assert !prop.stdout.contains("\u{1b}")
+        assert prop.stdout.contains("\\u0085")
+        let parsed = parse_proposal(prop.stdout)?
+        assert parsed.proposal_id == "p_ctrl"
+    }
+}
+
+test "r4_resolve_precedence_incidents_orphans_and_question_filter" {
+    provide { std.sys.Host } {
+        let rec_mix = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]},{\"id\":\"c2\",\"input\":{\"initial\":20},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"timeout\"},{\"kind\":\"timeout\"},{\"kind\":\"timeout\"}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]},{\"id\":\"c3\",\"input\":{\"initial\":30},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let rule = expectation_rule_new("e_r4_mix", rs, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [rule] })
+        std.sys.write_text("target/r4_mix_rec.json", rec_mix)?
+        std.sys.write_text("target/r4_mix_rec.meta.json", meta)?
+
+        let cmp = dispatch_cli(["compare", "--recorded", "target/r4_mix_rec.json", "--format", "json"])
+        assert cmp.exit_code == EXIT_INCONCLUSIVE
+        assert cmp.stdout.contains("\"inconclusive\":1")
+        assert cmp.stdout.contains("\"violation\":1")
+
+        let listed = dispatch_cli(["resolve", "--recorded", "target/r4_mix_rec.json"])
+        assert listed.exit_code == EXIT_INCONCLUSIVE
+        assert listed.stdout.contains("Question")
+        assert listed.stderr.contains("violation")
+        assert listed.stderr.contains("inconclusive")
+
+        let chosen = dispatch_cli([
+            "resolve", "--recorded", "target/r4_mix_rec.json",
+            "--question", "q_1", "--option", "1", "--proposal-id", "p_mix",
+        ])
+        assert chosen.exit_code == EXIT_INCONCLUSIVE
+        assert chosen.stdout.contains("\"format\":\"proposal/1\"")
+        assert chosen.stderr.contains("violation")
+        assert chosen.stderr.contains("inconclusive")
+
+        // Empty inbox with both incidents reports both and uses inconclusive-first precedence.
+        let rec_noq = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]},{\"id\":\"c2\",\"input\":{\"initial\":20},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"timeout\"},{\"kind\":\"timeout\"},{\"kind\":\"timeout\"}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let rule2 = expectation_rule_new("e_r4_mix2", RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)
+        std.sys.write_text("target/r4_noq_rec.json", rec_noq)?
+        std.sys.write_text("target/r4_noq_rec.meta.json", serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [rule2] }))?
+        let empty = dispatch_cli(["resolve", "--recorded", "target/r4_noq_rec.json"])
+        assert empty.exit_code == EXIT_INCONCLUSIVE
+        assert empty.stdout.is_empty()
+        assert empty.stderr.contains("violation")
+        assert empty.stderr.contains("inconclusive")
+
+        // Orphan proposal flags rejected in non-proposal modes.
+        let orphan_pid = dispatch_cli(["resolve", "--recorded", "target/r4_mix_rec.json", "--proposal-id", "p_x"])
+        assert orphan_pid.exit_code == EXIT_REJECTED
+        assert orphan_pid.stderr.contains("proposal choice")
+        let orphan_base = dispatch_cli(["resolve", "--recorded", "target/r4_mix_rec.json", "--base-head", "head_x"])
+        assert orphan_base.exit_code == EXIT_REJECTED
+        let orphan_out = dispatch_cli(["resolve", "--recorded", "target/r4_mix_rec.json", "--out", "target/r4_out.json"])
+        assert orphan_out.exit_code == EXIT_REJECTED
+
+        // --question filters the listing view.
+        let rec_two = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]},{\"id\":\"c2\",\"input\":{\"initial\":20},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":8}},{\"kind\":\"value\",\"value\":{\"stock\":8}},{\"kind\":\"value\",\"value\":{\"stock\":8}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("target/r4_two_q.json", rec_two)?
+        let filtered = dispatch_cli(["resolve", "--recorded", "target/r4_two_q.json", "--question", "q_2"])
+        assert filtered.exit_code == EXIT_NEEDS_DECISION
+        assert filtered.stdout.contains("Question q_2")
+        assert !filtered.stdout.contains("Question q_1")
+        let missing_q = dispatch_cli(["resolve", "--recorded", "target/r4_two_q.json", "--question", "q_99"])
+        assert missing_q.exit_code == EXIT_REJECTED
+        assert missing_q.stderr.contains("not found")
+    }
+}

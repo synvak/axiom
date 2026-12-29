@@ -73,6 +73,112 @@ priv fn parse_any_evidence_recording(raw_json: str) -> Option<Recording> {
     }
 }
 
+@derive(Eq)
+priv struct LoadedRecordedEvidence {
+    pub raw: str
+    pub rec: Recording
+    pub meta: Option<RecordingMeta>
+    pub is_verification: bool
+}
+
+priv fn find_sibling_meta_path(path: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    if path.ends_with(".json") {
+        let base = path[0..path.len() - 5u64]
+        let candidate = "${base}.meta.json"
+        let ex = try { std.sys.Fs.exists(candidate)? } catch {
+            std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check judgment metadata")
+        }
+        if ex {
+            return .Some(candidate)
+        }
+    }
+    let candidate_b = "${path}.meta.json"
+    let ex_b = try { std.sys.Fs.exists(candidate_b)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check judgment metadata")
+    }
+    if ex_b {
+        return .Some(candidate_b)
+    }
+    .None
+}
+
+// Shared recorded-evidence loader for compare/replay/resolve: the primary file plus its
+// optional sibling judgment metadata (recording_meta/1). Corrupt or unreadable metadata
+// always fails closed; verification/1 is distinguished so callers never evaluate it as a
+// raw single-subject ObservedOk comparison.
+priv fn load_recorded_evidence_file(path: str) -> LoadedRecordedEvidence needs { std.sys.Fs } fails { StoreError, RecordingError } {
+    let raw = read_text_bounded(path, MAX_JSON_BYTES)?
+    let meta_opt: Option<RecordingMeta> = .None
+    match find_sibling_meta_path(path)? {
+        .Some(mp) => {
+            let meta_raw = try { read_text_bounded(mp, MAX_JSON_BYTES)? } catch {
+                StoreError { kind, message } => fail store_err(kind, "judgment metadata: $message")
+            }
+            let .Some(meta) = parse_recording_meta(meta_raw) else {
+                fail rec_err("stored judgment metadata is corrupted")
+            }
+            meta_opt = .Some(move meta)
+        }
+        .None => {}
+    }
+    match try parse_recording(raw) {
+        .Ok(r) => LoadedRecordedEvidence {
+            raw: raw.clone()
+            rec: move r
+            meta: move meta_opt
+            is_verification: false
+        }
+        .Err(RecordingError { message }) => {
+            match parse_verification_recording(raw) {
+                .Some(v) => LoadedRecordedEvidence {
+                    raw: raw.clone()
+                    rec: move v
+                    meta: move meta_opt
+                    is_verification: true
+                }
+                .None => fail rec_err(message)
+            }
+        }
+    }
+}
+
+priv fn recording_is_verification_raw(raw: str) -> bool {
+    match try parse_recording(raw) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn all_recording_cases_have_rules(rec: Recording, table: ExpectationTable) -> bool {
+    let rs = RuleScope {
+        scope: rec.scope.clone()
+        domain: rec.domain.clone()
+        policy: rec.policy.clone()
+    }
+    for c in rec.cases {
+        let canon = canonical_json(c.input)
+        let h: u64 = 14695981039346656037u64
+        h = fnv1a_feed_bytes(mut h, rs.scope)
+        h = fnv1a_feed_bytes(mut h, rs.domain)
+        h = fnv1a_feed_bytes(mut h, rs.policy)
+        h = fnv1a_feed_bytes(mut h, canon)
+        let found = for r in table.rules {
+            if r.identity.index_hash == h
+                && r.identity.rule_scope == rs
+                && r.identity.input_canonical == canon
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
 // Observation-only replay: reconstructs the raw classification from the recorded attempts.
 priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { RecordingError } {
     if !is_valid_id(run_id) {
@@ -163,7 +269,16 @@ priv fn replay_from_raw_with_meta(
         .FixtureDemo => true
         .Production => false
     }
-    replay_from_raw_with_table_env(run_id, raw_json, ExpectationTable { rules: meta.active_rules.clone() }, fixture_origin)?
+    let table = ExpectationTable { rules: meta.active_rules.clone() }
+    if recording_is_verification_raw(raw_json) {
+        let .Some(ver_rec) = parse_any_evidence_recording(raw_json) else {
+            fail rec_err("invalid recording")
+        }
+        if !all_recording_cases_have_rules(ver_rec, table) {
+            fail rec_err("verification evidence has no applicable judgment rules")
+        }
+    }
+    replay_from_raw_with_table_env(run_id, raw_json, table, fixture_origin)?
 }
 
 // R3-C01: shared strict loader for any stored evidence item. The primary bytes must pass
@@ -206,23 +321,27 @@ priv fn render_replay_text(rep: ReplayResult) -> str {
     // B02: single coherent header for replay (no duplicated 'AXIOM compare' header)
     let judgment_note = if rep.observation_only { "observation_only" } else { "judgments_applied=${rep.judgments_applied}" }
     let source_note = if rep.fixture_origin { " · source=fixture" } else { "" }
-    out.push_str("AXIOM replay · run=${rep.run_id} · scope=${rep.comparison.scope} · status=${rep.comparison.status} · exit=${rep.comparison.exit_code} · processes_spawned=${rep.processes_spawned} · $judgment_note$source_note\n")
+    let safe_run = escape_terminal_text(rep.run_id)
+    let safe_scope = escape_terminal_text(rep.comparison.scope)
+    let safe_status = escape_terminal_text(rep.comparison.status)
+    out.push_str("AXIOM replay · run=$safe_run · scope=$safe_scope · status=$safe_status · exit=${rep.comparison.exit_code} · processes_spawned=${rep.processes_spawned} · $judgment_note$source_note\n")
     out.push_str(render_report_counts_line(rep.comparison))
     for c in rep.comparison.cases {
+        let safe_case = escape_terminal_text(c.case_id)
         match c.category {
             .NeedsDecision => {
-                out.push_str("case '${c.case_id}': needs_decision (no winner selected)\n")
-                out.push_str("  input: ${canonical_json(c.input)}\n")
+                out.push_str("case '$safe_case': needs_decision (no winner selected)\n")
+                out.push_str("  input: ${escape_terminal_text(canonical_json(c.input))}\n")
                 for p in c.partitions {
-                    let subjs = std.text.join(p.subjects, ", ")
-                    out.push_str("  partition [${subjs}] => ${p.canonical}\n")
+                    let subjs = escape_terminal_text(std.text.join(p.subjects, ", "))
+                    out.push_str("  partition [$subjs] => ${escape_terminal_text(p.canonical)}\n")
                 }
             }
             .Violation => {
-                out.push_str("case '${c.case_id}': violation\n")
+                out.push_str("case '$safe_case': violation\n")
             }
             .Inconclusive => {
-                out.push_str("case '${c.case_id}': inconclusive\n")
+                out.push_str("case '$safe_case': inconclusive\n")
             }
             .ObservedOk => {}
             .Skipped => {}
@@ -241,5 +360,45 @@ priv fn render_replay_text(rep: ReplayResult) -> str {
             out.push_str("  case '${s.case_id}': signature path=$safe_path groups=${sig.partition_groups.len()}\n")
         }
     }
-    out.to_str() ?? ""
+    bound_report_text(out.to_str() ?? "")
+}
+
+// L2: observation-only JSON must keep aggregate counts/status/case categories consistent
+// with the forced inconclusive outcome (never status=inconclusive with counts.ok>0 / ok cases).
+priv fn force_observation_only_comparison(comp: ComparisonResult) -> ComparisonResult {
+    let cases: Vec<CaseOutcome> = []
+    for c in comp.cases {
+        let category = match c.category {
+            .Skipped => CaseCategory.Skipped
+            _ => CaseCategory.Inconclusive
+        }
+        cases.push(CaseOutcome {
+            case_id: c.case_id.clone()
+            input: c.input.clone()
+            category
+            partitions: c.partitions.clone()
+            unstable_subjects: c.unstable_subjects.clone()
+            error_subjects: c.error_subjects.clone()
+            attempts_count: c.attempts_count
+        })
+    }
+    let skipped = comp.counts.skipped
+    let inconclusive = if comp.counts.planned > skipped { comp.counts.planned - skipped } else { 0 }
+    ComparisonResult {
+        scope: comp.scope.clone()
+        domain: comp.domain.clone()
+        policy: comp.policy.clone()
+        counts: ReportCounts {
+            planned: comp.counts.planned
+            ok: 0
+            needs_decision: 0
+            violation: 0
+            inconclusive
+            skipped
+        }
+        exit_code: EXIT_INCONCLUSIVE
+        status: "inconclusive"
+        attempts: comp.attempts
+        cases: move cases
+    }
 }

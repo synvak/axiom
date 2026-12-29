@@ -2,6 +2,7 @@ namespace axiom
 
 pub const MAX_STDERR_BYTES: u64 = 65536
 pub const MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS: u64 = 6000
+pub const MAX_BINARY_BYTES: u64 = 33554432
 
 @derive(Eq)
 pub struct TrustedSubject {
@@ -62,31 +63,52 @@ priv fn catalog_lookup(cat: TrustedCatalog, subject_id: str) -> Option<str> {
     }
 }
 
+// R3-A04 / R4: identity pins the artifact content, resolves symlinks to the real target,
+// requires a regular file, caps artifact size and streams the hash through read_at chunks
+// so a huge or replaced artifact can never exhaust memory or bypass the identity check.
 @overflow(wrap)
-priv fn content_digest_hex(bytes: Vec<u8>) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    for i in 0..bytes.len() {
-        let b = bytes[i].to_u64()
-        h = (h ^ b) * 1099511628211u64
-    }
-    h
-}
-
-// R3-A04: identity pins the artifact content (not only stat metadata) and fails closed
-// when the path cannot be read/stat'ed. The resolved path is rechecked before spawn.
 priv fn compute_binary_identity(path: str) -> Option<str> needs { std.sys.Fs } {
-    let st = match try std.sys.Fs.stat(path) {
+    let resolved = match try std.sys.Fs.resolve(path) {
+        .Ok(p) => p
+        .Err(_) => return .None
+    }
+    let st = match try std.sys.Fs.stat(resolved) {
         .Ok(s) => s
         .Err(_) => return .None
     }
-    let bytes = match try std.sys.Fs.read(path) {
-        .Ok(b) => b
-        .Err(_) => return .None
-    }
-    if bytes.len() != st.len {
+    if st.kind != .File || st.len > MAX_BINARY_BYTES {
         return .None
     }
-    let h = content_digest_hex(bytes)
+    let fd = match try std.sys.Fs.open(resolved, .Read) {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    let h: u64 = 14695981039346656037u64
+    let at: u64 = 0
+    let read_total: u64 = 0
+    let ok = true
+    let chunk: u64 = 65536
+    while at < st.len && ok {
+        let want = if st.len - at < chunk { st.len - at } else { chunk }
+        let buf = std.bytes.Bytes.new()
+        let n = match try std.sys.Fs.read_at(fd, at, want, mut buf) {
+            .Ok(n) => n
+            .Err(_) => 0
+        }
+        if n == 0 || n > want {
+            ok = false
+            break
+        }
+        for i in 0..n {
+            h = (h ^ buf.byte(i).to_u64()) * 1099511628211u64
+        }
+        at += n
+        read_total += n
+    }
+    let _ = try { std.sys.Fs.close(fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok || read_total != st.len {
+        return .None
+    }
     .Some("content:${st.len}:$h")
 }
 
@@ -166,15 +188,12 @@ priv fn observe_subject_process(
     if !made_dir {
         return Attempt.Err(.SpawnError)
     }
-    let stderr_path = "${work_dir}/.stderr"
-
     let cmd = std.sys.command(resolved_bin)
     cmd.env = .Some([])
     cmd.cwd = work_dir.clone()
     std.sys.timeout(mut cmd, budget.attempt_timeout_ms * 1000000)
 
     let opts = std.sys.SpawnOptions.piped()
-    opts.stderr = .File { path: stderr_path.clone() }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch {
         std.sys.IoError { kind, .. } => {
             let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -201,29 +220,108 @@ priv fn observe_subject_process(
     }
     child.close_stdin()
 
-    // R3-A05: bounded streaming capture. Stop reading and abort as soon as stdout exceeds
-    // 1 MiB; stderr is written directly to a file in the attempt directory and size-checked.
+    // R4: bounded live capture of BOTH stdout (1 MiB) and stderr (64 KiB) through pipes.
+    // stderr is never spooled to disk, and an overflowing stream aborts the child at once.
     let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
     let read_err: Option<std.sys.IoKind> = .None
     let over_limit = false
-    let eof = false
-    while !eof && !over_limit && read_err.is_none() {
-        let n = try { child.read_stdout_some(mut out_buf)? } catch {
+    let exited = false
+    let deadline_ns = std.perf.now_ns() + budget.attempt_timeout_ms * 1000000
+    let timed_out = false
+    while !exited && !over_limit && !timed_out && read_err.is_none() {
+        let n_out = try { child.read_stdout_within(mut out_buf, 0)? } catch {
             std.sys.IoError { kind, .. } => {
-                read_err = .Some(kind)
+                if kind != .TimedOut {
+                    read_err = .Some(kind)
+                }
                 0
             }
         }
         if out_buf.len() > MAX_JSON_BYTES {
             over_limit = true
-        } else if n == 0 && read_err.is_none() {
-            eof = true
+            break
+        }
+        let n_err = try { child.read_stderr_within(mut err_buf, 0)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .TimedOut {
+                    read_err = .Some(kind)
+                }
+                0
+            }
+        }
+        if err_buf.len() > MAX_STDERR_BYTES {
+            over_limit = true
+            break
+        }
+        let _ = n_out
+        let _ = n_err
+        let st_opt = try { child.try_wait()? } catch {
+            std.sys.IoError { kind, .. } => {
+                read_err = .Some(kind)
+                .None
+            }
+        }
+        if st_opt is .Some(_) {
+            exited = true
+        } else if std.perf.now_ns() > deadline_ns {
+            timed_out = true
+        }
+    }
+    if !over_limit && !timed_out && read_err.is_none() && exited {
+        // Drain any bytes still buffered in either pipe after child exit.
+        let drain_out = true
+        while drain_out && !over_limit && !timed_out {
+            let n = try { child.read_stdout_within(mut out_buf, 0)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != .TimedOut {
+                        read_err = .Some(kind)
+                    }
+                    0
+                }
+            }
+            if out_buf.len() > MAX_JSON_BYTES {
+                over_limit = true
+                break
+            }
+            if n == 0 {
+                drain_out = false
+            }
+            if std.perf.now_ns() > deadline_ns {
+                timed_out = true
+            }
+        }
+        let drain_err = true
+        while drain_err && !over_limit && !timed_out {
+            let n = try { child.read_stderr_within(mut err_buf, 0)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != .TimedOut {
+                        read_err = .Some(kind)
+                    }
+                    0
+                }
+            }
+            if err_buf.len() > MAX_STDERR_BYTES {
+                over_limit = true
+                break
+            }
+            if n == 0 {
+                drain_err = false
+            }
+            if std.perf.now_ns() > deadline_ns {
+                timed_out = true
+            }
         }
     }
     if over_limit {
         std.sys.IoChild.abort(move child)
         let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
         return Attempt.Err(.OutputLimit)
+    }
+    if timed_out {
+        std.sys.IoChild.abort(move child)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Attempt.Err(.Timeout)
     }
     if read_err is .Some(kind) {
         std.sys.IoChild.abort(move child)
@@ -243,13 +341,6 @@ priv fn observe_subject_process(
             return Attempt.Err(.SpawnError)
         }
     }
-
-    let stderr_len = try {
-        let st = std.sys.Fs.stat(stderr_path)?
-        st.len
-    } catch {
-        std.sys.IoError { .. } => 0u64
-    }
     let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
 
     if final_out.timed_out {
@@ -266,7 +357,7 @@ priv fn observe_subject_process(
         .Unknown => return Attempt.Err(.Nonzero)
     }
 
-    if out_buf.len() > MAX_JSON_BYTES || stderr_len > MAX_STDERR_BYTES {
+    if out_buf.len() > MAX_JSON_BYTES || err_buf.len() > MAX_STDERR_BYTES {
         return Attempt.Err(.OutputLimit)
     }
 

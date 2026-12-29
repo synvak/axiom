@@ -135,8 +135,8 @@ priv fn decision_store_load_inner(
         }
         // R3-A02: absence of events.json is never treated as an empty log once the store
         // has signs of an existing history.
-        if prev_present || lock_present {
-            fail store_err(.Corrupted, "decision log is missing while previous generation or lock exists")
+        if prev_present || lock_present || marker_present {
+            fail store_err(.Corrupted, "decision log is missing while previous generation, lock or fixture marker exists")
         }
         return event_log_new()
     }
@@ -217,6 +217,22 @@ priv fn decision_store_load_verified(
     decision_store_load_inner(root, env, approval_source, false)?
 }
 
+priv fn cleanup_failed_append(
+    move lock_fd: std.os.Fd,
+    marker_path: str,
+    lock_path: str,
+    created_marker: bool,
+    fresh_store: bool,
+) needs { std.sys.Fs } {
+    let _ = unlock_and_close_fd(move lock_fd)
+    if created_marker {
+        let _ = remove_quiet(marker_path)
+    }
+    if fresh_store {
+        let _ = remove_quiet(lock_path)
+    }
+}
+
 priv fn decision_store_append_authorized(
     root: str,
     ev: DecisionEvent,
@@ -227,23 +243,63 @@ priv fn decision_store_append_authorized(
     let _ = authorize_decision_event(ev, source, env)?
 
     let dir = std.path.join(root, "decisions")
+    let path = decision_log_path(root)
+    let prev_path = decision_prev_log_path(root)
+    let lock_path = decision_lock_path(root)
+    let marker_path = decision_fixture_marker_path(root)
+
+    // Pre-flight without mutating the store: detect history signs and validate the event
+    // against the current (or empty) log before creating any lock/marker/directory.
+    let had_log = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
+    }
+    let had_prev = try { std.sys.Fs.exists(prev_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check previous decision generation")
+    }
+    let had_lock = try { std.sys.Fs.exists(lock_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision store lock")
+    }
+    let had_marker = try { std.sys.Fs.exists(marker_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check fixture store marker")
+    }
+    let fresh_store = !had_log && !had_prev && !had_lock && !had_marker
+    let load_src: Option<ApprovalSource> = match env {
+        .Production => .Some(source.clone())
+        .FixtureDemo => .None
+    }
+
+    if !had_log && !fresh_store {
+        // Existing history signs (prev/lock/marker) with missing events.json: fail closed
+        // using the standard loader so Production marker isolation is also enforced.
+        let loaded = try decision_store_load_inner(root, env, load_src, false)
+        match loaded {
+            .Ok(_) => {}
+            .Err(StoreError { kind, message }) => fail store_err(kind, message)
+        }
+        fail store_err(.Corrupted, "decision log is missing while previous generation, lock or fixture marker exists")
+    }
+
+    let pre_log = if had_log {
+        try { decision_store_load_inner(root, env, load_src, false)? } catch {
+            StoreError { kind, message } => fail store_err(kind, message)
+        }
+    } else {
+        event_log_new()
+    }
+    let pre_copy = pre_log.clone()
+    let _ = try { event_log_append_status(mut pre_copy, ev, env)? } catch {
+        EventLogError { kind, message } => fail ev_err(kind, message)
+    }
+
+    // Pre-flight passed: only now create the store directory/lock.
     try {
         std.sys.Fs.make_dir_all(dir)?
     } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create decisions directory")
     }
 
-    let log_path_pre = decision_log_path(root)
-    let had_existing_log = try { std.sys.Fs.exists(log_path_pre)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
-    }
-    let prev_path_pre = decision_prev_log_path(root)
-    let had_prev = try { std.sys.Fs.exists(prev_path_pre)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check previous decision generation")
-    }
-
     // C02: Exclusive lock prevents lost updates across concurrent writers
-    let lock_fd = try { std.sys.Fs.open(decision_lock_path(root), .ReadWriteCreate)? } catch {
+    let lock_fd = try { std.sys.Fs.open(lock_path, .ReadWriteCreate)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open decision store lock")
     }
     let locked = try {
@@ -257,31 +313,12 @@ priv fn decision_store_append_authorized(
         fail store_err(.IoFailure, "failed to acquire exclusive decision store lock")
     }
 
-    // A-03: FixtureDemo stores are physically marked; mark before publishing the first event.
-    if env == .FixtureDemo {
-        let marker = decision_fixture_marker_path(root)
-        let marked = try {
-            std.sys.Fs.write_atomic(marker, std.bytes.of_str("fixture-demo\n"))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !marked {
-            unlock_and_close_fd(move lock_fd)
-            fail store_err(.IoFailure, "failed to write fixture-demo store marker")
-        }
-    }
-
-    // Load current log inside lock. A brand-new store has no log yet, but if a log or
-    // previous generation existed before this append it MUST still be readable.
-    let load_src: Option<ApprovalSource> = match env {
-        .Production => .Some(source.clone())
-        .FixtureDemo => .None
-    }
-    let allow_missing = !had_existing_log && !had_prev
+    // Reload inside the lock. A brand-new store may be empty only when no history sign existed
+    // before this append; a missing log with a pre-existing lock/prev/marker must fail closed.
+    let allow_missing = fresh_store
     let log = try { decision_store_load_inner(root, env, load_src, allow_missing)? } catch {
         StoreError { kind, message } => {
-            unlock_and_close_fd(move lock_fd)
+            cleanup_failed_append(move lock_fd, marker_path, lock_path, false, fresh_store)
             fail store_err(kind, message)
         }
     }
@@ -291,7 +328,7 @@ priv fn decision_store_append_authorized(
         event_log_append_status(mut log, ev, env)?
     } catch {
         EventLogError { kind, message } => {
-            unlock_and_close_fd(move lock_fd)
+            cleanup_failed_append(move lock_fd, marker_path, lock_path, false, fresh_store)
             fail ev_err(kind, message)
         }
     }
@@ -299,6 +336,19 @@ priv fn decision_store_append_authorized(
     // M04: an idempotent retry (event already present with identical body) is a no-op
     // and must not rewrite events.json nor displace the previous recovery generation.
     if !changed {
+        // Ensure a fixture store carries its isolation marker even on an idempotent retry.
+        if env == .FixtureDemo && !had_marker {
+            let marked = try {
+                std.sys.Fs.write_atomic(marker_path, std.bytes.of_str("fixture-demo\n"))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !marked {
+                cleanup_failed_append(move lock_fd, marker_path, lock_path, false, fresh_store)
+                fail store_err(.IoFailure, "failed to write fixture-demo store marker")
+            }
+        }
         let _ = unlock_and_close_fd(move lock_fd)
         return log
     }
@@ -306,7 +356,7 @@ priv fn decision_store_append_authorized(
     // C04: Pre-publish validation — guarantee serialized aggregate is readable under strict limits!
     let payload = serialize_event_log_json(log)
     if payload.len() > MAX_JSON_BYTES {
-        unlock_and_close_fd(move lock_fd)
+        cleanup_failed_append(move lock_fd, marker_path, lock_path, false, fresh_store)
         fail store_err(.Corrupted, "aggregate decision log exceeds 1 MiB limit; previous generation preserved")
     }
     let parse_ok = try {
@@ -316,16 +366,30 @@ priv fn decision_store_append_authorized(
         ParseError { .. } => false
     }
     if !parse_ok {
-        unlock_and_close_fd(move lock_fd)
+        cleanup_failed_append(move lock_fd, marker_path, lock_path, false, fresh_store)
         fail store_err(.Corrupted, "aggregate decision log exceeds strict parser limits; previous generation preserved")
     }
 
+    // A-03 / H2: write the fixture marker only after validation, before publishing, and roll
+    // it back on any later failure so a failed fixture confirmation never poisons a store.
+    let created_marker = env == .FixtureDemo && !had_marker
+    if created_marker {
+        let marked = try {
+            std.sys.Fs.write_atomic(marker_path, std.bytes.of_str("fixture-demo\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !marked {
+            cleanup_failed_append(move lock_fd, marker_path, lock_path, false, fresh_store)
+            fail store_err(.IoFailure, "failed to write fixture-demo store marker")
+        }
+    }
+
     // Preserve previous generation before publishing new generation (ADR-022, C04)
-    let path = decision_log_path(root)
-    let prev_path = decision_prev_log_path(root)
     let has_prev = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => {
-            unlock_and_close_fd(move lock_fd)
+            cleanup_failed_append(move lock_fd, marker_path, lock_path, created_marker, fresh_store)
             fail store_err(.IoFailure, "failed to check previous decision log generation")
         }
     }
@@ -334,7 +398,7 @@ priv fn decision_store_append_authorized(
         // instead of publishing without a recovery copy.
         let prev_text = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
             StoreError { message, .. } => {
-                unlock_and_close_fd(move lock_fd)
+                cleanup_failed_append(move lock_fd, marker_path, lock_path, created_marker, fresh_store)
                 fail store_err(.IoFailure, "failed to read previous decision log generation: $message")
             }
         }
@@ -345,7 +409,7 @@ priv fn decision_store_append_authorized(
             std.sys.IoError { .. } => false
         }
         if !backed_up {
-            let _ = unlock_and_close_fd(move lock_fd)
+            cleanup_failed_append(move lock_fd, marker_path, lock_path, created_marker, fresh_store)
             fail store_err(.IoFailure, "failed to preserve previous decision log generation")
         }
     }
@@ -357,10 +421,11 @@ priv fn decision_store_append_authorized(
     } catch {
         std.sys.IoError { .. } => false
     }
-    unlock_and_close_fd(move lock_fd)
     if !wrote {
+        cleanup_failed_append(move lock_fd, marker_path, lock_path, created_marker, fresh_store)
         fail store_err(.IoFailure, "failed to atomically persist decision log")
     }
+    let _ = unlock_and_close_fd(move lock_fd)
     log
 }
 

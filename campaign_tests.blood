@@ -300,3 +300,49 @@ test "r3_witness_overflow_fails_evidence_step_instead_of_silent_drop" {
         .Err(e) => assert e.message.contains("witnesses exceed")
     }
 }
+
+test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
+    provide { std.sys.Host } {
+        let spec = parse_domain_spec(std.sys.Fs.read_text("tests/fixtures/input.json")?)?
+        let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}")?
+
+        // Without --store no recording/witness serialization happens and no witness error exists.
+        let live = run_live_campaign_with_evidence(spec, cat, ["old_inv", "new_inv"], 2, 42, false)?
+        assert live.recording_json.is_none()
+        assert live.witnesses_json.is_none()
+        assert live.witness_error.is_none()
+        assert live.comparison.counts.planned == 2
+
+        // With evidence requested, recording and witnesses are generated for the same campaign.
+        let live2 = run_live_campaign_with_evidence(spec, cat, ["old_inv", "new_inv"], 2, 42, true)?
+        assert live2.recording_json.is_some()
+        assert live2.witness_error.is_none()
+        if live2.recording_json is .Some(rj) {
+            let _ = parse_recording(rj)?
+        }
+        if live2.witnesses_json is .Some(wj) {
+            assert wj.contains("reduction_witnesses/1")
+        }
+
+        // Huge generated inputs breach the cumulative retained-value budget before case 5.
+        let big_payload: str = "x"
+        for _ in 0..12 {
+            big_payload = "${big_payload}${big_payload}"
+        }
+        let big_schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"blob\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"${big_payload}\"]},\"minItems\":32,\"maxItems\":32}},\"required\":[\"blob\"]}"
+        std.sys.write_text("target/r4_big_schema.json", big_schema)?
+        std.sys.write_text(
+            "target/r4_big_catalog.json",
+            "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        let out = dispatch_cli([
+            "compare", "--old", "old_inv", "--new", "new_inv",
+            "--schema", "target/r4_big_schema.json",
+            "--catalog", "target/r4_big_catalog.json",
+            "--cases", "10", "--seed", "42", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        assert out.stdout.is_empty()
+        assert out.stderr.contains("retained-value")
+    }
+}

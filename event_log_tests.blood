@@ -350,3 +350,130 @@ test "r3_decision_previous_generation_must_be_prefix_of_current" {
         }
     }
 }
+
+test "r4_confirm_fixture_failure_never_poisons_store_and_missing_log_signs_fail_closed" {
+    provide { std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+
+        // Fresh store: an event that fails pre-flight validation creates no lock/marker.
+        let fresh = "target/test_r4_fixture_rollback"
+        let _ = try std.sys.Fs.remove_tree(fresh)
+        let bad_prop = Proposal {
+            proposal_id: "p_bad"
+            rule_scope: rs.clone()
+            base_head: "not_genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let failed = try { let _ = confirm_fixture_proposal(fresh, bad_prop, "e_bad", "demo_bad", .FixtureDemo)?; false } catch {
+            ApprovalError { .. } => true
+            StoreError { .. } => true
+            EventLogError { .. } => true
+        }
+        assert failed
+        assert !std.sys.Fs.exists(decision_fixture_marker_path(fresh))?
+        assert !std.sys.Fs.exists(decision_lock_path(fresh))?
+        assert !std.sys.Fs.exists(decision_log_path(fresh))?
+
+        // The same store is still usable for a valid fixture confirmation.
+        let good_prop = Proposal {
+            proposal_id: "p_good"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(fresh, good_prop, "e_good", "demo_good", .FixtureDemo)?
+        assert decision_store_load_verified(fresh, .FixtureDemo, .None)?.events.len() == 1
+
+        // Production store: a failed fixture confirmation must never leave a fixture marker.
+        let prod = "target/test_r4_prod_not_poisoned"
+        let _ = try std.sys.Fs.remove_tree(prod)
+        let prod_prop = Proposal {
+            proposal_id: "p_prod_r4"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_prod_r4"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let prod_proof = issue_approval_proof(prod_prop, "review_r4", .Reviewed)?
+        let _ = confirm_proposal_to_store(
+            prod,
+            prod_prop,
+            "e_prod_r4",
+            "review_r4",
+            ApprovalSource { proofs: [prod_proof] },
+            .Production,
+        )?
+        let bad_fix = Proposal {
+            proposal_id: "p_bad_fix"
+            rule_scope: rs.clone()
+            base_head: "stale_head"
+            case_id: "c_other"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let fix_failed = try { let _ = confirm_fixture_proposal(prod, bad_fix, "e_bad_fix", "demo_bad_fix", .FixtureDemo)?; false } catch {
+            ApprovalError { .. } => true
+            StoreError { .. } => true
+            EventLogError { .. } => true
+        }
+        assert fix_failed
+        assert !std.sys.Fs.exists(decision_fixture_marker_path(prod))?
+
+        // Production load still succeeds with its independent event proof (store not poisoned).
+        let prod_ev = DecisionEvent {
+            event_id: "e_prod_r4"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_prod_r4"
+            input: inp.clone()
+            approval_ref: "review_r4"
+            origin: .Reviewed
+            action: .Confirm
+            previous: .None
+            expected: .Some(exp.clone())
+        }
+        let prod_event_proof = issue_event_approval_proof(prod_ev, .Reviewed)?
+        let reloaded = decision_store_load_verified(
+            prod,
+            .Production,
+            .Some(ApprovalSource { proofs: [prod_event_proof] }),
+        )?
+        assert reloaded.events.len() == 1
+
+        // Missing events.json with any single history sign fails closed.
+        let signs = "target/test_r4_missing_log_signs"
+        let _ = try std.sys.Fs.remove_tree(signs)
+        std.sys.Fs.make_dir_all("${signs}/decisions")?
+        std.sys.write_text(decision_fixture_marker_path(signs), "fixture-demo\n")?
+        let m = try decision_store_load_verified(signs, .FixtureDemo, .None)
+        match m {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+        std.sys.Fs.remove(decision_fixture_marker_path(signs))?
+        std.sys.write_text(decision_lock_path(signs), "")?
+        let l = try decision_store_load_verified(signs, .FixtureDemo, .None)
+        match l {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+        std.sys.Fs.remove(decision_lock_path(signs))?
+        std.sys.write_text(decision_prev_log_path(signs), "{\"format\":\"decision_log/1\",\"events\":[]}")?
+        let p = try decision_store_load_verified(signs, .FixtureDemo, .None)
+        match p {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}

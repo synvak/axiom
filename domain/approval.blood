@@ -271,3 +271,218 @@ priv fn authorize_decision_event(
     }
     proof
 }
+
+// External approval-source proof file: lets read-only CLI commands (verify/compare/resolve)
+// load a Production decision store when an external approver supplies the proofs. The CLI
+// still never exposes production confirmation/append.
+pub const PROFILE_APPROVAL_SOURCE: str = "approval_source/1"
+
+priv fn origin_tag(o: ApprovalOrigin) -> str {
+    match o {
+        .Reviewed => "reviewed"
+        .Fixture => "fixture"
+    }
+}
+
+priv fn parse_origin_tag(s: str) -> Option<ApprovalOrigin> {
+    if s == "reviewed" { return .Some(.Reviewed) }
+    if s == "fixture" { return .Some(.Fixture) }
+    .None
+}
+
+priv fn parse_action_tag(s: str) -> Option<DecisionAction> {
+    if s == "confirm" { return .Some(.Confirm) }
+    if s == "supersede" { return .Some(.Supersede) }
+    if s == "revoke" { return .Some(.Revoke) }
+    .None
+}
+
+priv fn proof_to_value(p: ApprovalProof) -> Value {
+    let entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "approval_ref", value: Value.Str(p.approval_ref.clone()) }
+        ObjectEntry { key: "origin", value: Value.Str(origin_tag(p.origin)) }
+        ObjectEntry { key: "action", value: Value.Str(action_tag(p.bound_action)) }
+        ObjectEntry { key: "proposal_id", value: Value.Str(p.bound_proposal_id.clone()) }
+        ObjectEntry { key: "case_id", value: Value.Str(p.bound_case_id.clone()) }
+        ObjectEntry { key: "scope", value: Value.Str(p.bound_scope.scope.clone()) }
+        ObjectEntry { key: "domain", value: Value.Str(p.bound_scope.domain.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(p.bound_scope.policy.clone()) }
+        ObjectEntry { key: "base_head", value: Value.Str(p.bound_base_head.clone()) }
+        ObjectEntry { key: "input_canonical", value: Value.Str(p.bound_input_canonical.clone()) }
+        ObjectEntry { key: "digest", value: Value.Str("${p.bound_digest}") }
+    ]
+    entries.push(ObjectEntry {
+        key: "previous"
+        value: match p.bound_previous {
+            .Some(v) => Value.Str(v.clone())
+            .None => Value.Null
+        }
+    })
+    entries.push(ObjectEntry {
+        key: "expected_canonical"
+        value: match p.bound_expected_canonical {
+            .Some(v) => Value.Str(v.clone())
+            .None => Value.Null
+        }
+    })
+    Value.Object(move entries)
+}
+
+priv fn serialize_approval_source(source: ApprovalSource) -> str {
+    let items: Vec<Value> = []
+    for p in source.proofs {
+        items.push(proof_to_value(p))
+    }
+    let root = Value.Object([
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_APPROVAL_SOURCE) }
+        ObjectEntry { key: "proofs", value: Value.Array(move items) }
+    ])
+    canonical_json(root)
+}
+
+priv fn expect_proof_str(entries: [ObjectEntry], key: str) -> Option<str> {
+    match obj_field(entries, key) {
+        .Some(Value.Str(s)) => .Some(s)
+        _ => .None
+    }
+}
+
+priv fn parse_proof_value(v: Value) -> Option<ApprovalProof> {
+    let .Object(entries) = v else {
+        return .None
+    }
+    if entries.len() != 13 {
+        return .None
+    }
+    for e in entries {
+        if e.key != "approval_ref"
+            && e.key != "origin"
+            && e.key != "action"
+            && e.key != "proposal_id"
+            && e.key != "case_id"
+            && e.key != "scope"
+            && e.key != "domain"
+            && e.key != "policy"
+            && e.key != "base_head"
+            && e.key != "previous"
+            && e.key != "input_canonical"
+            && e.key != "expected_canonical"
+            && e.key != "digest"
+        {
+            return .None
+        }
+    }
+    let approval_ref = match obj_field(entries, "approval_ref") {
+        .Some(Value.Str(s)) if is_valid_id(s) => s
+        _ => return .None
+    }
+    let origin = match expect_proof_str(entries, "origin") {
+        .Some(s) => match parse_origin_tag(s) {
+            .Some(o) => o
+            .None => return .None
+        }
+        .None => return .None
+    }
+    let action = match expect_proof_str(entries, "action") {
+        .Some(s) => match parse_action_tag(s) {
+            .Some(a) => a
+            .None => return .None
+        }
+        .None => return .None
+    }
+    let bound_proposal_id = match obj_field(entries, "proposal_id") {
+        .Some(Value.Str(s)) if is_valid_id(s) => s
+        _ => return .None
+    }
+    let bound_case_id = match obj_field(entries, "case_id") {
+        .Some(Value.Str(s)) if is_valid_id(s) => s
+        _ => return .None
+    }
+    let scope = match obj_field(entries, "scope") {
+        .Some(Value.Str(s)) if is_valid_id(s) => s
+        _ => return .None
+    }
+    let domain = match obj_field(entries, "domain") {
+        .Some(Value.Str(s)) if is_valid_id(s) => s
+        _ => return .None
+    }
+    let policy = match obj_field(entries, "policy") {
+        .Some(Value.Str(s)) if s == PROFILE_VALUE => s
+        _ => return .None
+    }
+    let base_head = match obj_field(entries, "base_head") {
+        .Some(Value.Str(s)) if is_valid_id(s) => s
+        _ => return .None
+    }
+    let bound_previous: Option<str> = match obj_field(entries, "previous") {
+        .Some(Value.Null) => .None
+        .Some(Value.Str(s)) if is_valid_id(s) => .Some(s)
+        _ => return .None
+    }
+    let bound_input_canonical = match expect_proof_str(entries, "input_canonical") {
+        .Some(s) => s
+        .None => return .None
+    }
+    let bound_expected_canonical: Option<str> = match obj_field(entries, "expected_canonical") {
+        .Some(Value.Null) => .None
+        .Some(Value.Str(s)) => .Some(s)
+        _ => return .None
+    }
+    let digest_str = match expect_proof_str(entries, "digest") {
+        .Some(s) => s
+        .None => return .None
+    }
+    let parsed_digest: Option<u64> = try std.num.parse_u64(digest_str)
+    let .Some(bound_digest) = parsed_digest else {
+        return .None
+    }
+    return .Some(ApprovalProof {
+        approval_ref: move approval_ref
+        origin
+        bound_action: action
+        bound_proposal_id: move bound_proposal_id
+        bound_case_id: move bound_case_id
+        bound_scope: RuleScope { scope: move scope, domain: move domain, policy: move policy }
+        bound_base_head: move base_head
+        bound_previous: move bound_previous
+        bound_input_canonical: move bound_input_canonical
+        bound_expected_canonical: move bound_expected_canonical
+        bound_digest
+    })
+}
+
+pub fn parse_approval_source(raw: str) -> Option<ApprovalSource> {
+    let root = match try parse_strict_json(raw) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let .Object(entries) = root else {
+        return .None
+    }
+    if entries.len() != 2 {
+        return .None
+    }
+    for e in entries {
+        if e.key != "format" && e.key != "proofs" {
+            return .None
+        }
+    }
+    match obj_field(entries, "format") {
+        .Some(Value.Str(s)) if s == PROFILE_APPROVAL_SOURCE => {}
+        _ => return .None
+    }
+    let .Some(Value.Array(items)) = obj_field(entries, "proofs") else {
+        return .None
+    }
+    if items.len() > 100000 {
+        return .None
+    }
+    let proofs: Vec<ApprovalProof> = []
+    for item in items {
+        match parse_proof_value(item) {
+            .Some(p) => proofs.push(move p)
+            .None => return .None
+        }
+    }
+    return .Some(ApprovalSource { proofs: move proofs })
+}

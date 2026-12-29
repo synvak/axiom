@@ -139,3 +139,83 @@ test "r3_content_digest_pin_detects_binary_bytes_changed_after_pin" {
         assert after == Attempt.Err(.SpawnError)
     }
 }
+
+test "r4_runner_bounds_stderr_live_aborts_overflow_and_accepts_small_stderr" {
+    provide { std.sys.Host } {
+        // Small stderr with valid JSON stdout still succeeds.
+        let ok_script = "#!/bin/sh\n/usr/bin/head -c 100 /dev/zero >&2\n/bin/cat >/dev/null\necho '{\"ok\":true}'\n"
+        std.sys.write_text("target/r4_small_stderr.sh", ok_script)?
+        let cp = std.sys.command("chmod")
+        std.sys.arg(mut cp, "+x")
+        std.sys.arg(mut cp, "target/r4_small_stderr.sh")
+        let _ = std.sys.Process.run_status(cp)?
+        let cat_ok = TrustedCatalog {
+            subjects: [TrustedSubject { id: "small_err", binary_path: "target/r4_small_stderr.sh" }]
+        }
+        let budget = budget_new(5, 2000)
+        let ok_res = observe_subject_process(cat_ok, "small_err", parse_strict_json("{}")?, mut budget)
+        match ok_res {
+            .Val(v) => assert canonical_json(v) == "{\"ok\":true}"
+            .Err(_) => assert false
+        }
+
+        // >64 KiB stderr is aborted live and reported as OutputLimit (no file/stat bypass).
+        let bad_script = "#!/bin/sh\n/usr/bin/head -c 70000 /dev/zero >&2\n/bin/cat >/dev/null\nexit 0\n"
+        std.sys.write_text("target/r4_big_stderr.sh", bad_script)?
+        let cp2 = std.sys.command("chmod")
+        std.sys.arg(mut cp2, "+x")
+        std.sys.arg(mut cp2, "target/r4_big_stderr.sh")
+        let _ = std.sys.Process.run_status(cp2)?
+        let cat_bad = TrustedCatalog {
+            subjects: [TrustedSubject { id: "big_err", binary_path: "target/r4_big_stderr.sh" }]
+        }
+        let bad_res = observe_subject_process(cat_bad, "big_err", parse_strict_json("{}")?, mut budget)
+        assert bad_res == Attempt.Err(.OutputLimit)
+    }
+}
+
+test "r4_binary_identity_resolves_symlinks_rejects_non_regular_and_caps_size" {
+    provide { std.sys.Host } {
+        let link = "/tmp/axiom_r4_symlink_bin"
+        let _ = try std.sys.Fs.remove(link)
+        let target_abs = std.sys.Fs.resolve("target/subjects/inv_dedup")?
+        std.sys.Fs.symlink(target_abs, link)?
+        let id_link = compute_binary_identity(link)
+        let id_target = compute_binary_identity("target/subjects/inv_dedup")
+        assert id_link.is_some()
+        assert id_link == id_target
+
+        // Symlinked catalog entry runs and matches its identity pin.
+        let link_cat = pin_catalog_identities(TrustedCatalog {
+            subjects: [TrustedSubject { id: "linked", binary_path: link.clone() }]
+        })
+        let budget = budget_new(5, 2000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let res = observe_subject_process(link_cat, "linked", inp, mut budget)
+        match res {
+            .Val(_) => {}
+            .Err(_) => assert false
+        }
+
+        // Non-regular files (directories) are refused.
+        let dir_cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "dir_bin", binary_path: "target/subjects" }]
+        }
+        let dir_res = observe_subject_process(dir_cat, "dir_bin", inp, mut budget)
+        assert dir_res == Attempt.Err(.SpawnError)
+        assert compute_binary_identity("target/subjects").is_none()
+
+        // Artifacts larger than MAX_BINARY_BYTES are refused without hashing the file.
+        let huge = "/tmp/axiom_r4_huge_bin"
+        let _ = try std.sys.Fs.remove(huge)
+        let fd = std.sys.Fs.open(huge, .ReadWriteCreate)?
+        let tr = try { std.sys.Fs.truncate(fd, MAX_BINARY_BYTES + 1)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = try { std.sys.Fs.close(move fd)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert tr
+        assert compute_binary_identity(huge).is_none()
+    }
+}

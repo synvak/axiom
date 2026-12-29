@@ -130,3 +130,87 @@ test "r3_event_approval_proof_is_bound_to_exact_event_id" {
         .Err(e) => assert e.kind == .ContentTampered
     }
 }
+
+test "r4_approval_source_roundtrip_and_cli_production_store_access" {
+    provide { std.sys.Host } {
+        let prod_store = "target/test_r4_prod_cli_store"
+        let _ = try std.sys.Fs.remove_tree(prod_store)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let prop = Proposal {
+            proposal_id: "p_prod_cli"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_prod_cli"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let proof = issue_approval_proof(prop, "review_cli_1", .Reviewed)?
+        let log = confirm_proposal_to_store(
+            prod_store,
+            prop,
+            "e_prod_cli",
+            "review_cli_1",
+            ApprovalSource { proofs: [proof] },
+            .Production,
+        )?
+        assert log.events.len() == 1
+        let ev = DecisionEvent {
+            event_id: "e_prod_cli"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c_prod_cli"
+            input: inp
+            approval_ref: "review_cli_1"
+            origin: .Reviewed
+            action: .Confirm
+            previous: .None
+            expected: .Some(exp)
+        }
+        let event_proof = issue_event_approval_proof(ev, .Reviewed)?
+        let source = ApprovalSource { proofs: [event_proof] }
+        let source_raw = serialize_approval_source(source)
+        let .Some(parsed_source) = parse_approval_source(source_raw) else {
+            assert false
+            return ()
+        }
+        assert parsed_source == source
+        // Closed format: extra field is rejected.
+        let extra = source_raw.replace("\"format\":", "\"extra\":1,\"format\":")
+        assert parse_approval_source(extra).is_none()
+        std.sys.write_text("target/r4_approval_source.json", source_raw)?
+
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c_prod_cli\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("target/r4_prod_cli_rec.json", rec)?
+
+        // Production CLI access without approval source fails closed.
+        let no_src = dispatch_cli([
+            "compare", "--recorded", "target/r4_prod_cli_rec.json",
+            "--store", prod_store.clone(), "--format", "json",
+        ])
+        assert no_src.exit_code == EXIT_REJECTED
+        assert no_src.stderr.contains("decision store error")
+
+        // With an external approval_source/1 file, the read-only CLI loads the store and judges.
+        let with_src = dispatch_cli([
+            "compare", "--recorded", "target/r4_prod_cli_rec.json",
+            "--store", prod_store, "--approval-source", "target/r4_approval_source.json",
+            "--format", "json",
+        ])
+        assert with_src.exit_code == EXIT_VIOLATION
+        assert with_src.stdout.contains("\"status\":\"violation\"")
+        assert with_src.stderr.is_empty()
+
+        // Invalid approval source file fails before touching the store.
+        std.sys.write_text("target/r4_approval_source.json", "{\"format\":\"approval_source/1\"}")?
+        let bad_src = dispatch_cli([
+            "compare", "--recorded", "target/r4_prod_cli_rec.json",
+            "--store", "target/test_r4_prod_cli_store", "--approval-source", "target/r4_approval_source.json",
+            "--format", "json",
+        ])
+        assert bad_src.exit_code == EXIT_REJECTED
+        assert bad_src.stderr.contains("approval source")
+    }
+}

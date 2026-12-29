@@ -107,7 +107,7 @@ priv fn verify_subject_live_recorded(
     suite: RegressionSuite,
     cat: TrustedCatalog,
     subject_id: str,
-    rs: RuleScope,
+    _rs: RuleScope,
 ) -> VerifyOutput needs { std.sys.Fs, std.sys.Process } fails { VerifyError } {
     if suite.cases.is_empty() {
         fail VerifyError { message: "regression suite has no applicable rules (empty suite rejected)" }
@@ -128,8 +128,6 @@ priv fn verify_subject_live_recorded(
         fail VerifyError { message: "regression suite exceeds global essential attempt budget" }
     }
     let budget = budget_new(cap, 2000)
-    let outcomes: Vec<CaseOutcome> = []
-    let details: Vec<EvaluatedCase> = []
     let recorded_cases: Vec<RecordedCase> = []
 
     for c in suite.cases {
@@ -142,13 +140,19 @@ priv fn verify_subject_live_recorded(
             input: c.input.clone()
             series: [SubjectSeries { subject: subject_id.clone(), attempts: move attempts }]
         }
-        let det_ev = evaluate_case_with_expectations(rs, rc, table)
-        outcomes.push(det_ev.outcome.clone())
-        details.push(move det_ev)
         recorded_cases.push(move rc)
     }
 
-    let comparison = finalize_comparison(suite.scope, suite.domain, suite.policy, move outcomes, 0)
+    // R4-L3: route verification through the same recording -> expectations projection used
+    // by compare and replay, so status, counts and details can never diverge.
+    let recording = Recording {
+        scope: suite.scope.clone()
+        domain: suite.domain.clone()
+        policy: suite.policy.clone()
+        subjects: [subject_id.clone()]
+        cases: recorded_cases.clone()
+    }
+    let evaluated = evaluate_recording_with_expectations(recording, table)
     let recording_json = serialize_verification_evidence(
         VerificationEvidenceSpec {
             scope: suite.scope.clone()
@@ -159,8 +163,8 @@ priv fn verify_subject_live_recorded(
         recorded_cases,
     )?
     VerifyOutput {
-        comparison: move comparison
-        details: move details
+        comparison: evaluated.comparison
+        details: evaluated.details
         recording_json: move recording_json
     }
 }

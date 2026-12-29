@@ -18,13 +18,24 @@ Until `1.0.0`, version numbers represent internal verified milestones; external 
 - **M09/M10:** summaries/details derived from the definitive post-contradiction classification; shared expectation engine and domain-level profile/exit constants.
 - **B01/B02/B03:** UTF-8 safe diagnostic truncation, single `AXIOM replay` header, and `--version` lists proposal/decision/suite profiles.
 
+### Fixed (Round 4 self blind reviews)
+- **Recorded evidence:** `compare --recorded` and `resolve --recorded` share the sibling `recording_meta/1` loader with `replay`; `verification/1` is rejected unless effective rules cover every case, so it can never false-green as `observed_ok`.
+- **Decision store rollback:** `confirm-fixture`/append validates the store and event before creating any lock or fixture marker, rolls back a newly created marker/lock on failure, and never poisons a production store; missing `events.json` fails closed when any history sign (previous generation, lock, or marker) exists.
+- **Resolve precedence and flags:** exit precedence matches `finalize_comparison` (`inconclusive > violation > needs_decision`) in empty/list/choice modes, all incidents are reported, orphan `--proposal-id/--base-head/--out` flags are rejected outside proposal mode, and `--question` filters listings.
+- **Terminal safety:** canonical JSON escapes DEL/C1 controls, and report/replay/inbox text outputs neutralize C0/DEL/C1 control characters; replay and resolve text outputs are bounded by `MAX_REPORT_TEXT_BYTES`.
+- **Runner and identity:** stderr is captured live through a pipe and aborts above 64 KiB (no temp-file/stat bypass); binary identity resolves symlink targets, requires a regular file, caps artifact size, and streams the content hash via `read_at` chunks.
+- **Campaign bounds:** live campaigns enforce a cumulative retained-value byte budget, skip recording/witness serialization when `--store` is absent, and report witness overflow as a diagnostic `witness_error` without aborting the campaign or losing the primary comparison.
+- **Production read-only access:** added external `approval_source/1` codec and `--approval-source <file>` for `compare`/`verify`/`resolve`; the CLI still can never confirm production decisions.
+- **Verify projection:** `verify` routes through the shared `evaluate_recording_with_expectations` projection so details, counts and categories match compare/replay.
+- **Observation-only replay:** forced inconclusive comparison keeps JSON counts/cases/status consistent.
+
 ### Fixed (Round 3 self blind reviews)
 - **Evidence/replay:** atomic evidence bundles bind payload + digest + judgment metadata + optional reduction witnesses (`evidence_id = f(payload, meta, witness)`), with sidecar rollback and fail-closed strict loading; `recording_meta/1` parser is closed; `replay` applies sibling metadata or explicitly reports `observation_only`; compare/replay/verify share one judgment projection.
 - **Verify/resolve:** closed `verification/1` format (one subject, three attempts, bounded budget), round-trip validation before persistence, store pre-validation before spawning subjects, and `resolve --store` uses the real event-log head, supports both `recording/1` and `verification/1`, prioritizes violations, and requires `--question` when multiple questions exist.
 - **Decision store/authority:** missing/empty/duplicated logs fail closed; `events.prev.json` must be an exact prefix of the current generation; fixture stores carry `.fixture-demo` isolation markers; production confirmation uses an external `ApprovalSource` port (`confirm_proposal_to_store`) with proofs bound to exact `event_id` and recomputed digest; CLI only exposes fixture-confirm under `--fixture-demo`.
 - **Runner/limits:** content-based binary identity pins and rechecks the resolved binary before spawn; missing artifacts fail closed; stdout is streamed and capped at 1 MiB while stderr goes to a bounded workdir file; inputs over 1 MiB are rejected before creating a workdir; `max_bytes_for_spec` reserves the LF byte; diagnostics escape C1 controls and cap final output at 256 bytes.
 - **Docs/security:** documented that FNV-1a 64-bit digests are non-cryptographic consistency checks (not signatures), the local threat model, and that production approval is not exposed to the CLI/agent.
-- **CI/tests:** compile `subjects/noisy` and `target/axiom` before running tests; full suite now 95 tests.
+- **CI/tests:** compile `subjects/noisy` and `target/axiom` before running tests; full suite now 106 tests.
 
 ### Added
 - **Phase F02 Milestone (Operational Intent Memory):** Atomic persistent decision log store (`adapters/decision_store.blood`) with full event-chain revalidation on load, `confirm_proposal_to_store`, and `axiom verify` CLI (`--store`, `--scope`, `--domain`, `--subject`, `--catalog`, `--fixture-demo`, `--format text|json`).

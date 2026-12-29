@@ -173,12 +173,17 @@ priv fn build_question_inbox(res: ComparisonResult, source: str) -> QuestionInbo
 
 priv fn render_question_private_view(q: DecisionQuestion) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("Question ${q.question_id} · scope=${q.identity.rule_scope.scope} · domain=${q.identity.rule_scope.domain} · policy=${q.identity.rule_scope.policy} · source=${q.source}\n")
+    let safe_qid = escape_terminal_text(q.question_id)
+    let safe_scope = escape_terminal_text(q.identity.rule_scope.scope)
+    let safe_domain = escape_terminal_text(q.identity.rule_scope.domain)
+    let safe_policy = escape_terminal_text(q.identity.rule_scope.policy)
+    let safe_source = escape_terminal_text(q.source)
+    out.push_str("Question $safe_qid · scope=$safe_scope · domain=$safe_domain · policy=$safe_policy · source=$safe_source\n")
     // B04: Show all case references (bounded display with overflow count if > 20)
     let limit = if q.case_refs.len() > 20 { 20 } else { q.case_refs.len() }
     let shown: Vec<str> = []
     for i in 0..limit {
-        shown.push(q.case_refs[i].clone())
+        shown.push(escape_terminal_text(q.case_refs[i]))
     }
     let refs_line = std.text.join(shown, ", ")
     if q.case_refs.len() > 20 {
@@ -187,10 +192,10 @@ priv fn render_question_private_view(q: DecisionQuestion) -> str {
     } else {
         out.push_str("  cases (${q.case_refs.len()}): $refs_line\n")
     }
-    out.push_str("  input: ${q.identity.input_canonical}\n")
+    out.push_str("  input: ${escape_terminal_text(q.identity.input_canonical)}\n")
     out.push_str("  observed distinct outputs (neutral order):\n")
     for opt in q.options {
-        out.push_str("    ${opt.number}) ${opt.canonical}\n")
+        out.push_str("    ${opt.number}) ${escape_terminal_text(opt.canonical)}\n")
     }
     out.to_str() ?? ""
 }

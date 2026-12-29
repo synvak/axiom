@@ -81,23 +81,29 @@ priv fn bound_report_text(text: str) -> str {
 
 priv fn render_report_text_mode_with_identity(res: ComparisonResult, mode: str, source: str, evidence_id: str) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("AXIOM $mode · scope=${res.scope} · status=${res.status} · exit=${res.exit_code} · source=$source · evidence_id=$evidence_id\n")
+    let safe_mode = escape_terminal_text(mode)
+    let safe_scope = escape_terminal_text(res.scope)
+    let safe_status = escape_terminal_text(res.status)
+    let safe_source = escape_terminal_text(source)
+    let safe_ev = escape_terminal_text(evidence_id)
+    out.push_str("AXIOM $safe_mode · scope=$safe_scope · status=$safe_status · exit=${res.exit_code} · source=$safe_source · evidence_id=$safe_ev\n")
     out.push_str(render_report_counts_line(res))
     for c in res.cases {
+        let safe_case = escape_terminal_text(c.case_id)
         match c.category {
             .NeedsDecision => {
-                out.push_str("case '${c.case_id}': needs_decision (no winner selected)\n")
-                out.push_str("  input: ${canonical_json(c.input)}\n")
+                out.push_str("case '$safe_case': needs_decision (no winner selected)\n")
+                out.push_str("  input: ${escape_terminal_text(canonical_json(c.input))}\n")
                 for p in c.partitions {
-                    let subjs = std.text.join(p.subjects, ", ")
-                    out.push_str("  partition [${subjs}] => ${p.canonical}\n")
+                    let subjs = escape_terminal_text(std.text.join(p.subjects, ", "))
+                    out.push_str("  partition [$subjs] => ${escape_terminal_text(p.canonical)}\n")
                 }
             }
             .Inconclusive => {
-                out.push_str("case '${c.case_id}': inconclusive\n")
+                out.push_str("case '$safe_case': inconclusive\n")
             }
             .Violation => {
-                out.push_str("case '${c.case_id}': violation\n")
+                out.push_str("case '$safe_case': violation\n")
             }
             .ObservedOk => {}
             .Skipped => {}
@@ -108,23 +114,27 @@ priv fn render_report_text_mode_with_identity(res: ComparisonResult, mode: str, 
 
 priv fn render_report_text_mode(res: ComparisonResult, mode: str) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("AXIOM $mode · scope=${res.scope} · status=${res.status} · exit=${res.exit_code}\n")
+    let safe_mode = escape_terminal_text(mode)
+    let safe_scope = escape_terminal_text(res.scope)
+    let safe_status = escape_terminal_text(res.status)
+    out.push_str("AXIOM $safe_mode · scope=$safe_scope · status=$safe_status · exit=${res.exit_code}\n")
     out.push_str(render_report_counts_line(res))
     for c in res.cases {
+        let safe_case = escape_terminal_text(c.case_id)
         match c.category {
             .NeedsDecision => {
-                out.push_str("case '${c.case_id}': needs_decision (no winner selected)\n")
-                out.push_str("  input: ${canonical_json(c.input)}\n")
+                out.push_str("case '$safe_case': needs_decision (no winner selected)\n")
+                out.push_str("  input: ${escape_terminal_text(canonical_json(c.input))}\n")
                 for p in c.partitions {
-                    let subjs = std.text.join(p.subjects, ", ")
-                    out.push_str("  partition [${subjs}] => ${p.canonical}\n")
+                    let subjs = escape_terminal_text(std.text.join(p.subjects, ", "))
+                    out.push_str("  partition [$subjs] => ${escape_terminal_text(p.canonical)}\n")
                 }
             }
             .Inconclusive => {
-                out.push_str("case '${c.case_id}': inconclusive\n")
+                out.push_str("case '$safe_case': inconclusive\n")
             }
             .Violation => {
-                out.push_str("case '${c.case_id}': violation\n")
+                out.push_str("case '$safe_case': violation\n")
             }
             .ObservedOk => {}
             .Skipped => {}

@@ -6,14 +6,15 @@ AXIOM treats all external inputs — recorded JSON files, domain schemas, subjec
 
 ### Enforced Boundaries
 
-- **No shell execution:** Live subjects are spawned directly via Blood's `std.sys.spawn_stdin` in isolated process groups with a cleared environment (`env = []`) and strict per-attempt timeouts.
+- **No shell execution:** Live subjects are spawned directly via Blood's `std.sys.spawn_stdin` in isolated process groups with a cleared environment (`env = []`) and strict per-attempt timeouts. stdout (1 MiB) and stderr (64 KiB) are read live through pipes and the child is aborted as soon as either bound is exceeded.
 - **Closed trusted catalog:** Live comparison refuses to execute any binary not explicitly registered in the operator-provided catalog (`--catalog`).
 - **Zero-execution recording mode:** `axiom compare --recorded` and `axiom replay` never invoke `std.sys.Process`.
 - **Bounded parsing (`strict-int-v1`):** Hard limits on input size (1 MiB), nesting depth (32), node count (65,536), and decoded string length (65,536 bytes) are enforced before allocating large structures.
 - **Path traversal prevention:** Evidence and run identifiers are strictly validated (`^[a-zA-Z0-9_-]{1,64}$`) before constructing filesystem paths.
 - **Human authority separation:** Proposals, imported recordings, and agent outputs cannot grant execution, approval, or publication authority.
 - **Offline by default:** AXIOM makes zero outbound network calls during normal execution.
-- **Fixture/production approval isolation:** Fixture stores are physically marked (`.fixture-demo`) and cannot be loaded in production mode. The CLI only provides `confirm-fixture` behind `--fixture-demo`; production confirmation requires an external approver-supplied `ApprovalSource` through `confirm_proposal_to_store` (package-internal port) with event-bound proofs.
+- **Fixture/production approval isolation:** Fixture stores are physically marked (`.fixture-demo`) and cannot be loaded in production mode; failed fixture attempts validate before creating any marker/lock and roll back on failure. The CLI only provides `confirm-fixture` behind `--fixture-demo`; production confirmation requires an external approver-supplied `ApprovalSource` through `confirm_proposal_to_store` (package-internal port) with event-bound proofs. Read-only CLI commands (`compare`/`verify`/`resolve`) can load a production store only when an external `--approval-source <file>` (`approval_source/1`) with valid event-bound proofs is supplied.
+- **Bounded artifacts and terminal output:** Binary identity pins resolve symlinks, require regular files, cap artifact size, and hash via streamed `read_at` chunks; public text/JSON output escapes C0/DEL/C1 control characters and caps report size.
 
 ## Cryptographic Scope (Non-Cryptographic Digests)
 

@@ -170,3 +170,46 @@ test "r3_verification_format_is_closed_and_serializer_rejects_invalid_cases" {
     // The CLI now rejects this before persisting/announcing it (R3-A01).
     assert parse_verification_recording(deep_raw).is_none()
 }
+
+test "r4_verify_details_follow_shared_evaluation_projection" {
+    provide { std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [
+                TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }
+                TrustedSubject { id: "inv_apply_all", binary_path: "target/subjects/inv_apply_all" }
+            ]
+        }
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+        let log = event_log_new()
+        event_log_append(
+            mut log,
+            DecisionEvent {
+                event_id: "e_r4_verify"
+                rule_scope: rs.clone()
+                base_head: "genesis"
+                case_id: "duplicate"
+                input: inp
+                approval_ref: "demo_r4_verify"
+                origin: .Fixture
+                action: .Confirm
+                previous: .None
+                expected: .Some(parse_strict_json("{\"stock\":7}")?)
+            },
+            .FixtureDemo,
+        )?
+        let suite = project_regression_suite(log, rs)
+        let out = verify_subject_live_recorded(suite, cat, "inv_dedup", rs)?
+        assert out.details.len() == out.comparison.cases.len()
+        assert out.details[0].outcome.category == .ObservedOk
+        assert out.details[0].outcome.category == out.comparison.cases[0].category
+        assert out.details[0].applied_rule_id == .Some("e_r4_verify")
+        assert out.details[0].expected_canonical == .Some("{\"stock\":7}")
+
+        let red = verify_subject_live_recorded(suite, cat, "inv_apply_all", rs)?
+        assert red.details.len() == red.comparison.cases.len()
+        assert red.details[0].outcome.category == .Violation
+        assert red.details[0].outcome.category == red.comparison.cases[0].category
+        assert red.comparison.exit_code == EXIT_VIOLATION
+    }
+}
