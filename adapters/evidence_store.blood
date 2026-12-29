@@ -106,6 +106,35 @@ priv fn dir_is_private(path: str) -> bool needs { std.sys.Fs } {
     st.mode == 0u16 || (st.mode & 511u16) == 448u16
 }
 
+// R12 (REV2-M01): read paths must validate existing managed directories too. An
+// absent directory is a fresh store (ok); an existing one must be a real 0700
+// directory (never a symlink), so lstat rejects symlinked root/decisions/evidence.
+priv fn existing_private_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || path == "." || path == "/" {
+        return true
+    }
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match st {
+        .Some(info) => {
+            if info.kind != .Dir {
+                return false
+            }
+            info.mode == 0u16 || (info.mode & 511u16) == 448u16
+        }
+        .None => true
+    }
+}
+
+priv fn require_private_store_dir(path: str, label: str) needs { std.sys.Fs } fails { StoreError } {
+    if !existing_private_dir_ok(path) {
+        fail store_err(.IoFailure, "$label is not a private real 0700 directory")
+    }
+}
+
 priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
     if path.is_empty() || path == "." || path == "/" {
         return true
@@ -454,6 +483,8 @@ priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } f
     if !is_valid_id(run_id) {
         fail store_err(.InvalidId, "invalid run_id")
     }
+    require_private_store_dir(root, "evidence store")?
+    require_private_store_dir(std.path.join(root, "evidence"), "evidence store directory")?
     let path = evidence_file_path(root, run_id)
     let dpath = evidence_digest_path(root, run_id)
     let present = try { std.sys.Fs.exists(path)? } catch {
@@ -489,6 +520,9 @@ priv fn store_get_evidence_side(root: str, run_id: str, suffix: str) -> Option<s
     if !is_valid_id(run_id) {
         return .None
     }
+    if !existing_private_dir_ok(root) || !existing_private_dir_ok(std.path.join(root, "evidence")) {
+        return .None
+    }
     let path = evidence_side_path(root, run_id, suffix)
     let present = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => false
@@ -513,6 +547,8 @@ priv fn store_get_evidence_side_checked(
     if !is_valid_id(run_id) {
         fail store_err(.InvalidId, "invalid run_id")
     }
+    require_private_store_dir(root, "evidence store")?
+    require_private_store_dir(std.path.join(root, "evidence"), "evidence store directory")?
     let path = evidence_side_path(root, run_id, suffix)
     let present = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence companion record")
@@ -528,7 +564,9 @@ priv fn store_get_evidence_side_checked(
 // evidence metadata belongs to the other environment (fixture-demo vs production).
 // Missing evidence directory is a fresh store and therefore compatible.
 pub fn evidence_store_env_mismatch(root: str, env: StoreEnvironment) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    require_private_store_dir(root, "evidence store")?
     let dir = std.path.join(root, "evidence")
+    require_private_store_dir(dir, "evidence store directory")?
     let present = try { std.sys.Fs.exists(dir)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence store")
     }
@@ -850,6 +888,8 @@ priv fn resolve_evidence_reference(root: str, reference: str) -> str needs { std
     if !is_valid_id(reference) {
         fail store_err(.InvalidId, "invalid evidence reference")
     }
+    require_private_store_dir(root, "evidence store")?
+    require_private_store_dir(std.path.join(root, "evidence"), "evidence store directory")?
     let direct = evidence_file_path(root, reference)
     let direct_present = try { std.sys.Fs.exists(direct)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence record")

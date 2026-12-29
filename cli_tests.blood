@@ -1103,3 +1103,129 @@ test "r11_m04_cli_exhaustion_note_and_adjusted_budget_precheck" {
         assert obj_field(entries, "attempts") == .Some(Value.Int(12))
     }
 }
+
+test "r12_rev2_m01_symlinked_store_directories_fail_closed_on_read_paths" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Source production evidence store (real 0700 dirs) with a run id/evidence id.
+        std.sys.write_text(
+            "target/r12_cat.json",
+            "{\"subjects\":[{\"id\":\"inv_dedup\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        let src = "target/test_r12_store_src"
+        let _ = try std.sys.Fs.remove_tree(src)
+        let cmp = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", src.clone(), "--format", "json",
+        ])
+        assert cmp.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(cmp.stdout)?
+        let run_id = match parsed {
+            .Object(entries) => match obj_field(entries, "run_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert run_id.starts_with("run_")
+
+        // 1) Symlinked root directory is rejected by replay/inspect/resolve/verify/compare.
+        let root_link = "target/test_r12_store_root_link"
+        let _ = try std.sys.Fs.remove(root_link)
+        std.sys.Fs.symlink(std.sys.Fs.resolve(src)?, root_link)?
+        let rep_root = dispatch_cli([
+            "replay", "--store", root_link.clone(), "--run", run_id.clone(),
+            "--fixture-demo", "--format", "json",
+        ])
+        assert rep_root.exit_code == EXIT_REJECTED
+        assert rep_root.stderr.contains("private real 0700")
+        let ins_root = dispatch_cli([
+            "inspect", "--store", root_link.clone(), "--run", run_id.clone(),
+            "--fixture-demo", "--format", "json",
+        ])
+        assert ins_root.exit_code == EXIT_REJECTED
+        assert ins_root.stderr.contains("private real 0700")
+        let res_root = dispatch_cli([
+            "resolve", "--store", root_link.clone(), "--run", run_id.clone(), "--fixture-demo",
+        ])
+        assert res_root.exit_code == EXIT_REJECTED
+        assert res_root.stderr.contains("private real 0700")
+        let ver_root = dispatch_cli([
+            "verify", "--store", root_link.clone(), "--scope", "inventario",
+            "--domain", "orders-1", "--subject", "inv_dedup",
+            "--catalog", "target/r12_cat.json", "--fixture-demo",
+        ])
+        assert ver_root.exit_code == EXIT_REJECTED
+        let cmp_root = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", root_link.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert cmp_root.exit_code == EXIT_REJECTED
+        assert cmp_root.stderr.contains("private real 0700")
+        let _ = try std.sys.Fs.remove(root_link)
+
+        // 2) Symlinked decisions/ directory is rejected by compare/verify/resolve.
+        let dec_link_store = "target/test_r12_decisions_link_store"
+        let dec_src_store = "target/test_r12_decisions_src_store"
+        let _ = try std.sys.Fs.remove_tree(dec_link_store)
+        let _ = try std.sys.Fs.remove_tree(dec_src_store)
+        std.sys.write_text(
+            "target/r12_prop.json",
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_r12\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
+        )?
+        let conf = dispatch_cli([
+            "confirm-fixture", "--store", dec_src_store.clone(),
+            "--proposal", "target/r12_prop.json", "--event-id", "e_r12_1",
+            "--approval-ref", "demo_r12_1", "--fixture-demo",
+        ])
+        assert conf.exit_code == EXIT_OK
+        std.sys.Fs.create_dir_mode(dec_link_store, 448u32)?
+        std.sys.Fs.symlink(
+            std.sys.Fs.resolve("${dec_src_store}/decisions")?,
+            "${dec_link_store}/decisions",
+        )?
+        let cmp_dec = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", dec_link_store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert cmp_dec.exit_code == EXIT_REJECTED
+        assert cmp_dec.stderr.contains("private real 0700")
+        let res_dec = dispatch_cli([
+            "resolve", "--store", dec_link_store.clone(), "--run", run_id.clone(), "--fixture-demo",
+        ])
+        assert res_dec.exit_code == EXIT_REJECTED
+        assert res_dec.stderr.contains("private real 0700")
+        let _ = try std.sys.Fs.remove("${dec_link_store}/decisions")
+
+        // 3) Symlinked evidence/ directory is rejected by replay/inspect/resolve.
+        let ev_link_store = "target/test_r12_evidence_link_store"
+        let _ = try std.sys.Fs.remove_tree(ev_link_store)
+        std.sys.Fs.create_dir_mode(ev_link_store, 448u32)?
+        std.sys.Fs.symlink(
+            std.sys.Fs.resolve("${src}/evidence")?,
+            "${ev_link_store}/evidence",
+        )?
+        let rep_ev = dispatch_cli([
+            "replay", "--store", ev_link_store.clone(), "--run", run_id.clone(),
+            "--fixture-demo", "--format", "json",
+        ])
+        assert rep_ev.exit_code == EXIT_REJECTED
+        assert rep_ev.stderr.contains("private real 0700")
+        let ins_ev = dispatch_cli([
+            "inspect", "--store", ev_link_store.clone(), "--run", run_id.clone(),
+            "--fixture-demo", "--format", "json",
+        ])
+        assert ins_ev.exit_code == EXIT_REJECTED
+        assert ins_ev.stderr.contains("private real 0700")
+        let res_ev = dispatch_cli([
+            "resolve", "--store", ev_link_store.clone(), "--run", run_id, "--fixture-demo",
+        ])
+        assert res_ev.exit_code == EXIT_REJECTED
+        assert res_ev.stderr.contains("private real 0700")
+        let _ = try std.sys.Fs.remove("${ev_link_store}/evidence")
+
+        let _ = try std.sys.Fs.remove_tree(src)
+        let _ = try std.sys.Fs.remove_tree(dec_link_store)
+        let _ = try std.sys.Fs.remove_tree(dec_src_store)
+        let _ = try std.sys.Fs.remove_tree(ev_link_store)
+    }
+}

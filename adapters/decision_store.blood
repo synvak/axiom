@@ -55,6 +55,9 @@ priv fn decision_initialized_path(root: str) -> str {
 // R8: read-only physical fixture marker check for replay --store (which does not load
 // the decision log). Returns true when the store is physically marked as fixture-demo.
 pub fn decision_store_fixture_marker_present(root: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    // R12 (REV2-M01): read paths reject symlinked/permissive store directories.
+    require_private_store_dir(root, "decision store")?
+    require_private_store_dir(std.path.join(root, "decisions"), "decision store decisions directory")?
     let marker_path = decision_fixture_marker_path(root)
     try { std.sys.Fs.exists(marker_path)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check fixture store marker")
@@ -148,6 +151,9 @@ priv fn decision_store_load_inner(
     allow_missing_log: bool,
     allow_backfill: bool,
 ) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    // R12 (REV2-M01): reject symlinked/permissive store directories on every read.
+    require_private_store_dir(root, "decision store")?
+    require_private_store_dir(std.path.join(root, "decisions"), "decision store decisions directory")?
     let path = decision_log_path(root)
     let prev_path = decision_prev_log_path(root)
     let lock_path = decision_lock_path(root)

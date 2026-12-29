@@ -603,10 +603,18 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                     let stderr_msg = campaign_stderr(generation_note, witness_error)
                     return CliOutcome { exit_code: final_comp.exit_code, stdout: move out_str, stderr: stderr_msg }
                 }
+                // R12 (REV2-B01): never swallow a known diagnostic (e.g. the 16 MiB
+                // evidence limit reason) behind the generic missing-recording error.
+                let detail_stderr = campaign_stderr(generation_note, witness_error)
+                let missing_stderr = if detail_stderr.is_empty() {
+                    "axiom: evidence_error: generated campaign recording is missing"
+                } else {
+                    "axiom: evidence_error: generated campaign recording is missing\n$detail_stderr"
+                }
                 return CliOutcome {
                     exit_code: EXIT_INCONCLUSIVE
                     stdout: ""
-                    stderr: "axiom: evidence_error: generated campaign recording is missing"
+                    stderr: missing_stderr
                 }
             }
             // M01: never announce a stored recording that its own strict parser rejects

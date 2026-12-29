@@ -236,7 +236,8 @@ test "r3_compare_live_validates_store_before_spawning_subjects" {
     provide { std.os.Libc, std.sys.Host } {
         let store_dir = "target/test_r3_prevalidate_store"
         let _ = try std.sys.Fs.remove_tree(store_dir)
-        std.sys.Fs.make_dir_all("${store_dir}/decisions")?
+        std.sys.Fs.create_dir_mode(store_dir, 448u32)?
+        std.sys.Fs.create_dir_mode("${store_dir}/decisions", 448u32)?
         std.sys.write_text(
             "${store_dir}/decisions/events.json",
             "{\"format\":\"decision_log/1\",\"events\":[{\"action\":\"confirm\",\"approval_ref\":\"forged_ref\",\"base_head\":\"genesis\",\"case_id\":\"dup\",\"domain\":\"ax-domain-1\",\"event_id\":\"e_forged\",\"expected\":{\"stock\":4},\"format\":\"decision/1\",\"input\":{\"initial_stock\":10},\"origin\":\"reviewed\",\"policy\":\"strict-int-v1\",\"scope\":\"live\"}]}",
@@ -508,5 +509,48 @@ test "r11_m04_campaign_exhausts_finite_domains_dedups_and_reports_incomplete" {
         assert live3.comparison.counts.skipped == 3u64
         assert live3.comparison.cases.is_empty()
         assert live3.comparison.exit_code == EXIT_INCONCLUSIVE
+    }
+}
+
+test "r12_rev2_b01_evidence_quota_overflow_preserves_retained_prefix" {
+    provide { std.os.Libc, std.sys.Host } {
+        let item: str = "q"
+        for _ in 0..2000 {
+            item.push("q")
+        }
+        let variants: str = ""
+        for k in 0..40 {
+            if k > 0 {
+                variants = "${variants},"
+            }
+            variants = "${variants}\"${item}${k}\""
+        }
+        let schema = "{\"type\":\"array\",\"minItems\":32,\"maxItems\":32,\"items\":{\"type\":\"string\",\"enum\":[${variants}]}}"
+        std.sys.write_text("target/r12_quota_schema.json", schema)?
+        let spec = parse_domain_spec(std.sys.Fs.read_text("target/r12_quota_schema.json")?)?
+        let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}")?
+        let far_deadline = std.perf.now_ns() + 120000u64 * 1000000u64
+        let live = run_live_campaign_with_evidence_full(
+            spec, cat, ["c1", "c2"], 40, 42, true, far_deadline,
+            DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_RETAINED_BYTES,
+        )?
+        assert live.generation_target == 40u64
+        assert live.comparison.counts.planned == 40u64
+        assert live.comparison.cases.len() > 0
+        assert live.comparison.cases.len() < 40
+        assert live.comparison.counts.skipped == 40u64 - live.comparison.cases.len()
+        assert live.comparison.counts.skipped > 0
+        assert live.comparison.exit_code == EXIT_INCONCLUSIVE
+        // Prior retained cases survive in recording/1; overflowing case is not included.
+        let .Some(rec_json) = live.recording_json else {
+            assert false
+            return
+        }
+        let rec = parse_recording(rec_json)?
+        assert rec.cases.len() == live.comparison.cases.len()
+        assert live.witness_error.is_some()
+        if live.witness_error is .Some(msg) {
+            assert msg.contains("16 MiB")
+        }
     }
 }

@@ -454,11 +454,22 @@ priv fn run_live_campaign_with_evidence_full(
                 }
             }
         }
+        if evidence_over_after {
+            // R12 (REV2-B01): the current case would overflow the 16 MiB evidence document.
+            // Drop it from report+evidence so the previously retained prefix survives, and
+            // count it plus never-started cases as skipped (replay preserves this count via
+            // recording_meta/1, keeping planned/cases consistent).
+            if witness_error.is_none() {
+                witness_error = .Some("campaign evidence reached the 16 MiB document limit; remaining cases skipped")
+            }
+            skipped = target - idx
+            break
+        }
         if collect_evidence {
             recorded_cases.push(move rec_case)
         }
         outcomes.push(move outcome)
-        if over_after_case || evidence_over_after {
+        if over_after_case {
             // The executed case remains in the report/evidence; only cases that will
             // never start are counted as skipped (never relabel an executed case).
             skipped = if idx + 1 < target { target - idx - 1 } else { 0 }

@@ -454,7 +454,8 @@ test "r4_confirm_fixture_failure_never_poisons_store_and_missing_log_signs_fail_
         // Missing events.json with any single history sign fails closed.
         let signs = "target/test_r4_missing_log_signs"
         let _ = try std.sys.Fs.remove_tree(signs)
-        std.sys.Fs.make_dir_all("${signs}/decisions")?
+        std.sys.Fs.create_dir_mode(signs, 448u32)?
+        std.sys.Fs.create_dir_mode("${signs}/decisions", 448u32)?
         std.sys.write_text(decision_fixture_marker_path(signs), "fixture-demo\n")?
         let m = try decision_store_load_verified(signs, .FixtureDemo, .None)
         match m {
