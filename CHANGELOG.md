@@ -3,6 +3,11 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.2.0] - 2026-12-29
+### Added
+- **Phase F02 Milestone (Operational Intent Memory):** Atomic persistent decision log store (`adapters/decision_store.blood`) with full event-chain revalidation on load, `confirm_proposal_to_store`, and `axiom verify` CLI (`--store`, `--scope`, `--domain`, `--subject`, `--catalog`, `--fixture-demo`, `--format text|json`).
+- End-to-end restart survival (`E039`), production isolation blocking `fixture` rules without `--fixture-demo`, and empty-suite rejection after revocation (`E040`).
+
 ## [0.1.9] - 2026-12-29
 ### Added
 - Deterministic `suite/1` regression projection and live `verify_subject_live` engine (`app/verify.blood`) with byte-identical view regeneration, empty-suite rejection (`E037`), and green/red verification against compiled subjects (`E038`).

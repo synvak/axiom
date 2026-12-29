@@ -1,0 +1,100 @@
+namespace axiom
+
+test "e039_and_e040_full_intent_memory_lifecycle_survives_restart_and_revocation" {
+    provide { std.sys.Host } {
+        let store_dir = "target/test_intent_memory_f02"
+        // Clean previous test run artifact if present
+        let log_file = decision_log_path(store_dir)
+        let _ = try std.sys.Fs.remove(log_file)
+
+        std.sys.write_text(
+            "target/f02_catalog.json",
+            "{\"subjects\":[{\"id\":\"inv_dedup\",\"path\":\"target/subjects/inv_dedup\"},{\"id\":\"inv_apply_all\",\"path\":\"target/subjects/inv_apply_all\"}]}",
+        )?
+
+        // 1. Draft proposal (7) from a discrepancy question
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+        let prop = Proposal {
+            proposal_id: "p_f02"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "duplicate"
+            input: inp.clone()
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+
+        // 2. Approve via separate fixture ApprovalSource and persist atomically to disk
+        let proof = issue_fixture_approval(prop, "demo_review_f02")?
+        let source = ApprovalSource { proofs: [move proof] }
+        let _ = confirm_proposal_to_store(store_dir, prop, "e_f02_1", "demo_review_f02", source, .FixtureDemo)?
+
+        // 3. E039: Fresh CLI invocation (simulating new agent / restart) reads from disk:
+        //    - In Production mode (without --fixture-demo): fixture rule is REJECTED (exit 4)
+        let prod_blocked = dispatch_cli([
+            "verify",
+            "--store", store_dir.clone(),
+            "--scope", "inventario",
+            "--domain", "orders-1",
+            "--subject", "inv_dedup",
+            "--catalog", "target/f02_catalog.json",
+        ])
+        assert prod_blocked.exit_code == EXIT_REJECTED
+
+        //    - In FixtureDemo mode: inv_dedup passes (exit 0), inv_apply_all fails (exit 2)
+        let ok_cli = dispatch_cli([
+            "verify",
+            "--store", store_dir.clone(),
+            "--scope", "inventario",
+            "--domain", "orders-1",
+            "--subject", "inv_dedup",
+            "--catalog", "target/f02_catalog.json",
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert ok_cli.exit_code == EXIT_OK
+        assert ok_cli.stdout.contains("\"mode\":\"verify\"")
+        assert ok_cli.stdout.contains("\"status\":\"observed_ok\"")
+
+        let red_cli = dispatch_cli([
+            "verify",
+            "--store", store_dir.clone(),
+            "--scope", "inventario",
+            "--domain", "orders-1",
+            "--subject", "inv_apply_all",
+            "--catalog", "target/f02_catalog.json",
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert red_cli.exit_code == EXIT_VIOLATION
+        assert red_cli.stdout.contains("\"status\":\"violation\"")
+
+        // 4. E040: Revoke the only rule -> verify can NO LONGER return empty green (exit 4 rejected)
+        let revoke_ev = DecisionEvent {
+            event_id: "e_f02_revoke"
+            rule_scope: rs
+            base_head: "e_f02_1"
+            case_id: "duplicate"
+            input: inp
+            approval_ref: "demo_revoke_f02"
+            origin: .Fixture
+            action: .Revoke
+            previous: .Some("e_f02_1")
+            expected: .None
+        }
+        let _ = decision_store_append(store_dir, revoke_ev, .FixtureDemo)?
+
+        let empty_after_revoke = dispatch_cli([
+            "verify",
+            "--store", store_dir.clone(),
+            "--scope", "inventario",
+            "--domain", "orders-1",
+            "--subject", "inv_dedup",
+            "--catalog", "target/f02_catalog.json",
+            "--fixture-demo",
+        ])
+        assert empty_after_revoke.exit_code == EXIT_REJECTED
+        assert empty_after_revoke.stdout.is_empty()
+    }
+}

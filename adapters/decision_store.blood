@@ -1,0 +1,117 @@
+namespace axiom
+
+priv fn decision_log_path(root: str) -> str {
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, "events.json")
+}
+
+priv fn serialize_event_log_json(log: EventLog) -> str {
+    let items: Vec<Value> = []
+    for ev in log.events {
+        let raw = render_decision_event_json(ev)
+        let parsed = try { parse_strict_json(raw)? } catch {
+            ParseError { .. } => Value.Null
+        }
+        items.push(move parsed)
+    }
+    let root = Value.Object([
+        ObjectEntry { key: "format", value: Value.Str("decision_log/1") }
+        ObjectEntry { key: "events", value: Value.Array(move items) }
+    ])
+    canonical_json(root)
+}
+
+priv fn decision_store_load(root: str, env: StoreEnvironment) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    let path = decision_log_path(root)
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
+    }
+    if !present {
+        return event_log_new()
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to read decision log")
+        std.Malformed { .. } => fail store_err(.Corrupted, "decision log is not valid UTF-8")
+    }
+    let root_val = try { parse_strict_json(raw)? } catch {
+        ParseError { message, .. } => fail store_err(.Corrupted, "invalid decision log JSON: $message")
+    }
+    match root_val {
+        .Object(entries) => {
+            let fmt = match obj_field(entries, "format") {
+                .Some(.Str(s)) => s
+                _ => fail store_err(.Corrupted, "decision log missing 'format'")
+            }
+            if fmt != "decision_log/1" {
+                fail store_err(.Corrupted, "unsupported decision log format '$fmt'")
+            }
+            let .Some(.Array(ev_vals)) = obj_field(entries, "events") else {
+                fail store_err(.Corrupted, "decision log missing 'events' array")
+            }
+            let log = event_log_new()
+            for v in ev_vals {
+                let ev_json = canonical_json(v)
+                let ev = try { parse_decision_event(ev_json)? } catch {
+                    RecordingError { message } => fail store_err(.Corrupted, "invalid decision event in log: $message")
+                }
+                try {
+                    event_log_append(mut log, ev, env)?
+                } catch {
+                    EventLogError { message, .. } => fail store_err(.Corrupted, "event log integrity violation: $message")
+                }
+            }
+            log
+        }
+        _ => fail store_err(.Corrupted, "decision log root must be an object")
+    }
+}
+
+priv fn decision_store_append(
+    root: str,
+    ev: DecisionEvent,
+    env: StoreEnvironment,
+) -> EventLog needs { std.sys.Fs } fails { StoreError, EventLogError } {
+    let log = decision_store_load(root, env)?
+    event_log_append(mut log, ev, env)?
+
+    let dir = std.path.join(root, "decisions")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create decisions directory")
+    }
+
+    let payload = serialize_event_log_json(log)
+    let raw_bytes = std.bytes.of_str(payload)
+    let path = decision_log_path(root)
+    try {
+        std.sys.Fs.write_atomic(path, raw_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to atomically persist decision log")
+    }
+    log
+}
+
+priv fn confirm_proposal_to_store(
+    root: str,
+    prop: Proposal,
+    event_id: str,
+    approval_ref: str,
+    source: ApprovalSource,
+    env: StoreEnvironment,
+) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    let proof = authorize_proposal(prop, approval_ref, source, env)?
+    let ev = DecisionEvent {
+        event_id: event_id.clone()
+        rule_scope: prop.rule_scope.clone()
+        base_head: prop.base_head.clone()
+        case_id: prop.case_id.clone()
+        input: prop.input.clone()
+        approval_ref: proof.approval_ref.clone()
+        origin: proof.origin
+        action: .Confirm
+        previous: .None
+        expected: .Some(prop.expected.clone())
+    }
+    decision_store_append(root, ev, env)?
+}

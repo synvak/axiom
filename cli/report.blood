@@ -1,6 +1,6 @@
 namespace axiom
 
-priv fn render_report_json(res: ComparisonResult, source: str, evidence_id: str) -> str {
+priv fn render_report_json_mode(res: ComparisonResult, mode: str, source: str, evidence_id: str) -> str {
     let run_id = "run_${res.scope}"
 
     let counts_entries: Vec<ObjectEntry> = [
@@ -15,7 +15,7 @@ priv fn render_report_json(res: ComparisonResult, source: str, evidence_id: str)
     let root_entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "format", value: Value.Str(PROFILE_REPORT) }
         ObjectEntry { key: "run_id", value: Value.Str(move run_id) }
-        ObjectEntry { key: "mode", value: Value.Str("compare") }
+        ObjectEntry { key: "mode", value: Value.Str(mode.clone()) }
         ObjectEntry { key: "source", value: Value.Str(source.clone()) }
         ObjectEntry { key: "policy", value: Value.Str(res.policy.clone()) }
         ObjectEntry { key: "counts", value: Value.Object(move counts_entries) }
@@ -27,6 +27,10 @@ priv fn render_report_json(res: ComparisonResult, source: str, evidence_id: str)
 
     let json = canonical_json(Value.Object(move root_entries))
     "$json\n"
+}
+
+priv fn render_report_json(res: ComparisonResult, source: str, evidence_id: str) -> str {
+    render_report_json_mode(res, "compare", source, evidence_id)
 }
 
 priv fn render_report_text(res: ComparisonResult) -> str {

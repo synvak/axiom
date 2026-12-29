@@ -1,6 +1,6 @@
 Package {
     name: "axiom"
-    version: "0.1.9"
+    version: "0.2.0"
     entry: "axiom.main"
     caps: [.Stdio, .Env, .Fs, .Process, .Clock]
 }

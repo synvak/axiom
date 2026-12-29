@@ -1,16 +1,16 @@
 {
   "format": "progress/1",
-  "active": "0.2.0",
+  "active": "0.2.1",
   "status": "active",
-  "last_verified": "0.1.9",
-  "revision": "f02-in-progress",
+  "last_verified": "0.2.0",
+  "revision": "f02-complete-pr-review",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
-    "0.1.1-0.1.8 verified + critical hotfix (shrink real partitions & --store evidence persistence)",
-    "0.1.9: blood check, blood lint (0 findings), blood test (47/47), E037 & E038 verified"
+    "F02 (0.1.1-0.2.0) COMPLETE on feat/f02-intent-memory + hotfix (shrink real partitions & --store evidence)",
+    "0.2.0: blood check, blood lint (0 findings), blood test (48/48), E039 & E040 verified"
   ],
   "open_questions": [],
   "external_gates": [],
-  "next_action": "Implementar 0.2.0 · Intent Memory operativa (persistencia de decisiones, axiom verify CLI, E039, E040)."
+  "next_action": "Ejecutar revisión adversarial ciega sobre feat/f02-intent-memory, corregir hallazgos, abrir PR y fusionar a main."
 }
