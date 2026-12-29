@@ -1,0 +1,314 @@
+namespace axiom
+
+pub const PROFILE_DECISION: str = "decision/1"
+
+@derive(Copy, Eq, Show)
+pub enum DecisionAction {
+    Confirm
+    Supersede
+    Revoke
+}
+
+@derive(Eq)
+pub struct DecisionEvent {
+    pub event_id: str
+    pub rule_scope: RuleScope
+    pub base_head: str
+    pub case_id: str
+    pub input: Value
+    pub approval_ref: str
+    pub origin: ApprovalOrigin
+    pub action: DecisionAction
+    pub previous: Option<str>
+    pub expected: Option<Value>
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventLogErrorKind {
+    InvalidEvent
+    IdConflict
+    Bifurcation
+    PredecessorMismatch
+    FixtureNotAllowedInProduction
+}
+
+@derive(Eq, Show)
+pub struct EventLogError {
+    pub kind: EventLogErrorKind
+    pub message: str
+}
+
+@derive(Eq)
+pub struct EventLog {
+    pub events: Vec<DecisionEvent>
+}
+
+priv fn ev_err(kind: EventLogErrorKind, message: str) -> EventLogError {
+    EventLogError { kind, message: message.clone() }
+}
+
+priv fn event_log_new() -> EventLog {
+    EventLog { events: [] }
+}
+
+priv fn validate_decision_event(ev: DecisionEvent) fails { EventLogError } {
+    if !is_valid_id(ev.event_id)
+        || !is_valid_id(ev.rule_scope.scope)
+        || !is_valid_id(ev.rule_scope.domain)
+        || !is_valid_id(ev.base_head)
+        || !is_valid_id(ev.case_id)
+        || !is_valid_id(ev.approval_ref)
+    {
+        fail ev_err(.InvalidEvent, "decision event contains invalid identifier")
+    }
+    if ev.rule_scope.policy != PROFILE_VALUE {
+        fail ev_err(.InvalidEvent, "unsupported decision policy")
+    }
+    match ev.action {
+        .Confirm => {
+            if ev.previous.is_some() || ev.expected.is_none() {
+                fail ev_err(.InvalidEvent, "confirm event requires expected and forbids previous")
+            }
+        }
+        .Supersede => {
+            let .Some(prev) = ev.previous else {
+                fail ev_err(.InvalidEvent, "supersede event requires previous")
+            }
+            if !is_valid_id(prev) || ev.expected.is_none() {
+                fail ev_err(.InvalidEvent, "supersede event requires valid previous and expected")
+            }
+        }
+        .Revoke => {
+            let .Some(prev) = ev.previous else {
+                fail ev_err(.InvalidEvent, "revoke event requires previous")
+            }
+            if !is_valid_id(prev) || ev.expected.is_some() {
+                fail ev_err(.InvalidEvent, "revoke event requires valid previous and forbids expected")
+            }
+        }
+    }
+}
+
+priv fn event_log_fold_active(log: EventLog) -> ExpectationTable {
+    let rules: Vec<ExpectationRule> = []
+    for ev in log.events {
+        let cid = compute_case_identity(ev.rule_scope, ev.input)
+        match ev.action {
+            .Confirm => {
+                if ev.expected is .Some(exp) {
+                    rules.push(expectation_rule_new(ev.event_id, ev.rule_scope, ev.input, exp))
+                }
+            }
+            .Supersede => {
+                if ev.expected is .Some(exp) {
+                    let next_rules: Vec<ExpectationRule> = []
+                    for r in rules {
+                        if !case_identity_matches(r.identity, cid) {
+                            next_rules.push(r.clone())
+                        }
+                    }
+                    next_rules.push(expectation_rule_new(ev.event_id, ev.rule_scope, ev.input, exp))
+                    rules = move next_rules
+                }
+            }
+            .Revoke => {
+                let next_rules: Vec<ExpectationRule> = []
+                for r in rules {
+                    if !case_identity_matches(r.identity, cid) {
+                        next_rules.push(r.clone())
+                    }
+                }
+                rules = move next_rules
+            }
+        }
+    }
+    ExpectationTable { rules: move rules }
+}
+
+priv fn event_log_append(mut log: EventLog, ev: DecisionEvent, env: StoreEnvironment) fails { EventLogError } {
+    validate_decision_event(ev)?
+    if ev.origin == .Fixture && env == .Production {
+        fail ev_err(.FixtureNotAllowedInProduction, "fixture decision event cannot be appended to production log")
+    }
+
+    // Check idempotency / ID conflict against existing events
+    for existing in log.events {
+        if existing.event_id == ev.event_id {
+            if render_decision_event_json(existing) == render_decision_event_json(ev) {
+                return ()
+            }
+            let eid = ev.event_id
+            fail ev_err(.IdConflict, "event_id '$eid' already exists with different body")
+        }
+    }
+
+    // Fold current active rule for this CaseIdentity to enforce linear predecessor chain
+    let active = event_log_fold_active(log)
+    let target_id = compute_case_identity(ev.rule_scope, ev.input)
+    let current_rule = lookup_expectation(active, target_id)
+
+    match ev.action {
+        .Confirm => {
+            if current_rule.is_some() {
+                fail ev_err(.Bifurcation, "active rule already exists for this case identity; use supersede")
+            }
+        }
+        .Supersede => {
+            let .Some(cur) = current_rule else {
+                fail ev_err(.PredecessorMismatch, "cannot supersede: no active rule for this case identity")
+            }
+            if ev.previous != .Some(cur.rule_id.clone()) {
+                fail ev_err(.PredecessorMismatch, "supersede previous does not match active rule head")
+            }
+        }
+        .Revoke => {
+            let .Some(cur) = current_rule else {
+                fail ev_err(.PredecessorMismatch, "cannot revoke: no active rule for this case identity")
+            }
+            if ev.previous != .Some(cur.rule_id.clone()) {
+                fail ev_err(.PredecessorMismatch, "revoke previous does not match active rule head")
+            }
+        }
+    }
+
+    log.events.push(ev.clone())
+}
+
+priv fn render_decision_event_json(ev: DecisionEvent) -> str {
+    let origin_str = match ev.origin {
+        .Fixture => "fixture"
+        .Reviewed => "reviewed"
+    }
+    let action_str = match ev.action {
+        .Confirm => "confirm"
+        .Supersede => "supersede"
+        .Revoke => "revoke"
+    }
+    let entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_DECISION) }
+        ObjectEntry { key: "event_id", value: Value.Str(ev.event_id.clone()) }
+        ObjectEntry { key: "scope", value: Value.Str(ev.rule_scope.scope.clone()) }
+        ObjectEntry { key: "domain", value: Value.Str(ev.rule_scope.domain.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(ev.rule_scope.policy.clone()) }
+        ObjectEntry { key: "base_head", value: Value.Str(ev.base_head.clone()) }
+        ObjectEntry { key: "case_id", value: Value.Str(ev.case_id.clone()) }
+        ObjectEntry { key: "input", value: ev.input.clone() }
+        ObjectEntry { key: "approval_ref", value: Value.Str(ev.approval_ref.clone()) }
+        ObjectEntry { key: "origin", value: Value.Str(origin_str) }
+        ObjectEntry { key: "action", value: Value.Str(action_str) }
+    ]
+    if ev.previous is .Some(prev) {
+        entries.push(ObjectEntry { key: "previous", value: Value.Str(prev.clone()) })
+    }
+    if ev.expected is .Some(exp) {
+        entries.push(ObjectEntry { key: "expected", value: exp.clone() })
+    }
+    canonical_json(Value.Object(move entries))
+}
+
+priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError } {
+    let root = try { parse_strict_json(raw)? } catch {
+        ParseError { message, .. } => fail rec_err("invalid decision JSON: $message")
+    }
+    match root {
+        .Object(entries) => {
+            let fmt = expect_str_field(entries, "format")?
+            if fmt != PROFILE_DECISION {
+                fail rec_err("unsupported decision format '$fmt'")
+            }
+            let event_id = expect_id_field(entries, "event_id")?
+            let scope = expect_id_field(entries, "scope")?
+            let domain = expect_id_field(entries, "domain")?
+            let policy = expect_str_field(entries, "policy")?
+            if policy != PROFILE_VALUE {
+                fail rec_err("unsupported decision policy '$policy'")
+            }
+            let base_head = expect_id_field(entries, "base_head")?
+            let case_id = expect_id_field(entries, "case_id")?
+            let .Some(input) = obj_field(entries, "input") else {
+                fail rec_err("decision missing 'input'")
+            }
+            let approval_ref = expect_id_field(entries, "approval_ref")?
+            let origin_str = expect_str_field(entries, "origin")?
+            let origin = if origin_str == "fixture" {
+                ApprovalOrigin.Fixture
+            } else if origin_str == "reviewed" {
+                ApprovalOrigin.Reviewed
+            } else {
+                fail rec_err("invalid decision origin '$origin_str'")
+            }
+            let action_str = expect_str_field(entries, "action")?
+
+            if action_str == "confirm" {
+                check_allowed_keys(
+                    entries,
+                    ["format", "event_id", "scope", "domain", "policy", "base_head", "case_id", "input", "approval_ref", "origin", "action", "expected"],
+                    "decision confirm",
+                )?
+                let .Some(exp) = obj_field(entries, "expected") else {
+                    fail rec_err("confirm decision missing 'expected'")
+                }
+                return DecisionEvent {
+                    event_id: move event_id
+                    rule_scope: RuleScope { scope: move scope, domain: move domain, policy: move policy }
+                    base_head: move base_head
+                    case_id: move case_id
+                    input: move input
+                    approval_ref: move approval_ref
+                    origin
+                    action: .Confirm
+                    previous: .None
+                    expected: .Some(move exp)
+                }
+            }
+
+            if action_str == "supersede" {
+                check_allowed_keys(
+                    entries,
+                    ["format", "event_id", "scope", "domain", "policy", "base_head", "case_id", "input", "approval_ref", "origin", "action", "previous", "expected"],
+                    "decision supersede",
+                )?
+                let prev = expect_id_field(entries, "previous")?
+                let .Some(exp) = obj_field(entries, "expected") else {
+                    fail rec_err("supersede decision missing 'expected'")
+                }
+                return DecisionEvent {
+                    event_id: move event_id
+                    rule_scope: RuleScope { scope: move scope, domain: move domain, policy: move policy }
+                    base_head: move base_head
+                    case_id: move case_id
+                    input: move input
+                    approval_ref: move approval_ref
+                    origin
+                    action: .Supersede
+                    previous: .Some(move prev)
+                    expected: .Some(move exp)
+                }
+            }
+
+            if action_str == "revoke" {
+                check_allowed_keys(
+                    entries,
+                    ["format", "event_id", "scope", "domain", "policy", "base_head", "case_id", "input", "approval_ref", "origin", "action", "previous"],
+                    "decision revoke",
+                )?
+                let prev = expect_id_field(entries, "previous")?
+                return DecisionEvent {
+                    event_id: move event_id
+                    rule_scope: RuleScope { scope: move scope, domain: move domain, policy: move policy }
+                    base_head: move base_head
+                    case_id: move case_id
+                    input: move input
+                    approval_ref: move approval_ref
+                    origin
+                    action: .Revoke
+                    previous: .Some(move prev)
+                    expected: .None
+                }
+            }
+
+            fail rec_err("unknown decision action '$action_str'")
+        }
+        _ => fail rec_err("decision root must be a JSON object")
+    }
+}

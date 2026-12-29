@@ -3,6 +3,10 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.8] - 2026-12-29
+### Added
+- Immutable `decision/1` event log (`domain/event_log.blood`) supporting `Confirm`, `Supersede`, and `Revoke`, linear predecessor folding per `CaseIdentity`, idempotent retries (`E035`), conflict and bifurcation detection (`E036`), and `decision/1` JSON codec.
+
 ## [0.1.7] - 2026-12-29
 ### Added
 - Approval authority port (`domain/approval.blood`) binding `ApprovalProof` to exact canonical proposal content, scope, and `base_head`, rejecting self-asserted `human_confirmed` claims (`E033`), blocking `fixture` proofs in production, and invalidating proofs on any post-review edit (`E034`).

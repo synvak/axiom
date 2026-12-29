@@ -1,0 +1,116 @@
+namespace axiom
+
+priv fn make_confirm_event(eid: str, stock_val: i64) -> DecisionEvent {
+    DecisionEvent {
+        event_id: eid.clone()
+        rule_scope: RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        base_head: "genesis"
+        case_id: "duplicate"
+        input: Value.Object([ObjectEntry { key: "initial_stock", value: Value.Int(10) }])
+        approval_ref: "demo_review_01"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(Value.Object([ObjectEntry { key: "stock", value: Value.Int(stock_val) }]))
+    }
+}
+
+test "e035_idempotent_retry_produces_single_active_rule_and_supports_supersede_revoke" {
+    let log = event_log_new()
+    let e1 = make_confirm_event("e1", 7)
+
+    // Append twice (retry after crash) -> exactly 1 event and 1 active rule
+    event_log_append(mut log, e1, .FixtureDemo)?
+    event_log_append(mut log, e1, .FixtureDemo)?
+    assert log.events.len() == 1
+
+    let active1 = event_log_fold_active(log)
+    assert active1.rules.len() == 1
+    assert active1.rules[0].rule_id == "e1"
+    assert active1.rules[0].expected_canonical == "{\"stock\":7}"
+
+    // Supersede e1 -> e2 with {"stock":6}
+    let e2 = DecisionEvent {
+        event_id: "e2"
+        rule_scope: e1.rule_scope.clone()
+        base_head: "e1"
+        case_id: "duplicate"
+        input: e1.input.clone()
+        approval_ref: "demo_review_02"
+        origin: .Fixture
+        action: .Supersede
+        previous: .Some("e1")
+        expected: .Some(Value.Object([ObjectEntry { key: "stock", value: Value.Int(6) }]))
+    }
+    event_log_append(mut log, e2, .FixtureDemo)?
+    let active2 = event_log_fold_active(log)
+    assert active2.rules.len() == 1
+    assert active2.rules[0].rule_id == "e2"
+    assert active2.rules[0].expected_canonical == "{\"stock\":6}"
+
+    // Revoke e2 -> e3 -> 0 active rules
+    let e3 = DecisionEvent {
+        event_id: "e3"
+        rule_scope: e1.rule_scope.clone()
+        base_head: "e2"
+        case_id: "duplicate"
+        input: e1.input.clone()
+        approval_ref: "demo_review_03"
+        origin: .Fixture
+        action: .Revoke
+        previous: .Some("e2")
+        expected: .None
+    }
+    event_log_append(mut log, e3, .FixtureDemo)?
+    let active3 = event_log_fold_active(log)
+    assert active3.rules.len() == 0
+}
+
+test "e036_same_event_id_different_body_conflicts_without_overwriting_and_detects_bifurcation" {
+    let log = event_log_new()
+    let e1 = make_confirm_event("e1", 7)
+    let e1_tampered = make_confirm_event("e1", 4)
+
+    event_log_append(mut log, e1, .FixtureDemo)?
+
+    // E036: Same event_id with different body -> IdConflict, original preserved
+    let conflict = try event_log_append(mut log, e1_tampered, .FixtureDemo)
+    match conflict {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .IdConflict
+    }
+    assert log.events.len() == 1
+    assert event_log_fold_active(log).rules[0].expected_canonical == "{\"stock\":7}"
+
+    // Bifurcation: second confirm on same CaseIdentity while e1 is active -> Bifurcation
+    let e_fork = make_confirm_event("e_fork", 4)
+    let fork_res = try event_log_append(mut log, e_fork, .FixtureDemo)
+    match fork_res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .Bifurcation
+    }
+
+    // Fixture event rejected in Production
+    let prod_log = event_log_new()
+    let prod_res = try event_log_append(mut prod_log, e1, .Production)
+    match prod_res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .FixtureNotAllowedInProduction
+    }
+}
+
+test "e035_parse_official_decision_demo_fixture_and_roundtrip" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/decision-demo.json")?
+        let ev = parse_decision_event(raw)?
+        assert ev.event_id == "e1"
+        assert ev.rule_scope.scope == "inventario"
+        assert ev.origin == .Fixture
+        assert ev.action == .Confirm
+        assert ev.previous.is_none()
+
+        let encoded = render_decision_event_json(ev)
+        let reparsed = parse_decision_event(encoded)?
+        assert reparsed == ev
+    }
+}

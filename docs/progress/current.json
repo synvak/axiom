@@ -1,8 +1,8 @@
 {
   "format": "progress/1",
-  "active": "0.1.8",
+  "active": "0.1.9",
   "status": "active",
-  "last_verified": "0.1.7",
+  "last_verified": "0.1.8",
   "revision": "f02-in-progress",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
@@ -13,9 +13,10 @@
     "0.1.4: blood check, blood lint (0 findings), blood test (32/32), E027 & E028 verified (composite identity & scope isolation)",
     "0.1.5: blood check, blood lint (0 findings), blood test (34/34), E029 & E030 verified (neutral question inbox)",
     "0.1.6: blood check, blood lint (0 findings), blood test (37/37), E031 & E032 verified (draft proposal/1)",
-    "0.1.7: blood check, blood lint (0 findings), blood test (39/39), E033 & E034 verified (ApprovalSource & content binding)"
+    "0.1.7: blood check, blood lint (0 findings), blood test (39/39), E033 & E034 verified (ApprovalSource & content binding)",
+    "0.1.8: blood check, blood lint (0 findings), blood test (42/42), E035 & E036 verified (immutable decision/1 event log)"
   ],
   "open_questions": [],
   "external_gates": [],
-  "next_action": "Implementar 0.1.8 · Registro de eventos (E035, E036)."
+  "next_action": "Implementar 0.1.9 · Generación de regresiones (E037, E038)."
 }
