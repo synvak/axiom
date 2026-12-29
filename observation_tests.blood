@@ -163,3 +163,30 @@ test "r8_recording_closed_schema_and_value_level_limits" {
     }
     assert value_rejected
 }
+
+test "r9_recording_node_limit_is_per_embedded_value" {
+    // 4096 zeros joined by commas.
+    let chunk = "0"
+    for _ in 0..12 {
+        chunk = "${chunk},${chunk}"
+    }
+    // 8 * 4096 = 32768 zeros: input has 32769 nodes (< 65536 per value).
+    let inner32 = "${chunk},${chunk},${chunk},${chunk},${chunk},${chunk},${chunk},${chunk}"
+    let input32 = "[${inner32}]"
+    let series = "[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]"
+    let c1 = "{\"id\":\"c1\",\"input\":${input32},\"series\":${series}}"
+    let c2 = "{\"id\":\"c2\",\"input\":${input32},\"series\":${series}}"
+    let ok_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${c1},${c2}]}"
+    assert ok_raw.len() > 65536
+    let parsed = parse_recording(ok_raw)?
+    assert parsed.cases.len() == 2
+
+    // 65536 zeros + array container = 65537 nodes in one embedded value -> rejected.
+    let input64 = "[${inner32},${inner32}]"
+    let bad_case = "{\"id\":\"big\",\"input\":${input64},\"series\":${series}}"
+    let bad_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${bad_case}]}"
+    let rejected = try { let _ = parse_recording(bad_raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert rejected
+}

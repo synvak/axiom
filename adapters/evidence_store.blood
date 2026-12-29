@@ -499,6 +499,38 @@ priv fn store_get_evidence_side_checked(
     .Some(move text)
 }
 
+// R9: a store must stay in one trust zone. Returns the reason when existing stored
+// evidence metadata belongs to the other environment (fixture-demo vs production).
+// Missing evidence directory is a fresh store and therefore compatible.
+pub fn evidence_store_env_mismatch(root: str, env: StoreEnvironment) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let dir = std.path.join(root, "evidence")
+    let present = try { std.sys.Fs.exists(dir)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence store")
+    }
+    if !present {
+        return .None
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to list evidence store")
+    }
+    for entry in entries {
+        if entry.kind == .File && entry.name.ends_with(".meta.json") {
+            let mpath = std.path.join(dir, entry.name)
+            let raw = read_text_bounded(mpath, MAX_RECORDING_BYTES)?
+            let .Some(meta) = parse_recording_meta(raw) else {
+                fail store_err(.Corrupted, "existing evidence metadata is corrupted")
+            }
+            if meta.store_env != env {
+                if env == .FixtureDemo {
+                    return .Some("evidence store already contains production evidence")
+                }
+                return .Some("evidence store already contains fixture-demo evidence")
+            }
+        }
+    }
+    .None
+}
+
 // R3-C01/M01: publish the primary evidence together with its judgment metadata and optional
 // witness sidecar as one locked operation. Existing records are verified byte-for-byte and
 // never silently overwritten; any failure while creating a new record removes every file
@@ -555,6 +587,27 @@ priv fn store_put_evidence_bundle(
     if !locked {
         close_fd_quiet(move lock_fd)
         fail store_err(.IoFailure, "failed to acquire exclusive evidence lock")
+    }
+
+    let meta_env = match parse_recording_meta(meta_json) {
+        .Some(m) => m.store_env
+        .None => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "evidence judgment metadata is invalid")
+        }
+    }
+    let env_mismatch = try { evidence_store_env_mismatch(root, meta_env)? } catch {
+        StoreError { kind, message } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(kind, message)
+        }
+    }
+    match env_mismatch {
+        .Some(reason) => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, reason)
+        }
+        .None => {}
     }
 
     let path = evidence_file_path(root, run_id)

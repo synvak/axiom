@@ -340,6 +340,17 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             return rejected("fixture-demo evidence requires '--fixture-demo'")
         }
         let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+        if store_opt is .Some(sdir_pre) {
+            if !read_only_store {
+                let env_conflict = try { evidence_store_env_mismatch(sdir_pre, env)? } catch {
+                    StoreError { message, .. } => return rejected("evidence store error: $message")
+                }
+                match env_conflict {
+                    .Some(reason) => return rejected(reason)
+                    .None => {}
+                }
+            }
+        }
         // R8 (I03/I07): an imported sibling recording_meta/1 is untrusted data; its
         // active_rules never grant expectation authority. Only a decision store supplies
         // trusted active rules.
@@ -483,6 +494,17 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
 
     // M-03: validate the decision store and its authority BEFORE observing any subject.
     let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+    if store_opt is .Some(sdir_pre) {
+        if !read_only_store {
+            let env_conflict = try { evidence_store_env_mismatch(sdir_pre, env)? } catch {
+                StoreError { message, .. } => return rejected("evidence store error: $message")
+            }
+            match env_conflict {
+                .Some(reason) => return rejected(reason)
+                .None => {}
+            }
+        }
+    }
     let active_table: Option<ExpectationTable> = if store_opt is .Some(sdir) {
         let dlog = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
             StoreError { message, .. } => return rejected("decision store error: $message")
@@ -900,6 +922,15 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
         RecordingError { message } => return rejected("cannot load approval source: $message")
     }
     let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+    if !read_only_store {
+        let env_conflict = try { evidence_store_env_mismatch(sdir, env)? } catch {
+            StoreError { message, .. } => return rejected("evidence store error: $message")
+        }
+        match env_conflict {
+            .Some(reason) => return rejected(reason)
+            .None => {}
+        }
+    }
     let log = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
         StoreError { message, .. } => return rejected("decision store error: $message")
     }
@@ -1096,7 +1127,16 @@ priv fn handle_confirm_fixture(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         confirm_fixture_proposal(sdir, prop, eid, aref, .FixtureDemo)?
     } catch {
         ApprovalError { message, .. } => return rejected("approval error: $message")
-        StoreError { message, .. } => return rejected("decision store error: $message")
+        StoreError { kind, message } => {
+            if kind == .IoFailure {
+                return CliOutcome {
+                    exit_code: EXIT_INCONCLUSIVE
+                    stdout: ""
+                    stderr: "axiom: inconclusive: decision store error: $message"
+                }
+            }
+            return rejected("decision store error: $message")
+        }
         EventLogError { message, .. } => return rejected("decision log error: $message")
     }
 
@@ -1239,9 +1279,19 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         let .Some(rid) = run_id_opt else {
             return rejected("resolve with '--store' requires '--run <id>'")
         }
+        // R9: keep the same physical fixture-store isolation as replay --store.
+        let store_fixture_marked = try { decision_store_fixture_marker_present(sdir)? } catch {
+            StoreError { message, .. } => return rejected("store error: $message")
+        }
+        if store_fixture_marked && !fixture_demo {
+            return rejected("fixture-demo store cannot be resolved in production mode; pass '--fixture-demo'")
+        }
         // R3-M07/C01: validate stored evidence bundle and its bound judgment metadata.
         let (raw_loaded, meta_validated) = try { load_store_evidence_bundle(sdir, rid)? } catch {
             StoreError { message, .. } => return rejected("store error: $message")
+        }
+        if store_fixture_marked && meta_validated.store_env != .FixtureDemo {
+            return rejected("production evidence cannot be resolved from a fixture-demo store")
         }
         raw = raw_loaded
         meta_loaded = .Some(move meta_validated)
@@ -1438,7 +1488,11 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             if out_path_opt is .Some(opath) {
                 // R7: proposal drafts contain private business values; write them 0600.
                 if !durable_write_private(opath, json) {
-                    return rejected("failed to write proposal file")
+                    return CliOutcome {
+                        exit_code: EXIT_INCONCLUSIVE
+                        stdout: ""
+                        stderr: "axiom: inconclusive: failed to write proposal file"
+                    }
                 }
             }
             let incidents = resolve_incidents_text(violations, inconclusives, skipped)

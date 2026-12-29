@@ -403,3 +403,62 @@ test "r8_runner_accepts_max_size_input_value_with_lf_framing" {
         }
     }
 }
+
+test "r9_runner_fd_bound_identity_script_fallback_and_path_swap" {
+    provide { std.sys.Host } {
+        // R9: stat identity detects a same-size in-place modification of a hashed inode.
+        let p = "target/r9_stat_identity_bin"
+        std.sys.write_text(p, "AAAA")?
+        let fd = std.sys.Fs.open(p, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st1 = std.sys.Fs.stat_fd(fd)?
+        let same_before = stat_identity_same(st1, std.sys.Fs.stat_fd(fd)?)
+        assert same_before
+        std.sys.write_text(p, "BBBB")?
+        let st2 = std.sys.Fs.stat(p)?
+        assert !stat_identity_same(st1, st2)
+
+        // R9: scripts are non-ELF and execute through a private verified copy.
+        let script = "#!/bin/sh\n/bin/cat >/dev/null\necho '{\"script\":true}'\n"
+        std.sys.write_text("target/r9_runner_script.sh", script)?
+        let script_dig = compute_binary_identity("target/r9_runner_script.sh")
+        assert script_dig.is_some()
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject {
+                id: "script"
+                binary_path: "target/r9_runner_script.sh"
+                expected_digest: move script_dig
+            }]
+        }
+        let budget = budget_new(3, 2000)
+        let res = observe_subject_process(cat, "script", parse_strict_json("{}")?, mut budget)
+        match res {
+            .Val(v) => assert canonical_json(v) == "{\"script\":true}"
+            .Err(_) => assert false
+        }
+
+        // R9: ELF execution goes through the verified open fd, so replacing the path
+        // after hashing does not swap the executed program.
+        let elf_path = "target/r9_swap_elf"
+        let _ = try std.sys.Fs.remove(elf_path)
+        let src_fd = std.sys.Fs.open("/bin/echo", .Read)?
+        defer std.sys.Fs.close_quiet(move src_fd)
+        let echo_st = std.sys.Fs.stat_fd(src_fd)?
+        assert fd_has_elf_magic(src_fd, echo_st.len)
+        assert copy_fd_to_executable(src_fd, echo_st.len, elf_path)
+        let open_fd = std.sys.Fs.open(elf_path, .Read)?
+        defer std.sys.Fs.close_quiet(move open_fd)
+        let st_open = std.sys.Fs.stat_fd(open_fd)?
+        let (hash_opt, hash_expired) = hash_fd_until(open_fd, st_open.len, u64.MAX)
+        assert hash_opt.is_some()
+        assert !hash_expired
+        std.sys.write_text("target/r9_swap_replacement", "#!/bin/sh\necho replaced\n")?
+        std.sys.Fs.rename("target/r9_swap_replacement", elf_path)?
+        let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(open_fd))
+        let prog = "/proc/self/fd/$raw"
+        let cmd = std.sys.command(prog)
+        std.sys.arg(mut cmd, "verified")
+        let out = std.sys.Process.run_status(cmd)?
+        assert out.stdout == "verified\n"
+    }
+}

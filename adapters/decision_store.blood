@@ -14,6 +14,13 @@ priv fn ensure_fixture_evidence_store_marker(root: str) -> bool needs { std.sys.
     if present {
         return true
     }
+    let mismatch = try { evidence_store_env_mismatch(root, .FixtureDemo)? } catch {
+        StoreError { .. } => return false
+    }
+    match mismatch {
+        .Some(_) => return false
+        .None => {}
+    }
     if !ensure_private_dir(root) || !ensure_private_dir(dir) {
         return false
     }
@@ -355,6 +362,13 @@ priv fn decision_store_append_authorized(
     let pre_copy = pre_log.clone()
     let _ = try { event_log_append_status(mut pre_copy, ev, env)? } catch {
         EventLogError { kind, message } => fail ev_err(kind, message)
+    }
+    let env_mismatch = try { evidence_store_env_mismatch(root, env)? } catch {
+        StoreError { kind, message } => fail store_err(kind, message)
+    }
+    match env_mismatch {
+        .Some(reason) => fail store_err(.Conflict, reason)
+        .None => {}
     }
 
     // Pre-flight passed: only now create the private store directory/lock.

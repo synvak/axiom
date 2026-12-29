@@ -139,6 +139,9 @@ priv fn parse_proposal(raw: str) -> Proposal fails { RecordingError } {
             if !value_depth_ok(input) || !value_depth_ok(expected) {
                 fail rec_err("proposal value exceeds strict nesting depth 32")
             }
+            if !value_nodes_ok(input) || !value_nodes_ok(expected) {
+                fail rec_err("proposal value exceeds 65536-node limit")
+            }
             if canonical_json(input).len() > MAX_JSON_BYTES || canonical_json(expected).len() > MAX_JSON_BYTES {
                 fail rec_err("proposal value exceeds 1 MiB limit")
             }

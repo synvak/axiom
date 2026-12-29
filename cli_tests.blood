@@ -680,5 +680,125 @@ test "r8_fixture_marked_store_rejects_production_evidence_even_with_fixture_flag
         ])
         assert plain.exit_code == EXIT_REJECTED
         assert plain.stderr.contains("fixture")
+        // R9: resolve --store enforces the same physical fixture-store vs production-evidence rule.
+        let res_fix = dispatch_cli([
+            "resolve", "--store", fix_store.clone(), "--run", ev_id.clone(), "--fixture-demo",
+        ])
+        assert res_fix.exit_code == EXIT_REJECTED
+        assert res_fix.stderr.contains("production evidence cannot be resolved from a fixture-demo store")
+        let res_plain = dispatch_cli(["resolve", "--store", fix_store, "--run", ev_id])
+        assert res_plain.exit_code == EXIT_REJECTED
+        assert res_plain.stderr.contains("fixture")
+    }
+}
+
+test "r9_live_compare_with_many_nodes_roundtrips_evidence" {
+    provide { std.sys.Host } {
+        let schema = "{\"type\":\"integer\",\"minimum\":0,\"maximum\":0}"
+        for _ in 0..2 {
+            schema = "{\"type\":\"array\",\"minItems\":64,\"maxItems\":64,\"items\":${schema}}"
+        }
+        std.sys.write_text("target/r9_node_schema.json", schema)?
+        std.sys.write_text(
+            "target/r9_node_catalog.json",
+            "{\"subjects\":[{\"id\":\"t1\",\"path\":\"/bin/true\"},{\"id\":\"t2\",\"path\":\"/bin/true\"}]}",
+        )?
+        let store = "target/test_r9_node_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let out = dispatch_cli([
+            "compare",
+            "--old", "t1",
+            "--new", "t2",
+            "--schema", "target/r9_node_schema.json",
+            "--catalog", "target/r9_node_catalog.json",
+            "--cases", "16",
+            "--seed", "42",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        // 16 cases * 4,161 nodes/input > 65,536 document nodes, but each input is within
+        // the per-value strict-int-v1 limit and must round-trip into stored evidence.
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        assert out.stdout.contains("\"format\":\"report/1\"")
+        assert out.stdout.contains("\"planned\":16")
+        assert !out.stderr.contains("round-trip")
+        assert std.sys.Fs.exists("${store}/evidence")?
+    }
+}
+
+test "r9_fixture_write_isolation_and_persistence_exit_codes" {
+    provide { std.sys.Host } {
+        let prod_store = "target/test_r9_prod_evidence_store"
+        let _ = try std.sys.Fs.remove_tree(prod_store)
+        let prod_out = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", prod_store.clone(), "--format", "json",
+        ])
+        assert prod_out.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(prod_out.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert ev_id.starts_with("ev_")
+
+        // Fixture-mode compare must not contaminate a production-evidence store.
+        let mix = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", prod_store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert mix.exit_code == EXIT_REJECTED
+        assert mix.stdout.is_empty()
+        assert mix.stderr.contains("production evidence")
+        assert !std.sys.Fs.exists("${prod_store}/decisions/.fixture-demo")?
+        let replay_ok = dispatch_cli([
+            "replay", "--store", prod_store.clone(), "--run", ev_id.clone(), "--format", "json",
+        ])
+        assert replay_ok.exit_code == EXIT_NEEDS_DECISION
+
+        // Fixture confirmation must not contaminate a production-evidence store either.
+        let prop_file = "target/r9_fixture_prop.json"
+        let _ = try std.sys.Fs.remove(prop_file)
+        let prop_out = dispatch_cli([
+            "resolve", "--recorded", "tests/fixtures/inventario.json",
+            "--question", "q_1", "--custom", "{\"stock\":7}", "--out", prop_file.clone(),
+        ])
+        assert prop_out.exit_code == EXIT_OK
+        let conf = dispatch_cli([
+            "confirm-fixture", "--store", prod_store.clone(),
+            "--proposal", prop_file.clone(), "--event-id", "e_r9_conf",
+            "--approval-ref", "demo_r9_conf", "--fixture-demo",
+        ])
+        assert conf.exit_code == EXIT_REJECTED
+        assert conf.stderr.contains("production evidence")
+        assert !std.sys.Fs.exists("${prod_store}/decisions/.fixture-demo")?
+        let replay_still = dispatch_cli([
+            "replay", "--store", prod_store.clone(), "--run", ev_id.clone(), "--format", "json",
+        ])
+        assert replay_still.exit_code == EXIT_NEEDS_DECISION
+
+        // Persistence failures are inconclusive (exit 3), not rejected (exit 4).
+        let bad_parent = "target/r9_no_such_parent"
+        let _ = try std.sys.Fs.remove_tree(bad_parent)
+        let out_fail = dispatch_cli([
+            "resolve", "--recorded", "tests/fixtures/inventario.json",
+            "--question", "q_1", "--custom", "{\"stock\":7}",
+            "--out", "${bad_parent}/p.json",
+        ])
+        assert out_fail.exit_code == EXIT_INCONCLUSIVE
+        assert out_fail.stderr.contains("inconclusive")
+        let blocked = "target/r9_blocked_store_file"
+        let _ = try std.sys.Fs.remove_tree(blocked)
+        std.sys.write_text(blocked, "x")?
+        let conf_fail = dispatch_cli([
+            "confirm-fixture", "--store", blocked, "--proposal", prop_file,
+            "--event-id", "e_r9_blocked", "--approval-ref", "demo_r9_blocked",
+            "--fixture-demo",
+        ])
+        assert conf_fail.exit_code == EXIT_INCONCLUSIVE
+        assert conf_fail.stderr.contains("inconclusive")
     }
 }

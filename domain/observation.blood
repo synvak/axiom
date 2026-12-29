@@ -212,6 +212,9 @@ priv fn parse_attempt(v: Value) -> Attempt fails { RecordingError } {
                 if !value_depth_ok(inner) {
                     fail rec_err("attempt value exceeds strict nesting depth 32")
                 }
+                if !value_nodes_ok(inner) {
+                    fail rec_err("attempt value exceeds 65536-node limit")
+                }
                 if canonical_json(inner).len() > MAX_JSON_BYTES {
                     fail rec_err("attempt value exceeds 1 MiB limit")
                 }
@@ -297,6 +300,9 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
                                 }
                                 if !value_depth_ok(inp) {
                                     fail rec_err("case '$cid' input exceeds strict nesting depth 32")
+                                }
+                                if !value_nodes_ok(inp) {
+                                    fail rec_err("case '$cid' input exceeds 65536-node limit")
                                 }
                                 if canonical_json(inp).len() > MAX_JSON_BYTES {
                                     fail rec_err("case '$cid' input exceeds 1 MiB limit")

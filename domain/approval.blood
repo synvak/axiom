@@ -477,13 +477,13 @@ priv fn parse_proof_value(v: Value) -> Option<ApprovalProof> {
         .Some(iv) => iv
         .None => return .None
     }
-    if !value_depth_ok(bound_input_value) || canonical_json(bound_input_value).len() > MAX_JSON_BYTES {
+    if !value_depth_ok(bound_input_value) || !value_nodes_ok(bound_input_value) || canonical_json(bound_input_value).len() > MAX_JSON_BYTES {
         return .None
     }
     let bound_input_canonical = canonical_json(bound_input_value)
     let bound_expected_canonical: Option<str> = match obj_field(entries, "expected_canonical") {
         .Some(ev) => {
-            if !value_depth_ok(ev) || canonical_json(ev).len() > MAX_JSON_BYTES {
+            if !value_depth_ok(ev) || !value_nodes_ok(ev) || canonical_json(ev).len() > MAX_JSON_BYTES {
                 return .None
             }
             .Some(canonical_json(ev))

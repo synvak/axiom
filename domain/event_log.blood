@@ -152,11 +152,11 @@ priv fn validate_decision_event(ev: DecisionEvent) fails { EventLogError } {
     if ev.rule_scope.policy != PROFILE_VALUE {
         fail ev_err(.InvalidEvent, "unsupported decision policy")
     }
-    if !value_depth_ok(ev.input) || canonical_json(ev.input).len() > MAX_JSON_BYTES {
+    if !value_depth_ok(ev.input) || !value_nodes_ok(ev.input) || canonical_json(ev.input).len() > MAX_JSON_BYTES {
         fail ev_err(.InvalidEvent, "decision input exceeds strict-int-v1 limits")
     }
     if ev.expected is .Some(exp) {
-        if !value_depth_ok(exp) || canonical_json(exp).len() > MAX_JSON_BYTES {
+        if !value_depth_ok(exp) || !value_nodes_ok(exp) || canonical_json(exp).len() > MAX_JSON_BYTES {
             fail ev_err(.InvalidEvent, "decision expected exceeds strict-int-v1 limits")
         }
     }
@@ -330,7 +330,7 @@ priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError }
             let .Some(input) = obj_field(entries, "input") else {
                 fail rec_err("decision missing 'input'")
             }
-            if !value_depth_ok(input) || canonical_json(input).len() > MAX_JSON_BYTES {
+            if !value_depth_ok(input) || !value_nodes_ok(input) || canonical_json(input).len() > MAX_JSON_BYTES {
                 fail rec_err("decision input exceeds strict-int-v1 limits")
             }
             let approval_ref = expect_id_field(entries, "approval_ref")?
@@ -353,7 +353,7 @@ priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError }
                 let .Some(exp) = obj_field(entries, "expected") else {
                     fail rec_err("confirm decision missing 'expected'")
                 }
-                if !value_depth_ok(exp) || canonical_json(exp).len() > MAX_JSON_BYTES {
+                if !value_depth_ok(exp) || !value_nodes_ok(exp) || canonical_json(exp).len() > MAX_JSON_BYTES {
                     fail rec_err("decision expected exceeds strict-int-v1 limits")
                 }
                 return DecisionEvent {
@@ -380,7 +380,7 @@ priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError }
                 let .Some(exp) = obj_field(entries, "expected") else {
                     fail rec_err("supersede decision missing 'expected'")
                 }
-                if !value_depth_ok(exp) || canonical_json(exp).len() > MAX_JSON_BYTES {
+                if !value_depth_ok(exp) || !value_nodes_ok(exp) || canonical_json(exp).len() > MAX_JSON_BYTES {
                     fail rec_err("decision expected exceeds strict-int-v1 limits")
                 }
                 return DecisionEvent {

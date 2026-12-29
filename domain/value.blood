@@ -61,6 +61,7 @@ pub struct ParseError {
 priv struct ParserState {
     pos: u64
     nodes: u64
+    max_nodes: u64
 }
 
 priv fn err(kind: ParseErrorKind, offset: u64, message: str) -> ParseError {
@@ -321,8 +322,8 @@ priv fn parse_value(data: [u8], mut st: ParserState, depth: u64, max_depth: u64)
         fail err(.InvalidSyntax, st.pos, "unexpected end of input")
     }
     st.nodes += 1
-    if st.nodes > MAX_JSON_NODES {
-        fail err(.MaxNodesExceeded, st.pos, "JSON node count exceeds 65536")
+    if st.nodes > st.max_nodes {
+        fail err(.MaxNodesExceeded, st.pos, "JSON node count exceeds configured limit")
     }
 
     let b = data[st.pos]
@@ -417,7 +418,7 @@ priv fn parse_value(data: [u8], mut st: ParserState, depth: u64, max_depth: u64)
     fail err(.InvalidSyntax, st.pos, "unexpected token")
 }
 
-priv fn parse_strict_json_bytes_limit_depth(input: [u8], max_bytes: u64, max_depth: u64) -> Value fails { ParseError } {
+priv fn parse_strict_json_bytes_limit_depth(input: [u8], max_bytes: u64, max_depth: u64, max_nodes: u64) -> Value fails { ParseError } {
     if input.len() > max_bytes {
         fail err(.InputTooLarge, max_bytes, "input exceeds strict byte limit")
     }
@@ -429,7 +430,7 @@ priv fn parse_strict_json_bytes_limit_depth(input: [u8], max_bytes: u64, max_dep
     } catch {
         std.Malformed { .. } => fail err(.InvalidUtf8, 0, "input is not valid UTF-8")
     }
-    let st = ParserState { pos: 0, nodes: 0 }
+    let st = ParserState { pos: 0, nodes: 0, max_nodes: max_nodes }
     skip_ws(input, mut st)
     if st.pos >= input.len() {
         fail err(.EmptyInput, st.pos, "empty JSON input")
@@ -443,19 +444,22 @@ priv fn parse_strict_json_bytes_limit_depth(input: [u8], max_bytes: u64, max_dep
 }
 
 priv fn parse_strict_json_bytes(input: [u8]) -> Value fails { ParseError } {
-    parse_strict_json_bytes_limit_depth(input, MAX_JSON_BYTES, MAX_JSON_DEPTH)?
+    parse_strict_json_bytes_limit_depth(input, MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES)?
 }
 
 priv fn parse_strict_json(input: str) -> Value fails { ParseError } {
-    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), MAX_JSON_BYTES, MAX_JSON_DEPTH)?
+    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES)?
 }
 
 priv fn parse_strict_json_limited(input: str, max_bytes: u64) -> Value fails { ParseError } {
-    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), max_bytes, MAX_JSON_DEPTH)?
+    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), max_bytes, MAX_JSON_DEPTH, MAX_JSON_NODES)?
 }
 
+// R9: an envelope (recording/1, verification/1, proposal/1, decision_log/1, ...)
+// is bounded by its byte envelope; strict-int-v1 limits (depth, nodes, 1 MiB) apply
+// to each embedded value, enforced by the semantic parser after envelope parsing.
 priv fn parse_strict_json_envelope(input: str, max_bytes: u64) -> Value fails { ParseError } {
-    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), max_bytes, MAX_ENVELOPE_DEPTH)?
+    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), max_bytes, MAX_ENVELOPE_DEPTH, max_bytes)?
 }
 
 // R7: embedded strict-int-v1 values must still respect the 32-level value limit even
@@ -488,4 +492,35 @@ priv fn value_depth(v: Value) -> u64 {
 
 priv fn value_depth_ok(v: Value) -> bool {
     value_depth(v) <= MAX_JSON_DEPTH
+}
+
+// R9: embedded strict-int-v1 values keep the 65,536-node cap per value even when the
+// enclosing envelope (up to 16 MiB) contains many valid cases/events.
+priv fn value_nodes_bounded(v: Value) -> u64 {
+    let total: u64 = 1
+    match v {
+        .Array(items) => {
+            for it in items {
+                total += value_nodes_bounded(it)
+                if total > MAX_JSON_NODES {
+                    return MAX_JSON_NODES + 1
+                }
+            }
+            total
+        }
+        .Object(entries) => {
+            for e in entries {
+                total += value_nodes_bounded(e.value)
+                if total > MAX_JSON_NODES {
+                    return MAX_JSON_NODES + 1
+                }
+            }
+            total
+        }
+        _ => 1
+    }
+}
+
+priv fn value_nodes_ok(v: Value) -> bool {
+    value_nodes_bounded(v) <= MAX_JSON_NODES
 }

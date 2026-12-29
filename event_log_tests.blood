@@ -798,3 +798,40 @@ test "r7_fixture_evidence_marker_upgrades_to_decision_marker" {
         assert loaded.events.len() == 1
     }
 }
+
+test "r9_decision_log_aggregate_allows_multiple_valid_large_node_values" {
+    provide { std.sys.Host } {
+        let store = "target/test_r9_decision_log_nodes"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let chunk = "0"
+        for _ in 0..12 {
+            chunk = "${chunk},${chunk}"
+        }
+        let inner32 = "${chunk},${chunk},${chunk},${chunk},${chunk},${chunk},${chunk},${chunk}"
+        let input1 = parse_strict_json("[${inner32}]")?
+        let input2 = parse_strict_json("[${inner32},1]")?
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let p1 = Proposal {
+            proposal_id: "p_r9_1"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_r9_1"
+            input: input1.clone()
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let p2 = Proposal {
+            proposal_id: "p_r9_2"
+            rule_scope: rs
+            base_head: "e_r9_1"
+            case_id: "c_r9_2"
+            input: input2.clone()
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e_r9_1", "demo_r9_1", .FixtureDemo)?
+        let _ = confirm_fixture_proposal(store, p2, "e_r9_2", "demo_r9_2", .FixtureDemo)?
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 2
+    }
+}

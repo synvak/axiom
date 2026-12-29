@@ -379,9 +379,22 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
             "--approval-ref", "demo_real_1",
         ])?
         assert no_flag.status == std.sys.Exit.Code { code: 4u8 }
-        let confirmed = run_axiom([
+        // R9: fixture confirmation cannot contaminate a production-evidence store.
+        let contaminated = run_axiom([
             "confirm-fixture",
             "--store", store_dir.clone(),
+            "--proposal", "target/m08_real_prop.json",
+            "--event-id", "e_real_1",
+            "--approval-ref", "demo_real_1",
+            "--fixture-demo",
+        ])?
+        assert contaminated.status == std.sys.Exit.Code { code: 4u8 }
+        assert !std.sys.Fs.exists("${store_dir}/decisions/.fixture-demo")?
+        let fix_store = "target/test_m08_real_binary_fixture"
+        let _ = try std.sys.Fs.remove_tree(fix_store)
+        let confirmed = run_axiom([
+            "confirm-fixture",
+            "--store", fix_store.clone(),
             "--proposal", "target/m08_real_prop.json",
             "--event-id", "e_real_1",
             "--approval-ref", "demo_real_1",
@@ -392,7 +405,7 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
         // 4. verify via real binary after restart: inv_dedup green, inv_apply_all red
         let green = run_axiom([
             "verify",
-            "--store", store_dir.clone(),
+            "--store", fix_store.clone(),
             "--scope", "live",
             "--domain", "ax-domain-1",
             "--subject", "inv_dedup",
@@ -405,7 +418,7 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
         assert green.stdout.contains("\"evidence_id\":\"ev_")
         let red = run_axiom([
             "verify",
-            "--store", store_dir.clone(),
+            "--store", fix_store.clone(),
             "--scope", "live",
             "--domain", "ax-domain-1",
             "--subject", "inv_apply_all",
@@ -425,7 +438,7 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
         }
 
         // 5. replay via real binary: the persisted verify evidence reproduces the violation
-        let rep = run_axiom(["replay", "--store", store_dir.clone(), "--run", red_ev.clone(), "--fixture-demo", "--format", "json"])?
+        let rep = run_axiom(["replay", "--store", fix_store, "--run", red_ev.clone(), "--fixture-demo", "--format", "json"])?
         assert rep.status == std.sys.Exit.Code { code: 2u8 }
         assert rep.stdout.contains("\"status\":\"violation\"")
     }

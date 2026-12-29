@@ -382,7 +382,7 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
                 let .Some(inp) = obj_field(ce, "input") else {
                     return .None
                 }
-                if !value_depth_ok(inp) || canonical_json(inp).len() > MAX_JSON_BYTES {
+                if !value_depth_ok(inp) || !value_nodes_ok(inp) || canonical_json(inp).len() > MAX_JSON_BYTES {
                     return .None
                 }
                 let .Some(.Array(att_items)) = obj_field(ce, "attempts") else {
