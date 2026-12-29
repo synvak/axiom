@@ -3,7 +3,7 @@
   "active": "0.2.0",
   "status": "in_review",
   "last_verified": "0.1.9",
-  "revision": "feat/f02-intent-memory@5a38e2b",
+  "revision": "feat/f02-intent-memory@3e72c80",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -19,12 +19,13 @@
     "Round 10 self blind review on b4b0434: non-blocking no-follow artifact open (ReadNonBlockNoFollow) prevents FIFO/device blocking or fresh-symlink following before regular-file kind validation -> fixed in 31f1a86 with FIFO and /dev/null regression assertions; check ok, lint 0 findings, test 148/148 passed (cold cache), build ok",
     "Round 11 focused self blind review on 31f1a86 (R9/R10 diff + runner/store/fixture-isolation/CLI/value-parser surfaces): 0 Critical / 0 High / 0 Medium; no code changes; check ok, lint 0 findings, test 148/148 passed (cold cache), build ok",
     "Round 12 external blind adversarial review (Gemini Neon Medium on 31f1a86): NO APTO 0C/2H/4M/2L (REV-A01..B02) -> ALL findings fixed in b1ee359 with 9 new regression tests (157 total): non-blocking no-follow bounded reads and store symlink rejection, inherited fd close-on-exec, uniform verification/1 handling and verify replay mode, SHA-256 pins/evidence digests/ids, read-only inspect command, ax-gen-1 sampler with dedup/exhaustion, evidence quota + deadline-aware pinning, O(n) contradiction index and single store load; check ok, lint 0 findings, test 157/157 passed (cold cache), build ok",
-    "Round 13 external re-review (Gemini Neon Medium on b1ee359): all Round 12 findings verified fixed; 0C/0H/1M/1L residuals (REV2-M01 symlinked store dirs on read paths, REV2-B01 16 MiB evidence quota overflow) -> fixed in 5a38e2b with 2 regression tests (159 total): lstat real-0700 validation of store/decisions/evidence on every read path, retained prefix + skipped accounting + propagated evidence-limit diagnostic; check ok, lint 0 findings, test 159/159 passed (cold cache), build ok"
+    "Round 13 external re-review (Gemini Neon Medium on b1ee359): all Round 12 findings verified fixed; 0C/0H/1M/1L residuals (REV2-M01 symlinked store dirs on read paths, REV2-B01 16 MiB evidence quota overflow) -> fixed in 5a38e2b with 2 regression tests (159 total): lstat real-0700 validation of store/decisions/evidence on every read path, retained prefix + skipped accounting + propagated evidence-limit diagnostic; check ok, lint 0 findings, test 159/159 passed (cold cache), build ok",
+    "Round 14 external re-review (Gemini Neon Medium on 5a38e2b): REV2-B01 and REV2-M01 (non-trailing-slash paths) verified fixed; 0C/0H/1M/0L residual REV3-M01 (store symlink validation bypass via trailing slash, '///' or '/.') -> fixed in 3e72c80 with 1 regression test (160 total): lexical std.path.normalize before every lstat/join across store validators, path builders and entry points for read and write paths, including symlinked decisions/ with trailing-slash root variants; check ok, lint 0 findings, test 160/160 passed (cold cache), build ok"
   ],
   "open_questions": [],
   "external_gates": [
-    "Re-run external blind adversarial review (model indicated by user) on 5a38e2b after Round 13 fixes",
+    "Re-run external blind adversarial review (model indicated by user) on 3e72c80 after Round 14 fixes",
     "Update PR to main and merge only after CI green and external review clean"
   ],
-  "next_action": "Repetir la revisión adversarial ciega externa sobre 5a38e2b; luego actualizar PR a main y fusionar solo con CI verde. Leer docs/HANDOFF.md."
+  "next_action": "Repetir la revisión adversarial ciega externa sobre 3e72c80; luego actualizar PR a main y fusionar solo con CI verde. Leer docs/HANDOFF.md."
 }

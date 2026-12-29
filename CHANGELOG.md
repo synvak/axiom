@@ -4,6 +4,9 @@ All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
 ## [0.2.0] - 2026-12-29
+### Fixed (Round 14 external re-review residual on 5a38e2b)
+- **REV3-M01 (store symlink validation bypass via trailing slash / `.` / `..`):** store paths are lexically normalized (`std.path.normalize`) before validation and before every join/path helper and store entry point, so `--store <symlink>/`, `--store <symlink>///`, `--store <symlink>/.` and symlink+`..` combinations are validated on the real final component and rejected consistently on read paths (`replay`, `inspect`, `resolve`, `compare`, `verify`) and write paths (`compare` live, `confirm-fixture`), including symlinked `decisions/` with root trailing-slash variants.
+- **Regression test:** `r14_rev3_m01_store_path_trailing_slash_and_dot_do_not_bypass_dir_validation`; full suite 160 tests.
 ### Fixed (Round 13 external re-review residuals on b1ee359)
 - **REV2-M01 (symlinked store directories on read paths):** every read path now validates existing `<store>`, `<store>/decisions` and `<store>/evidence` with `lstat` (real 0700 directory, never a symlink) before reading decisions, evidence, run references or fixture markers, so a symlinked store root or subdirectory fails closed in `compare`, `replay`, `inspect`, `resolve` and `verify`.
 - **REV2-B01 (16 MiB evidence quota overflow):** when the next case would exceed the evidence document cap, the previously retained case prefix is preserved in `recording/1` with the overflowing case dropped and counted in `skipped` (replayable/consistent planned counts), and the real evidence-limit diagnostic is propagated on stderr instead of being replaced by the generic missing-recording error.
