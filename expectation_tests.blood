@@ -292,5 +292,7 @@ test "r3_compare_and_replay_details_agree_on_contradiction_with_rule" {
             }
         }
         assert unstable_count == 2
+        // R5: each subject has exactly one (Unstable) verdict, never duplicated matched/violated ones.
+        assert d.subject_verdicts.len() == 2
     }
 }

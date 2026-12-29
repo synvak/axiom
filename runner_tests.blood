@@ -219,3 +219,76 @@ test "r4_binary_identity_resolves_symlinks_rejects_non_regular_and_caps_size" {
         assert compute_binary_identity(huge).is_none()
     }
 }
+
+
+test "r5_runner_streams_stdin_and_enforces_live_stderr_bound" {
+    provide { std.sys.Host } {
+        let script = "#!/bin/sh\n/usr/bin/head -c 70000 /dev/zero >&2\n/bin/cat >/dev/null\necho '{}'\n"
+        std.sys.write_text("target/r5_big_stderr.sh", script)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, "target/r5_big_stderr.sh")
+        let _ = std.sys.Process.run_status(ch)?
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "big_err", binary_path: "target/r5_big_stderr.sh" }]
+        }
+        // > 64 KiB input forces multiple stdin writes while stderr crosses its bound.
+        let chunk = "x"
+        for _ in 0..14 {
+            chunk = "${chunk}${chunk}"
+        }
+        let inp = Value.Object([
+            ObjectEntry { key: "a", value: Value.Str(chunk.clone()) }
+            ObjectEntry { key: "b", value: Value.Str(chunk.clone()) }
+            ObjectEntry { key: "c", value: Value.Str(chunk.clone()) }
+            ObjectEntry { key: "d", value: Value.Str(chunk) }
+        ])
+        let budget = budget_new(5, 2000)
+        let res = observe_subject_process(cat, "big_err", inp, mut budget)
+        assert res == Attempt.Err(.OutputLimit)
+    }
+}
+
+test "r5_binary_identity_hashes_bytes_beyond_first_chunk" {
+    provide { std.sys.Host } {
+        let path1 = "/tmp/axiom_r5_chunk_identity_1"
+        let path2 = "/tmp/axiom_r5_chunk_identity_2"
+        let _ = try std.sys.Fs.remove(path1)
+        let _ = try std.sys.Fs.remove(path2)
+        let unit = "0123456789abcdef"
+        let body = unit
+        for _ in 0..12 {
+            body = "${body}${body}"
+        }
+        // 16 * 2^12 = 65536 bytes; append 4464 bytes of 'Z' -> 70000 bytes
+        let tail = "Z"
+        for _ in 0..13 {
+            tail = "${tail}${tail}"
+        }
+        let tail2 = tail[0..4464]
+        let content = "${body}${tail2}"
+        assert content.len() == 70000
+        std.sys.write_text(path1, content)?
+        let expected = r5_fnv_identity(content)
+        let id1 = compute_binary_identity(path1)
+        assert id1 == .Some(expected)
+        // Change a byte beyond the first 64 KiB chunk while keeping length: identity must change.
+        let changed = content.replace("ZZZZ", "YYYY")
+        std.sys.write_text(path2, changed)?
+        let id2 = compute_binary_identity(path2)
+        assert id2.is_some()
+        assert id2 != id1
+        let _ = try std.sys.Fs.remove(path1)
+        let _ = try std.sys.Fs.remove(path2)
+    }
+}
+
+
+@overflow(wrap)
+priv fn r5_fnv_identity(content: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..content.len() {
+        h = (h ^ content.byte(i).to_u64()) * 1099511628211u64
+    }
+    "content:${content.len()}:$h"
+}

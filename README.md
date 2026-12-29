@@ -98,9 +98,10 @@ axiom compare \
   --catalog catalog.json \
   --cases 100 --seed 42 --format json
 
-# Read-only access to an external production store (requires approver proofs)
+# Read-only access to an external production store (signed approver proofs)
 axiom compare --recorded rec.json --store prod_store \
-  --approval-source approval_source.json --format json
+  --approval-source approval_source.json \
+  --approval-public-key approver_pubkey.txt --format json
 ```
 
 ## Exit Codes & Precedence
@@ -173,8 +174,8 @@ See [SECURITY.md](SECURITY.md) for our threat model, trust boundaries, and vulne
 
 - **Non-cryptographic digests:** AXIOM uses 64-bit FNV-1a digests for deterministic IDs, integrity checks, and content pins. They detect accidental corruption and consistency mismatches; they are **not** cryptographic signatures and do not defend against an adversary who can write to the local store or binaries.
 - **Local threat model:** The private evidence/decision stores protect against accidental overwrites, partial writes, inconsistent metadata, and agent/CLI misuse on a single operator machine. Protect the store directory with OS permissions and backups; AXIOM does not replace filesystem access control.
-- **Production approval boundary:** The CLI exposes only `axiom confirm-fixture` and requires `--fixture-demo`; it can never confirm a production decision. Production confirmation requires an external approver supplying an `ApprovalSource` through the internal approval port (`confirm_proposal_to_store`), with proofs bound to the exact proposal/event. Read-only commands can load a production store when the operator supplies `--approval-source <file>` (`approval_source/1`) with valid proofs; no agent command auto-approves business rules.
-- **Bounded runtime:** Live runner captures stdout/stderr live over pipes (1 MiB / 64 KiB limits) and aborts on overflow; campaigns enforce a cumulative retained-value budget; binary identity pins resolve symlinks, require regular files, cap artifact size and stream hashes; public text/JSON output escapes terminal control characters.
+- **Production approval boundary:** The CLI exposes only `axiom confirm-fixture` and requires `--fixture-demo`; it can never confirm a production decision. Production confirmation requires an external approver supplying an `ApprovalSource` through the internal approval port (`confirm_proposal_to_store`), with proofs bound to the exact proposal/event. Read-only commands can load a production store only when the operator supplies an Ed25519-signed `--approval-source <file>` (`approval_source/2`) together with the out-of-band trusted `--approval-public-key <file>`; these invocations never write evidence or lock files into the production store (`evidence_id` is `"none"`). No agent command auto-approves business rules.
+- **Bounded runtime:** Live runner streams stdin via non-blocking `write_some` while draining stdout/stderr live over pipes (1 MiB / 64 KiB limits) and aborts on overflow; campaigns enforce a 120 s wall-clock deadline plus cumulative retained-value budgets (compare and verify); decision/evidence writes use durable `write_durable(..., Stable)`; binary identity pins resolve symlinks, require regular files, cap artifact size and stream hashes; human text outputs escape C0/DEL/C1 control characters while canonical JSON preserves the `ax-json-1` contract bytes (escaping only U+0000–U+001F).
 
 ## Contributing
 

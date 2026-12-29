@@ -92,7 +92,7 @@ priv fn verify_subject_live(
     suite: RegressionSuite,
     cat: TrustedCatalog,
     subject_id: str,
-) -> ComparisonResult needs { std.sys.Fs, std.sys.Process } fails { VerifyError } {
+) -> ComparisonResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
     let rs = RuleScope {
         scope: suite.scope.clone()
         domain: suite.domain.clone()
@@ -108,7 +108,7 @@ priv fn verify_subject_live_recorded(
     cat: TrustedCatalog,
     subject_id: str,
     _rs: RuleScope,
-) -> VerifyOutput needs { std.sys.Fs, std.sys.Process } fails { VerifyError } {
+) -> VerifyOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
     if suite.cases.is_empty() {
         fail VerifyError { message: "regression suite has no applicable rules (empty suite rejected)" }
     }
@@ -128,40 +128,53 @@ priv fn verify_subject_live_recorded(
         fail VerifyError { message: "regression suite exceeds global essential attempt budget" }
     }
     let budget = budget_new(cap, 2000)
+    let deadline_ns = std.perf.now_ns() + MAX_CAMPAIGN_DEADLINE_MS * 1000000
+    let retained_bytes: u64 = 0
     let recorded_cases: Vec<RecordedCase> = []
 
     for c in suite.cases {
+        if std.perf.now_ns() >= deadline_ns {
+            fail VerifyError { message: "verify wall-clock deadline exceeded before case '${c.rule_id}'" }
+        }
+        let input_bytes = retained_value_bytes(c.input)
+        if retained_bytes + input_bytes > MAX_CAMPAIGN_RETAINED_BYTES {
+            fail VerifyError { message: "verify retained-value byte budget exceeded before case '${c.rule_id}'" }
+        }
+        retained_bytes += input_bytes
         let attempts: Vec<Attempt> = []
         for _ in 0..3 {
-            attempts.push(observe_subject_process(pinned_cat, subject_id, c.input, mut budget))
+            attempts.push(observe_subject_process_until(pinned_cat, subject_id, c.input, mut budget, deadline_ns))
         }
         let rc = RecordedCase {
             id: c.rule_id.clone()
             input: c.input.clone()
             series: [SubjectSeries { subject: subject_id.clone(), attempts: move attempts }]
         }
+        let rec_bytes = retained_recorded_bytes(rc)
+        if retained_bytes + rec_bytes > MAX_CAMPAIGN_RETAINED_BYTES {
+            fail VerifyError { message: "verify retained-value byte budget exceeded at case '${c.rule_id}'" }
+        }
+        retained_bytes += rec_bytes
         recorded_cases.push(move rc)
     }
 
-    // R4-L3: route verification through the same recording -> expectations projection used
-    // by compare and replay, so status, counts and details can never diverge.
+    // R4-L3/R5: serialize before moving the cases into the recording (removes the full-copy
+    // clone while keeping the same recording -> expectations projection).
+    let spec = VerificationEvidenceSpec {
+        scope: suite.scope.clone()
+        domain: suite.domain.clone()
+        policy: suite.policy.clone()
+        subject: subject_id.clone()
+    }
+    let recording_json = serialize_verification_evidence(spec, recorded_cases)?
     let recording = Recording {
         scope: suite.scope.clone()
         domain: suite.domain.clone()
         policy: suite.policy.clone()
         subjects: [subject_id.clone()]
-        cases: recorded_cases.clone()
+        cases: recorded_cases
     }
     let evaluated = evaluate_recording_with_expectations(recording, table)
-    let recording_json = serialize_verification_evidence(
-        VerificationEvidenceSpec {
-            scope: suite.scope.clone()
-            domain: suite.domain.clone()
-            policy: suite.policy.clone()
-            subject: subject_id.clone()
-        },
-        recorded_cases,
-    )?
     VerifyOutput {
         comparison: evaluated.comparison
         details: evaluated.details

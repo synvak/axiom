@@ -462,18 +462,142 @@ test "r4_confirm_fixture_failure_never_poisons_store_and_missing_log_signs_fail_
             .Err(e) => assert e.kind == .Corrupted
         }
         std.sys.Fs.remove(decision_fixture_marker_path(signs))?
+        // R5: an orphan lock file alone (e.g. failed fresh append) must NOT poison the store.
         std.sys.write_text(decision_lock_path(signs), "")?
         let l = try decision_store_load_verified(signs, .FixtureDemo, .None)
         match l {
+            .Ok(loaded) => assert loaded.events.len() == 0
+            .Err(_) => assert false
+        }
+        std.sys.Fs.remove(decision_lock_path(signs))?
+        std.sys.write_text(decision_initialized_path(signs), "decision-store/1\n")?
+        let i = try decision_store_load_verified(signs, .FixtureDemo, .None)
+        match i {
             .Ok(_) => assert false
             .Err(e) => assert e.kind == .Corrupted
         }
-        std.sys.Fs.remove(decision_lock_path(signs))?
+        std.sys.Fs.remove(decision_initialized_path(signs))?
         std.sys.write_text(decision_prev_log_path(signs), "{\"format\":\"decision_log/1\",\"events\":[]}")?
         let p = try decision_store_load_verified(signs, .FixtureDemo, .None)
         match p {
             .Ok(_) => assert false
             .Err(e) => assert e.kind == .Corrupted
         }
+    }
+}
+
+
+test "r5_missing_previous_generation_after_multi_event_log_fails_closed" {
+    provide { std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r5_prev_required"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r5_1", .FixtureDemo)?
+        let p2 = Proposal {
+            proposal_id: "p2"
+            rule_scope: rs
+            base_head: "e1"
+            case_id: "c2"
+            input: parse_strict_json("{\"initial\":20}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p2, "e2", "demo_r5_2", .FixtureDemo)?
+        assert std.sys.Fs.exists(decision_prev_log_path(store))?
+        std.sys.Fs.remove(decision_prev_log_path(store))?
+        let loaded = try decision_store_load_verified(store, .FixtureDemo, .None)
+        match loaded {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "r5_lock_only_fresh_store_is_usable_and_lock_is_never_unlinked" {
+    provide { std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r5_lock_only"
+        let _ = try std.sys.Fs.remove_tree(store)
+        std.sys.Fs.make_dir_all("${store}/decisions")?
+        std.sys.write_text(decision_lock_path(store), "")?
+        for i in 0..3 {
+            let prop = Proposal {
+                proposal_id: "p_${i}"
+                rule_scope: rs.clone()
+                base_head: if i == 0 { "genesis" } else { "e${i - 1}" }
+                case_id: "c${i}"
+                input: parse_strict_json("{\"initial\":${10 + i}}")?
+                expected: exp.clone()
+                status: "proposed"
+            }
+            let _ = confirm_fixture_proposal(store, prop, "e${i}", "demo_r5_${i}", .FixtureDemo)?
+            assert std.sys.Fs.exists(decision_lock_path(store))?
+        }
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 3
+    }
+}
+
+
+test "r5_post_lock_validation_failure_leaves_fresh_store_usable" {
+    provide { std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let store = "target/test_r5_post_lock_fail"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let big = "x"
+        for _ in 0..16 {
+            big = "${big}${big}"
+        }
+        let huge_entries: Vec<ObjectEntry> = []
+        for i in 0..16 {
+            huge_entries.push(ObjectEntry { key: "k${i}", value: Value.Str(big.clone()) })
+        }
+        let huge_prop = Proposal {
+            proposal_id: "p_huge"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_huge"
+            input: Value.Object(move huge_entries)
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let failed = try {
+            let _ = confirm_fixture_proposal(store, huge_prop, "e_huge", "demo_huge", .FixtureDemo)?
+            false
+        } catch {
+            StoreError { .. } => true
+            EventLogError { .. } => true
+            ApprovalError { .. } => true
+        }
+        assert failed
+        assert !std.sys.Fs.exists(decision_fixture_marker_path(store))?
+        assert !std.sys.Fs.exists(decision_initialized_path(store))?
+        assert !std.sys.Fs.exists(decision_log_path(store))?
+
+        // The same fresh store is still usable after the failed attempt (orphan lock tolerated).
+        let good_prop = Proposal {
+            proposal_id: "p_after_fail"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c_after"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, good_prop, "e_after", "demo_after", .FixtureDemo)?
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
     }
 }

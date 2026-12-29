@@ -171,16 +171,23 @@ test "r4_approval_source_roundtrip_and_cli_production_store_access" {
         }
         let event_proof = issue_event_approval_proof(ev, .Reviewed)?
         let source = ApprovalSource { proofs: [event_proof] }
-        let source_raw = serialize_approval_source(source)
-        let .Some(parsed_source) = parse_approval_source(source_raw) else {
+        let seed: [u8; 32] = [7u8; 32]
+        let pubkey = std.crypto.ed25519_public(seed)
+        let source_raw = serialize_approval_source(source, seed)
+        let .Some(parsed_source) = parse_approval_source(source_raw, pubkey) else {
             assert false
             return ()
         }
         assert parsed_source == source
+        // R5: a proof file signed by a different key is rejected.
+        let wrong_seed: [u8; 32] = [9u8; 32]
+        let wrong_pubkey = std.crypto.ed25519_public(wrong_seed)
+        assert parse_approval_source(source_raw, wrong_pubkey).is_none()
         // Closed format: extra field is rejected.
         let extra = source_raw.replace("\"format\":", "\"extra\":1,\"format\":")
-        assert parse_approval_source(extra).is_none()
+        assert parse_approval_source(extra, pubkey).is_none()
         std.sys.write_text("target/r4_approval_source.json", source_raw)?
+        std.sys.write_text("target/r4_approval_pub.txt", std.enc.hex_32(pubkey))?
 
         let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c_prod_cli\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
         std.sys.write_text("target/r4_prod_cli_rec.json", rec)?
@@ -196,21 +203,136 @@ test "r4_approval_source_roundtrip_and_cli_production_store_access" {
         // With an external approval_source/1 file, the read-only CLI loads the store and judges.
         let with_src = dispatch_cli([
             "compare", "--recorded", "target/r4_prod_cli_rec.json",
-            "--store", prod_store, "--approval-source", "target/r4_approval_source.json",
+            "--store", prod_store.clone(), "--approval-source", "target/r4_approval_source.json",
+            "--approval-public-key", "target/r4_approval_pub.txt",
             "--format", "json",
         ])
         assert with_src.exit_code == EXIT_VIOLATION
         assert with_src.stdout.contains("\"status\":\"violation\"")
         assert with_src.stderr.is_empty()
+        // R5: approval-source read access is strictly read-only (no evidence/lock files).
+        assert with_src.stdout.contains("\"evidence_id\":\"none\"")
+        assert !std.sys.Fs.exists("${prod_store}/evidence")?
+
+        // Missing public key is rejected before touching the store.
+        let no_key = dispatch_cli([
+            "compare", "--recorded", "target/r4_prod_cli_rec.json",
+            "--store", prod_store.clone(), "--approval-source", "target/r4_approval_source.json",
+            "--format", "json",
+        ])
+        assert no_key.exit_code == EXIT_REJECTED
+        assert no_key.stderr.contains("approval-public-key")
 
         // Invalid approval source file fails before touching the store.
-        std.sys.write_text("target/r4_approval_source.json", "{\"format\":\"approval_source/1\"}")?
+        std.sys.write_text("target/r4_approval_source.json", "{\"format\":\"approval_source/2\"}")?
         let bad_src = dispatch_cli([
             "compare", "--recorded", "target/r4_prod_cli_rec.json",
             "--store", "target/test_r4_prod_cli_store", "--approval-source", "target/r4_approval_source.json",
+            "--approval-public-key", "target/r4_approval_pub.txt",
             "--format", "json",
         ])
         assert bad_src.exit_code == EXIT_REJECTED
         assert bad_src.stderr.contains("approval source")
+    }
+}
+
+
+test "r5_approval_source_roundtrips_large_canonical_values" {
+    provide { std.sys.MemFs } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let big = "x"
+        for _ in 0..16 {
+            big = "${big}${big}"
+        }
+        assert big.len() == 65536
+        let inp = Value.Object([ObjectEntry { key: "blob", value: Value.Str(big) }])
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let ev = DecisionEvent {
+            event_id: "e_big_proof"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c_big"
+            input: inp
+            approval_ref: "review_big"
+            origin: .Reviewed
+            action: .Confirm
+            previous: .None
+            expected: .Some(exp)
+        }
+        let proof = issue_event_approval_proof(ev, .Reviewed)?
+        let source = ApprovalSource { proofs: [proof] }
+        let seed: [u8; 32] = [11u8; 32]
+        let pubkey = std.crypto.ed25519_public(seed)
+        let raw = serialize_approval_source(source, seed)
+        assert raw.len() > 65536
+        let .Some(parsed) = parse_approval_source(raw, pubkey) else {
+            assert false
+            return ()
+        }
+        assert parsed == source
+    }
+}
+
+
+test "r5_approval_source_verify_is_read_only" {
+    provide { std.sys.Host } {
+        let store = "target/test_r5_prod_verify"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let prop = Proposal {
+            proposal_id: "p_verify_prod"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "duplicate"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let proof = issue_approval_proof(prop, "review_verify_prod", .Reviewed)?
+        let _ = confirm_proposal_to_store(
+            store,
+            prop,
+            "e_verify_prod",
+            "review_verify_prod",
+            ApprovalSource { proofs: [proof] },
+            .Production,
+        )?
+        let ev = DecisionEvent {
+            event_id: "e_verify_prod"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "duplicate"
+            input: inp
+            approval_ref: "review_verify_prod"
+            origin: .Reviewed
+            action: .Confirm
+            previous: .None
+            expected: .Some(exp)
+        }
+        let event_proof = issue_event_approval_proof(ev, .Reviewed)?
+        let source = ApprovalSource { proofs: [event_proof] }
+        let seed: [u8; 32] = [13u8; 32]
+        let pubkey = std.crypto.ed25519_public(seed)
+        std.sys.write_text("target/r5_verify_src.json", serialize_approval_source(source, seed))?
+        std.sys.write_text("target/r5_verify_pub.txt", std.enc.hex_32(pubkey))?
+        std.sys.write_text(
+            "target/r5_verify_cat.json",
+            "{\"subjects\":[{\"id\":\"inv_apply_all\",\"path\":\"target/subjects/inv_apply_all\"}]}",
+        )?
+        let ver = dispatch_cli([
+            "verify", "--store", store.clone(),
+            "--scope", "inventario", "--domain", "orders-1",
+            "--subject", "inv_apply_all",
+            "--catalog", "target/r5_verify_cat.json",
+            "--approval-source", "target/r5_verify_src.json",
+            "--approval-public-key", "target/r5_verify_pub.txt",
+            "--format", "json",
+        ])
+        assert ver.exit_code == EXIT_VIOLATION
+        assert ver.stdout.contains("\"evidence_id\":\"none\"")
+        assert !std.sys.Fs.exists("${store}/evidence")?
+        assert !std.sys.Fs.exists("${store}/evidence/evidence.lock")?
     }
 }

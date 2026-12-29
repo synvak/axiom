@@ -196,7 +196,7 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
     let digest_str = compute_bytes_digest_str(payload_json)
     let digest_bytes = std.bytes.of_str(digest_str)
     let wrote_digest = try {
-        std.sys.Fs.write_atomic(dpath, digest_bytes)?
+        std.sys.Fs.write_durable(dpath, digest_bytes, .Stable)?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -208,7 +208,7 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
 
     let raw_bytes = std.bytes.of_str(payload_json)
     let wrote_data = try {
-        std.sys.Fs.write_atomic(path, raw_bytes)?
+        std.sys.Fs.write_durable(path, raw_bytes, .Stable)?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -452,7 +452,7 @@ priv fn store_put_evidence_bundle(
 
     match witness_opt {
         .Some(wj) => {
-            let ok = try { std.sys.Fs.write_atomic(wpath, std.bytes.of_str(wj))?; true } catch {
+            let ok = try { std.sys.Fs.write_durable(wpath, std.bytes.of_str(wj), .Stable)?; true } catch {
                 std.sys.IoError { .. } => false
             }
             if !ok {
@@ -463,7 +463,7 @@ priv fn store_put_evidence_bundle(
         }
         .None => {}
     }
-    let ok_meta = try { std.sys.Fs.write_atomic(mpath, std.bytes.of_str(meta_json))?; true } catch {
+    let ok_meta = try { std.sys.Fs.write_durable(mpath, std.bytes.of_str(meta_json), .Stable)?; true } catch {
         std.sys.IoError { .. } => false
     }
     if !ok_meta {
@@ -474,7 +474,7 @@ priv fn store_put_evidence_bundle(
     wrote_meta = true
 
     let digest_str = compute_bytes_digest_str(payload_json)
-    let ok_digest = try { std.sys.Fs.write_atomic(dpath, std.bytes.of_str(digest_str))?; true } catch {
+    let ok_digest = try { std.sys.Fs.write_durable(dpath, std.bytes.of_str(digest_str), .Stable)?; true } catch {
         std.sys.IoError { .. } => false
     }
     if !ok_digest {
@@ -485,7 +485,7 @@ priv fn store_put_evidence_bundle(
     }
     wrote_digest = true
 
-    let ok_data = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(payload_json))?; true } catch {
+    let ok_data = try { std.sys.Fs.write_durable(path, std.bytes.of_str(payload_json), .Stable)?; true } catch {
         std.sys.IoError { .. } => false
     }
     if !ok_data {

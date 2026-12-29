@@ -212,12 +212,13 @@ priv fn observe_case_live_recorded(
     case_id: str,
     input: Value,
     mut budget: Budget,
-) -> LiveObservedCase needs { std.sys.Fs, std.sys.Process } {
+    deadline_ns: u64,
+) -> LiveObservedCase needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let series: Vec<SubjectSeries> = []
     for sid in subject_ids {
         let attempts: Vec<Attempt> = []
         for _ in 0..3 {
-            attempts.push(observe_subject_process(cat, sid, input, mut budget))
+            attempts.push(observe_subject_process_until(cat, sid, input, mut budget, deadline_ns))
         }
         series.push(SubjectSeries { subject: sid.clone(), attempts: move attempts })
     }
@@ -239,8 +240,8 @@ priv fn observe_case_live(
     case_id: str,
     input: Value,
     mut budget: Budget,
-) -> CaseOutcome needs { std.sys.Fs, std.sys.Process } {
-    observe_case_live_recorded(cat, subject_ids, case_id, input, mut budget).outcome
+) -> CaseOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    observe_case_live_recorded(cat, subject_ids, case_id, input, mut budget, u64.MAX).outcome
 }
 
 priv fn run_live_campaign_with_evidence(
@@ -250,7 +251,20 @@ priv fn run_live_campaign_with_evidence(
     num_cases: u64,
     seed: u64,
     collect_evidence: bool,
-) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process } fails { VerifyError } {
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+    let deadline_ns = std.perf.now_ns() + MAX_CAMPAIGN_DEADLINE_MS * 1000000
+    run_live_campaign_with_evidence_deadline(spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns)?
+}
+
+priv fn run_live_campaign_with_evidence_deadline(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+    deadline_ns: u64,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
     let per_case = subject_ids.len() * 3
     let essential_cap = num_cases * per_case
     if essential_cap > MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS {
@@ -269,6 +283,9 @@ priv fn run_live_campaign_with_evidence(
     let witness_error: Option<str> = .None
 
     for idx in 0..num_cases {
+        if std.perf.now_ns() >= deadline_ns {
+            fail VerifyError { message: "campaign wall-clock deadline exceeded before case $idx" }
+        }
         let cid = "case_$idx"
         // R3-M01/B-02: bounded generation failure must abort the campaign, never inject null.
         let input = match generate_case_value_bounded(spec, seed, idx) {
@@ -280,7 +297,7 @@ priv fn run_live_campaign_with_evidence(
             fail VerifyError { message: "campaign retained-value byte budget exceeded before case $cid" }
         }
         retained_bytes += input_bytes
-        let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget)
+        let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns)
         let outcome = obs.outcome
         let rec_case = obs.recorded
         let case_extra = retained_outcome_bytes(outcome)
@@ -298,7 +315,7 @@ priv fn run_live_campaign_with_evidence(
         if collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
             if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
                 let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, 6) { cand =>
-                    let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget)
+                    let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget, deadline_ns)
                     let red_out = red_obs.outcome.clone()
                     (move red_out, .Some(red_obs.recorded))
                 }
@@ -364,6 +381,6 @@ priv fn run_live_campaign(
     subject_ids: [str],
     num_cases: u64,
     seed: u64,
-) -> ComparisonResult needs { std.sys.Fs, std.sys.Process } fails { VerifyError } {
+) -> ComparisonResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
     run_live_campaign_with_evidence(spec, cat, subject_ids, num_cases, seed, false)?.comparison
 }

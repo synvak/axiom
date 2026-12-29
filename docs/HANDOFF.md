@@ -3,7 +3,7 @@
 **Fecha:** 2026-12-29  
 **Rama activa (PR en curso):** `feat/f02-intent-memory`  
 **Base limpia (`main` / `origin/main`):** `b526386` (NO tocar ni fusionar a `main` hasta cerrar la puerta de calidad)  
-**Último commit de código en la rama:** `eec595d` (Ronda 3) + correcciones de Ronda 4 en el árbol de trabajo (pendientes de commit)  
+**Último commit de código en la rama:** `784f545` (Ronda 4) + correcciones de Ronda 5 en el árbol de trabajo (pendientes de commit)  
 **Compilador obligatorio:** Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`)
 
 ---
@@ -15,14 +15,15 @@
 - **Ronda 1** (`gpt-6.3-astra`, `medium`, sobre `6eca1e5`): 5C / 14A / 14M / 5B → 5C + P0/P1/P2 corregidos en `60a68e8`.
 - **Ronda 2** (`gpt-6.3-astra`, `medium`, sobre `60a68e8`): 0C / 8A / 10M / 3B → corregidos en `667b292`.
 - **Ronda 3 (auto-revisión ciega propia):** corregida y commiteada en `eec595d`.
-- **Ronda 4 (auto-revisión ciega propia sobre `eec595d`):** 14 hallazgos (evidencia grabada, rollback del almacén, precedencia/flags de resolve, controles terminales, stderr en vivo, identidad de binario, presupuesto de campaña, acceso producción con `approval_source/1`, proyección de verify, replay observation-only) → **todos corregidos en el árbol de trabajo con tests de regresión**, pendientes de commit.
-- **Estado local verificado:**
+- **Ronda 4 (auto-revisión ciega propia sobre `eec595d`):** 14 hallazgos → corregidos y commiteados en `784f545` (106/106 tests).
+- **Ronda 5 (auto-revisión ciega propia sobre `784f545`):** 0C / 4 altos únicos / ~9 medios únicos / ~8 bajos (contrato `ax-json-1`, `write_some` con topes vivos, lock del almacén nunca desenlazado + recarga dentro del lock, escritura de evidencia en store producción, `approval_source/2` firmada Ed25519 con clave pública out-of-band, `events.prev.json` ausente/vacío, escrituras durables, deadline 120 s, presupuesto de verify, flags huérfanos de resolve) → **todos C/A/M corregidos en el árbol de trabajo con tests de regresión**, pendientes de commit.
+- **Estado local (a verificar de nuevo tras los últimos tests):**
   - `blood check` → `ok: check`
   - `blood lint` → `ok: 0 lint findings`
-  - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=106 executed=106 passed=106 failed=0 skipped=0 refused=0`
+  - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=115 executed=115 passed=115 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
 - **Pendiente antes de fusionar a `main`:**
-  1. Commitear las correcciones de Ronda 4.
+  1. Verificar suite completa y commitear las correcciones de Ronda 5.
   2. Relanzar auto-revisión adversarial ciega sobre el HEAD resultante y repetir hasta 0C/0A/0M.
   3. Revisión adversarial ciega externa (modelo indicado por el usuario).
   4. Actualizar PR hacia `main` y fusionar solo con CI verde.
@@ -39,18 +40,17 @@
 
 ---
 
-## 3. Resumen de correcciones de Ronda 4 (en árbol antes de commit)
+## 3. Resumen de correcciones de Ronda 5 (en árbol antes de commit)
 
-- **Evidencia grabada:** `compare --recorded` y `resolve --recorded` usan el cargador compartido con `recording_meta/1` hermano; `verification/1` exige reglas que cubran todos los casos.
-- **Almacén de decisiones:** pre-flight sin mutar el almacén; validación de evento antes de lock/marker; rollback de marker/lock en fallo; `events.json` ausente con cualquier signo de historial falla cerrado.
-- **Resolve:** precedencia `inconclusive > violation > needs_decision` reportando todos los incidentes en modos vacío/lista/elección; rechazo de flags huérfanos; `--question` filtra listados; salidas de texto acotadas.
-- **Terminal:** `canonical_json` escapa DEL/C1; salidas de texto de report/replay/inbox escapan C0/DEL/C1.
-- **Runner / identidad:** stderr capturado en vivo por pipe con aborto >64 KiB; identidad de binario resuelve symlink, exige fichero regular, limita tamaño y hashea por chunks `read_at`.
-- **Campaña:** presupuesto acumulado de bytes retenidos; sin serializar recording/witness si no hay `--store`; overflow de witness devuelve `witness_error` sin abortar la comparación primaria.
-- **Producción:** codec `approval_source/1` y `--approval-source <file>` para lectura en `compare`/`verify`/`resolve`; CLI nunca confirma producción.
-- **Verify / replay:** `verify` comparte `evaluate_recording_with_expectations`; replay observation-only fuerza recuentos/estado coherentes.
+- **Canonización/terminal:** `canonical_json` respeta `ax-json-1` (solo U+0000–U+001F escapados; DEL/C1 UTF-8 directo); el escape C0/DEL/C1 queda en renderizadores de texto humano.
+- **Runner:** stdin en streaming con `write_some` no bloqueante en el mismo bucle que drena stdout/stderr con topes vivos; backoff con `Clock.sleep`; deadline global de campaña 120 s.
+- **Almacén de decisiones:** lock nunca se desenlaza; estado recargado dentro del lock (sin snapshot obsoleto); lock huérfano solo no envenena; `.initialized` + `events.prev.json` obligatorio y estricto; escrituras `write_durable(..., .Stable)`; rollback solo de marcadores propios.
+- **Approval source:** `approval_source/2` firmado con Ed25519 + `--approval-public-key` out-of-band; valores JSON crudos permiten >64 KiB; acceso producción con `--approval-source` es estrictamente read-only (`evidence_id=none`, sin evidence/locks).
+- **Resolve:** flags de propuesta rechazados salvo con `--option`/`--custom` (también con `--defer`/`--needs-context`).
+- **Verify/campaña:** presupuesto retenido y deadline en verify; sin clonar el recording completo; deadline en compare.
+- **Otros:** veredicto Unstable único por sujeto; `confirm-fixture` no imprime ruta de máquina; ayuda coherente con dos sujetos; tests de identidad más allá de 64 KiB, stderr con input grande, cola de fallo post-lock y verify de producción read-only.
 
-Detalle completo en `docs/progress/0.2.0.md` (sección Ronda 4) y `CHANGELOG.md`.
+Detalle completo en `docs/progress/0.2.0.md` (sección Ronda 5) y `CHANGELOG.md`.
 
 ---
 

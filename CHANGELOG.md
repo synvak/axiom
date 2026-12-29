@@ -18,14 +18,23 @@ Until `1.0.0`, version numbers represent internal verified milestones; external 
 - **M09/M10:** summaries/details derived from the definitive post-contradiction classification; shared expectation engine and domain-level profile/exit constants.
 - **B01/B02/B03:** UTF-8 safe diagnostic truncation, single `AXIOM replay` header, and `--version` lists proposal/decision/suite profiles.
 
+### Fixed (Round 5 self blind reviews)
+- **Canonical contract (`ax-json-1`):** `canonical_json` once again escapes only U+0000–U+001F and emits DEL/C1 as direct UTF-8 bytes; terminal neutralization lives exclusively in human text renderers, never in identity/approval bytes or machine JSON.
+- **Runner live bounds:** stdin is streamed with non-blocking `write_some` in the same loop that drains stdout/stderr, so the 1 MiB/64 KiB limits abort immediately even with >64 KiB inputs; polling sleeps briefly when idle instead of busy-spinning.
+- **Decision store locking/durability:** the lock inode is never unlinked; state is re-read inside the lock instead of trusting a stale fresh-store snapshot; orphan lock-only stores remain usable; `.initialized` markers and missing/empty/non-prefix `events.prev.json` checks fail closed; confirmed writes use `write_durable(..., .Stable)`; failed attempts roll back only markers they created.
+- **Signed external approval source:** `approval_source/2` is signed with Ed25519 and requires an out-of-band `--approval-public-key <file>`; proofs embed raw JSON values so canonical inputs >64 KiB round-trip; production `--approval-source` access never writes evidence or lock files (`evidence_id` `"none"`).
+- **Resolve flags:** `--proposal-id`, `--base-head` and `--out` are rejected unless an actual proposal choice (`--option`/`--custom`) was selected, including `--defer`/`--needs-context`.
+- **Campaign/verify budgets:** compare and verify enforce a 120 s monotonic wall-clock deadline; verify enforces the cumulative retained-value byte budget and no longer clones the full recording before serialization.
+- **Projection/UX/tests:** unstable subjects receive one Unstable verdict (no duplicate Matched/Violated verdict); `confirm-fixture` stdout no longer prints the machine store path; help text matches the two-subject live CLI; added regression tests for chunk-boundary identity hashing, large-input live stderr bounds, prev-generation absence, post-lock failure recovery, signed/production read-only verify, and orphan resolve flags.
+
 ### Fixed (Round 4 self blind reviews)
 - **Recorded evidence:** `compare --recorded` and `resolve --recorded` share the sibling `recording_meta/1` loader with `replay`; `verification/1` is rejected unless effective rules cover every case, so it can never false-green as `observed_ok`.
 - **Decision store rollback:** `confirm-fixture`/append validates the store and event before creating any lock or fixture marker, rolls back a newly created marker/lock on failure, and never poisons a production store; missing `events.json` fails closed when any history sign (previous generation, lock, or marker) exists.
 - **Resolve precedence and flags:** exit precedence matches `finalize_comparison` (`inconclusive > violation > needs_decision`) in empty/list/choice modes, all incidents are reported, orphan `--proposal-id/--base-head/--out` flags are rejected outside proposal mode, and `--question` filters listings.
-- **Terminal safety:** canonical JSON escapes DEL/C1 controls, and report/replay/inbox text outputs neutralize C0/DEL/C1 control characters; replay and resolve text outputs are bounded by `MAX_REPORT_TEXT_BYTES`.
+- **Terminal safety:** report/replay/inbox text outputs neutralize C0/DEL/C1 control characters; replay and resolve text outputs are bounded by `MAX_REPORT_TEXT_BYTES`.
 - **Runner and identity:** stderr is captured live through a pipe and aborts above 64 KiB (no temp-file/stat bypass); binary identity resolves symlink targets, requires a regular file, caps artifact size, and streams the content hash via `read_at` chunks.
 - **Campaign bounds:** live campaigns enforce a cumulative retained-value byte budget, skip recording/witness serialization when `--store` is absent, and report witness overflow as a diagnostic `witness_error` without aborting the campaign or losing the primary comparison.
-- **Production read-only access:** added external `approval_source/1` codec and `--approval-source <file>` for `compare`/`verify`/`resolve`; the CLI still can never confirm production decisions.
+- **Production read-only access:** added external `approval_source` signed codec and `--approval-source <file>` for `compare`/`verify`/`resolve`; the CLI still can never confirm production decisions.
 - **Verify projection:** `verify` routes through the shared `evaluate_recording_with_expectations` projection so details, counts and categories match compare/replay.
 - **Observation-only replay:** forced inconclusive comparison keeps JSON counts/cases/status consistent.
 

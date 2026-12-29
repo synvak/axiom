@@ -97,11 +97,18 @@ priv fn apply_rule_to_case(base: CaseOutcome, rule: ExpectationRule) -> Evaluate
             any_violated = true
         }
         for s in p.subjects {
-            verdicts.push(SubjectVerdict {
-                subject: s.clone()
-                kind: if matched { SubjectVerdictKind.Matched } else { SubjectVerdictKind.Violated }
-                observed_canonical: .Some(p.canonical.clone())
-            })
+            // R5: an unstable subject gets a single Unstable verdict below, never a
+            // duplicate Matched/Violated verdict alongside it.
+            let is_unstable = for u in base.unstable_subjects {
+                if u == s { break true }
+            } else { false }
+            if !is_unstable {
+                verdicts.push(SubjectVerdict {
+                    subject: s.clone()
+                    kind: if matched { SubjectVerdictKind.Matched } else { SubjectVerdictKind.Violated }
+                    observed_canonical: .Some(p.canonical.clone())
+                })
+            }
         }
     }
 

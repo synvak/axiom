@@ -289,24 +289,27 @@ test "r4_recorded_shared_meta_and_verification_rule_coverage" {
     }
 }
 
-test "r4_terminal_controls_escaped_in_text_replay_resolve_and_proposal_json" {
+test "r4_r5_terminal_controls_text_escaping_and_canonical_json_contract" {
     provide { std.sys.Host } {
         let _ = try std.sys.Fs.remove("target/r4_ctrl_rec.meta.json")
         let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"label\":\"a\\u0085b\\u007fc\\u001bd\",\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"label\":\"x\\u009by\",\"stock\":4}},{\"kind\":\"value\",\"value\":{\"label\":\"x\\u009by\",\"stock\":4}},{\"kind\":\"value\",\"value\":{\"label\":\"x\\u009by\",\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"label\":\"y\\u0085z\",\"stock\":5}},{\"kind\":\"value\",\"value\":{\"label\":\"y\\u0085z\",\"stock\":5}},{\"kind\":\"value\",\"value\":{\"label\":\"y\\u0085z\",\"stock\":5}}]}]}]}"
         std.sys.write_text("target/r4_ctrl_rec.json", rec)?
+
+        // R5: ax-json-1 emits DEL/C1 as direct UTF-8 bytes, escaping only U+0000..U+001F.
+        let c1v = parse_strict_json("\"\\u0085\"")?
+        assert canonical_json(c1v) == "\"\u{85}\""
+        let delv = parse_strict_json("\"\\u007f\"")?
+        assert canonical_json(delv) == "\"\u{7f}\""
 
         let cmp_txt = dispatch_cli(["compare", "--recorded", "target/r4_ctrl_rec.json", "--format", "text"])
         assert cmp_txt.exit_code == EXIT_NEEDS_DECISION
         assert !cmp_txt.stdout.contains("\u{85}")
         assert !cmp_txt.stdout.contains("\u{7f}")
         assert !cmp_txt.stdout.contains("\u{1b}")
-        assert cmp_txt.stdout.contains("\\u0085")
-        assert cmp_txt.stdout.contains("\\u007f")
+        assert cmp_txt.stdout.contains("a?b?c\\u001bd")
 
         let cmp_json = dispatch_cli(["compare", "--recorded", "target/r4_ctrl_rec.json", "--format", "json"])
         assert cmp_json.exit_code == EXIT_NEEDS_DECISION
-        assert !cmp_json.stdout.contains("\u{85}")
-        assert !cmp_json.stdout.contains("\u{7f}")
         assert !cmp_json.stdout.contains("\u{1b}")
         assert cmp_json.stdout.contains("\"status\":\"needs_decision\"")
 
@@ -317,24 +320,24 @@ test "r4_terminal_controls_escaped_in_text_replay_resolve_and_proposal_json" {
         assert !rep_txt.stdout.contains("\u{85}")
         assert !rep_txt.stdout.contains("\u{7f}")
         assert !rep_txt.stdout.contains("\u{1b}")
-        assert rep_txt.stdout.contains("\\u0085")
+        assert rep_txt.stdout.contains("a?b?c\\u001bd")
 
         let list_txt = dispatch_cli(["resolve", "--recorded", "target/r4_ctrl_rec.json"])
         assert list_txt.exit_code == EXIT_NEEDS_DECISION
         assert !list_txt.stdout.contains("\u{85}")
         assert !list_txt.stdout.contains("\u{7f}")
         assert !list_txt.stdout.contains("\u{1b}")
-        assert list_txt.stdout.contains("\\u0085")
+        assert list_txt.stdout.contains("a?b?c\\u001bd")
 
+        // Machine JSON preserves canonical contract bytes (raw DEL/C1, escaped ESC).
         let prop = dispatch_cli([
             "resolve", "--recorded", "target/r4_ctrl_rec.json",
             "--question", "q_1", "--option", "1", "--proposal-id", "p_ctrl",
         ])
         assert prop.exit_code == EXIT_OK
-        assert !prop.stdout.contains("\u{85}")
-        assert !prop.stdout.contains("\u{7f}")
         assert !prop.stdout.contains("\u{1b}")
-        assert prop.stdout.contains("\\u0085")
+        assert prop.stdout.contains("\u{85}")
+        assert prop.stdout.contains("\u{7f}")
         let parsed = parse_proposal(prop.stdout)?
         assert parsed.proposal_id == "p_ctrl"
     }
@@ -399,5 +402,21 @@ test "r4_resolve_precedence_incidents_orphans_and_question_filter" {
         let missing_q = dispatch_cli(["resolve", "--recorded", "target/r4_two_q.json", "--question", "q_99"])
         assert missing_q.exit_code == EXIT_REJECTED
         assert missing_q.stderr.contains("not found")
+    }
+}
+
+
+test "r5_resolve_orphan_proposal_flags_rejected_with_defer_or_needs_context" {
+    provide { std.sys.Host } {
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":5}},{\"kind\":\"value\",\"value\":{\"stock\":5}},{\"kind\":\"value\",\"value\":{\"stock\":5}}]}]}]}"
+        std.sys.write_text("target/r5_defer_rec.json", rec)?
+        let d1 = dispatch_cli(["resolve", "--recorded", "target/r5_defer_rec.json", "--defer", "--out", "target/r5_should_not_exist.json"])
+        assert d1.exit_code == EXIT_REJECTED
+        assert d1.stderr.contains("only valid with a proposal choice")
+        let d2 = dispatch_cli(["resolve", "--recorded", "target/r5_defer_rec.json", "--needs-context", "--proposal-id", "p_x"])
+        assert d2.exit_code == EXIT_REJECTED
+        let d3 = dispatch_cli(["resolve", "--recorded", "target/r5_defer_rec.json", "--defer", "--base-head", "head_x"])
+        assert d3.exit_code == EXIT_REJECTED
+        assert !std.sys.Fs.exists("target/r5_should_not_exist.json")?
     }
 }

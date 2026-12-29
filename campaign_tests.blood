@@ -346,3 +346,18 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
         assert out.stderr.contains("retained-value")
     }
 }
+
+
+test "r5_campaign_wall_clock_deadline_rejects_before_spawning" {
+    provide { std.sys.Host } {
+        let spec = parse_domain_spec(std.sys.Fs.read_text("tests/fixtures/input.json")?)?
+        let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}")?
+        let res = try {
+            let _ = run_live_campaign_with_evidence_deadline(spec, cat, ["old_inv", "new_inv"], 2, 42, false, 0)?
+            false
+        } catch {
+            VerifyError { message } => message.contains("deadline")
+        }
+        assert res
+    }
+}

@@ -273,9 +273,10 @@ priv fn authorize_decision_event(
 }
 
 // External approval-source proof file: lets read-only CLI commands (verify/compare/resolve)
-// load a Production decision store when an external approver supplies the proofs. The CLI
-// still never exposes production confirmation/append.
-pub const PROFILE_APPROVAL_SOURCE: str = "approval_source/1"
+// load a Production decision store when an external approver supplies proofs signed with
+// an Ed25519 key whose public key is supplied out-of-band by the operator. The CLI still
+// never exposes production confirmation/append.
+pub const PROFILE_APPROVAL_SOURCE: str = "approval_source/2"
 
 priv fn origin_tag(o: ApprovalOrigin) -> str {
     match o {
@@ -297,7 +298,17 @@ priv fn parse_action_tag(s: str) -> Option<DecisionAction> {
     .None
 }
 
+priv fn canonical_value_or_null(s: str) -> Value {
+    match try parse_strict_json(s) {
+        .Ok(v) => v
+        .Err(_) => Value.Null
+    }
+}
+
 priv fn proof_to_value(p: ApprovalProof) -> Value {
+    // R5: input/expected are embedded as JSON values, not quoted strings, so valid proofs
+    // whose canonical JSON exceeds MAX_STRING_BYTES (64 KiB) round-trip through the strict
+    // parser without hitting the decoded-string limit.
     let entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "approval_ref", value: Value.Str(p.approval_ref.clone()) }
         ObjectEntry { key: "origin", value: Value.Str(origin_tag(p.origin)) }
@@ -308,7 +319,7 @@ priv fn proof_to_value(p: ApprovalProof) -> Value {
         ObjectEntry { key: "domain", value: Value.Str(p.bound_scope.domain.clone()) }
         ObjectEntry { key: "policy", value: Value.Str(p.bound_scope.policy.clone()) }
         ObjectEntry { key: "base_head", value: Value.Str(p.bound_base_head.clone()) }
-        ObjectEntry { key: "input_canonical", value: Value.Str(p.bound_input_canonical.clone()) }
+        ObjectEntry { key: "input_canonical", value: canonical_value_or_null(p.bound_input_canonical) }
         ObjectEntry { key: "digest", value: Value.Str("${p.bound_digest}") }
     ]
     entries.push(ObjectEntry {
@@ -318,17 +329,19 @@ priv fn proof_to_value(p: ApprovalProof) -> Value {
             .None => Value.Null
         }
     })
-    entries.push(ObjectEntry {
-        key: "expected_canonical"
-        value: match p.bound_expected_canonical {
-            .Some(v) => Value.Str(v.clone())
-            .None => Value.Null
+    match p.bound_expected_canonical {
+        .Some(v) => {
+            entries.push(ObjectEntry {
+                key: "expected_canonical"
+                value: canonical_value_or_null(v)
+            })
         }
-    })
+        .None => {}
+    }
     Value.Object(move entries)
 }
 
-priv fn serialize_approval_source(source: ApprovalSource) -> str {
+priv fn serialize_approval_source_unsigned(source: ApprovalSource) -> str {
     let items: Vec<Value> = []
     for p in source.proofs {
         items.push(proof_to_value(p))
@@ -338,6 +351,37 @@ priv fn serialize_approval_source(source: ApprovalSource) -> str {
         ObjectEntry { key: "proofs", value: Value.Array(move items) }
     ])
     canonical_json(root)
+}
+
+priv fn serialize_approval_source(source: ApprovalSource, seed: [u8; 32]) -> str {
+    let unsigned = serialize_approval_source_unsigned(source)
+    let sig = std.crypto.ed25519_sign_bytes(seed, unsigned)
+    let sig_hex = std.enc.hex_str(sig)
+    let items: Vec<Value> = []
+    for p in source.proofs {
+        items.push(proof_to_value(p))
+    }
+    let root = Value.Object([
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_APPROVAL_SOURCE) }
+        ObjectEntry { key: "proofs", value: Value.Array(move items) }
+        ObjectEntry { key: "signature", value: Value.Str(sig_hex) }
+    ])
+    canonical_json(root)
+}
+
+pub fn parse_approval_public_key(raw: str) -> Option<[u8; 32]> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() != 64 {
+        return .None
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let n = try { std.enc.hex_decode(trimmed, mut key)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    if n != 32 {
+        return .None
+    }
+    .Some(key)
 }
 
 priv fn expect_proof_str(entries: [ObjectEntry], key: str) -> Option<str> {
@@ -351,10 +395,14 @@ priv fn parse_proof_value(v: Value) -> Option<ApprovalProof> {
     let .Object(entries) = v else {
         return .None
     }
-    if entries.len() != 13 {
+    if entries.len() != 12 && entries.len() != 13 {
         return .None
     }
+    let has_expected = false
     for e in entries {
+        if e.key == "expected_canonical" {
+            has_expected = true
+        }
         if e.key != "approval_ref"
             && e.key != "origin"
             && e.key != "action"
@@ -371,6 +419,12 @@ priv fn parse_proof_value(v: Value) -> Option<ApprovalProof> {
         {
             return .None
         }
+    }
+    if entries.len() == 12 && has_expected {
+        return .None
+    }
+    if entries.len() == 13 && !has_expected {
+        return .None
     }
     let approval_ref = match obj_field(entries, "approval_ref") {
         .Some(Value.Str(s)) if is_valid_id(s) => s
@@ -419,14 +473,14 @@ priv fn parse_proof_value(v: Value) -> Option<ApprovalProof> {
         .Some(Value.Str(s)) if is_valid_id(s) => .Some(s)
         _ => return .None
     }
-    let bound_input_canonical = match expect_proof_str(entries, "input_canonical") {
-        .Some(s) => s
+    let bound_input_value = match obj_field(entries, "input_canonical") {
+        .Some(iv) => iv
         .None => return .None
     }
+    let bound_input_canonical = canonical_json(bound_input_value)
     let bound_expected_canonical: Option<str> = match obj_field(entries, "expected_canonical") {
-        .Some(Value.Null) => .None
-        .Some(Value.Str(s)) => .Some(s)
-        _ => return .None
+        .Some(ev) => .Some(canonical_json(ev))
+        .None => .None
     }
     let digest_str = match expect_proof_str(entries, "digest") {
         .Some(s) => s
@@ -451,7 +505,7 @@ priv fn parse_proof_value(v: Value) -> Option<ApprovalProof> {
     })
 }
 
-pub fn parse_approval_source(raw: str) -> Option<ApprovalSource> {
+pub fn parse_approval_source(raw: str, public_key: [u8; 32]) -> Option<ApprovalSource> {
     let root = match try parse_strict_json(raw) {
         .Ok(v) => v
         .Err(_) => return .None
@@ -459,17 +513,28 @@ pub fn parse_approval_source(raw: str) -> Option<ApprovalSource> {
     let .Object(entries) = root else {
         return .None
     }
-    if entries.len() != 2 {
+    if entries.len() != 3 {
         return .None
     }
     for e in entries {
-        if e.key != "format" && e.key != "proofs" {
+        if e.key != "format" && e.key != "proofs" && e.key != "signature" {
             return .None
         }
     }
     match obj_field(entries, "format") {
         .Some(Value.Str(s)) if s == PROFILE_APPROVAL_SOURCE => {}
         _ => return .None
+    }
+    let sig_hex = match obj_field(entries, "signature") {
+        .Some(Value.Str(s)) if s.len() == 128 => s
+        _ => return .None
+    }
+    let sig_buf: [u8; 64] = [0u8; 64]
+    let sig_n = try { std.enc.hex_decode(sig_hex, mut sig_buf)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    if sig_n != 64 {
+        return .None
     }
     let .Some(Value.Array(items)) = obj_field(entries, "proofs") else {
         return .None
@@ -484,5 +549,10 @@ pub fn parse_approval_source(raw: str) -> Option<ApprovalSource> {
             .None => return .None
         }
     }
-    return .Some(ApprovalSource { proofs: move proofs })
+    let source = ApprovalSource { proofs: move proofs }
+    let unsigned = serialize_approval_source_unsigned(source)
+    if std.crypto.ed25519_verify_bytes(public_key, unsigned, sig_buf) != .Valid {
+        return .None
+    }
+    .Some(source)
 }

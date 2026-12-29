@@ -3,6 +3,7 @@ namespace axiom
 pub const MAX_STDERR_BYTES: u64 = 65536
 pub const MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS: u64 = 6000
 pub const MAX_BINARY_BYTES: u64 = 33554432
+pub const MAX_CAMPAIGN_DEADLINE_MS: u64 = 120000
 
 @derive(Eq)
 pub struct TrustedSubject {
@@ -137,7 +138,17 @@ priv fn observe_subject_process(
     subject_id: str,
     input: Value,
     mut budget: Budget,
-) -> Attempt needs { std.sys.Fs, std.sys.Process } {
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    observe_subject_process_until(cat, subject_id, input, mut budget, u64.MAX)
+}
+
+priv fn observe_subject_process_until(
+    cat: TrustedCatalog,
+    subject_id: str,
+    input: Value,
+    mut budget: Budget,
+    deadline_ns: u64,
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !budget_reserve(mut budget) {
         return Attempt.Err(.Cancelled)
     }
@@ -191,7 +202,15 @@ priv fn observe_subject_process(
     let cmd = std.sys.command(resolved_bin)
     cmd.env = .Some([])
     cmd.cwd = work_dir.clone()
-    std.sys.timeout(mut cmd, budget.attempt_timeout_ms * 1000000)
+    let now_ns = std.perf.now_ns()
+    if deadline_ns != u64.MAX && now_ns >= deadline_ns {
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Attempt.Err(.Cancelled)
+    }
+    let attempt_ns = budget.attempt_timeout_ms * 1000000
+    let remaining_budget_ns = if deadline_ns == u64.MAX { attempt_ns } else { deadline_ns - now_ns }
+    let effective_timeout_ns = if remaining_budget_ns < attempt_ns { remaining_budget_ns } else { attempt_ns }
+    std.sys.timeout(mut cmd, effective_timeout_ns)
 
     let opts = std.sys.SpawnOptions.piped()
     let child = try { std.sys.spawn_io(cmd, opts)? } catch {
@@ -204,32 +223,52 @@ priv fn observe_subject_process(
         }
     }
 
-    let write_err: Option<std.sys.IoKind> = try {
-        child.write_all(payload_bytes)?
-        .None
-    } catch {
-        std.sys.IoError { kind, .. } => .Some(kind)
-    }
-    if write_err is .Some(kind) {
-        std.sys.IoChild.abort(move child)
-        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
-        if kind == .TimedOut {
-            return Attempt.Err(.Timeout)
-        }
-        return Attempt.Err(.SpawnError)
-    }
-    child.close_stdin()
-
-    // R4: bounded live capture of BOTH stdout (1 MiB) and stderr (64 KiB) through pipes.
-    // stderr is never spooled to disk, and an overflowing stream aborts the child at once.
+    // R5: stream stdin with non-blocking write_some while draining stdout/stderr under
+    // live byte bounds in the SAME loop. write_all would drain pipes internally without
+    // enforcing MAX_JSON_BYTES/MAX_STDERR_BYTES until stdin finished.
     let out_buf = std.bytes.Bytes.new()
     let err_buf = std.bytes.Bytes.new()
+    let write_off: u64 = 0
+    let stdin_done = false
     let read_err: Option<std.sys.IoKind> = .None
     let over_limit = false
     let exited = false
-    let deadline_ns = std.perf.now_ns() + budget.attempt_timeout_ms * 1000000
+    let deadline_ns_local = std.perf.now_ns() + effective_timeout_ns
     let timed_out = false
     while !exited && !over_limit && !timed_out && read_err.is_none() {
+        let progressed = false
+        if !stdin_done {
+            if write_off >= payload_bytes.len() {
+                child.close_stdin()
+                stdin_done = true
+                progressed = true
+            } else {
+                let remaining = payload_bytes.len() - write_off
+                let want = if remaining > 65536u64 { 65536u64 } else { remaining }
+                let chunk = payload_bytes[write_off..write_off + want]
+                let nw = try { child.write_some(chunk)? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind == .WouldBlock {
+                            0
+                        } else if kind == .BrokenPipe {
+                            child.close_stdin()
+                            stdin_done = true
+                            0
+                        } else if kind == .TimedOut {
+                            timed_out = true
+                            0
+                        } else {
+                            read_err = .Some(kind)
+                            0
+                        }
+                    }
+                }
+                if nw > 0 {
+                    write_off += nw
+                    progressed = true
+                }
+            }
+        }
         let n_out = try { child.read_stdout_within(mut out_buf, 0)? } catch {
             std.sys.IoError { kind, .. } => {
                 if kind != .TimedOut {
@@ -237,6 +276,9 @@ priv fn observe_subject_process(
                 }
                 0
             }
+        }
+        if n_out > 0 {
+            progressed = true
         }
         if out_buf.len() > MAX_JSON_BYTES {
             over_limit = true
@@ -250,12 +292,13 @@ priv fn observe_subject_process(
                 0
             }
         }
+        if n_err > 0 {
+            progressed = true
+        }
         if err_buf.len() > MAX_STDERR_BYTES {
             over_limit = true
             break
         }
-        let _ = n_out
-        let _ = n_err
         let st_opt = try { child.try_wait()? } catch {
             std.sys.IoError { kind, .. } => {
                 read_err = .Some(kind)
@@ -264,9 +307,18 @@ priv fn observe_subject_process(
         }
         if st_opt is .Some(_) {
             exited = true
-        } else if std.perf.now_ns() > deadline_ns {
+            progressed = true
+        } else if std.perf.now_ns() > deadline_ns_local {
             timed_out = true
         }
+        if !progressed && !exited && !timed_out {
+            // Avoid a 100% CPU spin while waiting for a quiet child; still poll within 1 ms.
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+    }
+    if !stdin_done {
+        child.close_stdin()
+        stdin_done = true
     }
     if !over_limit && !timed_out && read_err.is_none() && exited {
         // Drain any bytes still buffered in either pipe after child exit.
@@ -287,7 +339,7 @@ priv fn observe_subject_process(
             if n == 0 {
                 drain_out = false
             }
-            if std.perf.now_ns() > deadline_ns {
+            if std.perf.now_ns() > deadline_ns_local {
                 timed_out = true
             }
         }
@@ -308,7 +360,7 @@ priv fn observe_subject_process(
             if n == 0 {
                 drain_err = false
             }
-            if std.perf.now_ns() > deadline_ns {
+            if std.perf.now_ns() > deadline_ns_local {
                 timed_out = true
             }
         }

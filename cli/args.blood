@@ -9,7 +9,7 @@ pub struct CliOutcome {
 }
 
 pub fn help_text() -> str {
-    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two or more subjects or a recorded evidence file\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
+    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two registered subjects or a recorded evidence file\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
 }
 
 pub fn version_text() -> str {
@@ -81,13 +81,20 @@ priv fn rejected(msg: str) -> CliOutcome {
     }
 }
 
-priv fn load_approval_source_opt(path_opt: Option<str>) -> Option<ApprovalSource> needs { std.sys.Fs } fails { StoreError, RecordingError } {
+priv fn load_approval_source_opt(path_opt: Option<str>, key_opt: Option<str>) -> Option<ApprovalSource> needs { std.sys.Fs } fails { StoreError, RecordingError } {
     match path_opt {
         .None => .None
         .Some(path) => {
+            let .Some(kpath) = key_opt else {
+                fail rec_err("'--approval-source' requires '--approval-public-key <path>'")
+            }
+            let key_raw = read_text_bounded(kpath, 256)?
+            let .Some(pubkey) = parse_approval_public_key(key_raw) else {
+                fail rec_err("invalid approval public key file")
+            }
             let raw = read_text_bounded(path, MAX_JSON_BYTES)?
-            let .Some(src) = parse_approval_source(raw) else {
-                fail rec_err("invalid approval source file")
+            let .Some(src) = parse_approval_source(raw, pubkey) else {
+                fail rec_err("invalid approval source file or signature")
             }
             .Some(move src)
         }
@@ -143,6 +150,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let format_opt: Option<str> = .None
     let store_opt: Option<str> = .None
     let approval_source_opt: Option<str> = .None
+    let approval_public_key_opt: Option<str> = .None
     let fixture_demo = false
 
     let i: u64 = 1
@@ -216,6 +224,11 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             if i + 1 >= args.len() { return rejected("option '--approval-source' requires a file path") }
             approval_source_opt = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--approval-public-key" {
+            if approval_public_key_opt.is_some() { return rejected("duplicate option '--approval-public-key'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-public-key' requires a file path") }
+            approval_public_key_opt = .Some(args[i + 1].clone())
+            i += 2
         } else if flag == "--fixture-demo" {
             if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
             fixture_demo = true
@@ -235,7 +248,14 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     if approval_source_opt.is_some() && store_opt.is_none() {
         return rejected("'--approval-source' requires '--store <dir>'")
     }
-    let approval_source = try { load_approval_source_opt(approval_source_opt)? } catch {
+    if approval_source_opt.is_some() && approval_public_key_opt.is_none() {
+        return rejected("'--approval-source' requires '--approval-public-key <path>'")
+    }
+    if approval_public_key_opt.is_some() && approval_source_opt.is_none() {
+        return rejected("'--approval-public-key' requires '--approval-source <file>'")
+    }
+    let read_only_store = approval_source_opt.is_some()
+    let approval_source = try { load_approval_source_opt(approval_source_opt, approval_public_key_opt)? } catch {
         StoreError { message, .. } => return rejected("cannot load approval source: $message")
         RecordingError { message } => return rejected("cannot load approval source: $message")
     }
@@ -277,31 +297,37 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         }
         let res = evaluate_recorded_with_optional_table(rec, active_table)
         let ev_id = if store_opt is .Some(sdir) {
-            let rules: Vec<ExpectationRule> = match active_table {
-                .Some(table) => table.rules.clone()
-                .None => []
-            }
-            let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: rules })
-            // R3-C01: the immutable evidence id binds both the recording bytes and its
-            // judgment metadata, so different rules never overwrite the same id.
-            let id = make_bounded_id("ev", "$raw|$meta_json|")
-            try {
-                store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
-                    payload_json: raw.clone()
-                    meta_json: meta_json.clone()
-                    witness_opt: .None
-                })?
-            } catch {
-                StoreError { kind, message } => {
-                    let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
-                    return CliOutcome {
-                        exit_code: code
-                        stdout: ""
-                        stderr: "axiom: evidence_error: failed to persist evidence: $message"
+            if read_only_store {
+                // R5: an external approval-source access is strictly read-only; never
+                // create evidence/lock files inside a production store.
+                "none"
+            } else {
+                let rules: Vec<ExpectationRule> = match active_table {
+                    .Some(table) => table.rules.clone()
+                    .None => []
+                }
+                let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: rules })
+                // R3-C01: the immutable evidence id binds both the recording bytes and its
+                // judgment metadata, so different rules never overwrite the same id.
+                let id = make_bounded_id("ev", "$raw|$meta_json|")
+                try {
+                    store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
+                        payload_json: raw.clone()
+                        meta_json: meta_json.clone()
+                        witness_opt: .None
+                    })?
+                } catch {
+                    StoreError { kind, message } => {
+                        let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                        return CliOutcome {
+                            exit_code: code
+                            stdout: ""
+                            stderr: "axiom: evidence_error: failed to persist evidence: $message"
+                        }
                     }
                 }
+                id
             }
-            id
         } else {
             "none"
         }
@@ -364,7 +390,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         .None
     }
 
-    let collect_evidence = store_opt.is_some()
+    let collect_evidence = store_opt.is_some() && !read_only_store
     let live = try { run_live_campaign_with_evidence(spec, cat, [old_id.clone(), new_id.clone()], num_cases, seed, collect_evidence)? } catch {
         VerifyError { message } => return CliOutcome {
             exit_code: EXIT_INCONCLUSIVE
@@ -387,51 +413,55 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         .None => live.comparison
     }
     let ev_id = if store_opt is .Some(sdir) {
-        let .Some(recording_json) = live.recording_json else {
-            return CliOutcome {
-                exit_code: EXIT_INCONCLUSIVE
-                stdout: ""
-                stderr: "axiom: evidence_error: generated campaign recording is missing"
-            }
-        }
-        // M01: never announce a stored recording that its own strict parser rejects
-        let roundtrip_ok = try { let _ = parse_recording(recording_json)?; true } catch {
-            RecordingError { .. } => false
-        }
-        if !roundtrip_ok {
-            return CliOutcome {
-                exit_code: EXIT_INCONCLUSIVE
-                stdout: ""
-                stderr: "axiom: evidence_error: generated recording/1 document failed round-trip validation"
-            }
-        }
-        let rules: Vec<ExpectationRule> = match active_table {
-            .Some(t) => t.rules.clone()
-            .None => []
-        }
-        let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: rules })
-        let witness_tag = match live.witnesses_json {
-            .Some(w) => w
-            .None => ""
-        }
-        let id = make_bounded_id("ev", "${recording_json}|$meta_json|$witness_tag")
-        try {
-            store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
-                payload_json: recording_json
-                meta_json: meta_json.clone()
-                witness_opt: live.witnesses_json
-            })?
-        } catch {
-            StoreError { kind, message } => {
-                let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+        if read_only_store {
+            "none"
+        } else {
+            let .Some(recording_json) = live.recording_json else {
                 return CliOutcome {
-                    exit_code: code
+                    exit_code: EXIT_INCONCLUSIVE
                     stdout: ""
-                    stderr: "axiom: evidence_error: failed to persist evidence: $message"
+                    stderr: "axiom: evidence_error: generated campaign recording is missing"
                 }
             }
+            // M01: never announce a stored recording that its own strict parser rejects
+            let roundtrip_ok = try { let _ = parse_recording(recording_json)?; true } catch {
+                RecordingError { .. } => false
+            }
+            if !roundtrip_ok {
+                return CliOutcome {
+                    exit_code: EXIT_INCONCLUSIVE
+                    stdout: ""
+                    stderr: "axiom: evidence_error: generated recording/1 document failed round-trip validation"
+                }
+            }
+            let rules: Vec<ExpectationRule> = match active_table {
+                .Some(t) => t.rules.clone()
+                .None => []
+            }
+            let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: rules })
+            let witness_tag = match live.witnesses_json {
+                .Some(w) => w
+                .None => ""
+            }
+            let id = make_bounded_id("ev", "${recording_json}|$meta_json|$witness_tag")
+            try {
+                store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
+                    payload_json: recording_json
+                    meta_json: meta_json.clone()
+                    witness_opt: live.witnesses_json
+                })?
+            } catch {
+                StoreError { kind, message } => {
+                    let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                    return CliOutcome {
+                        exit_code: code
+                        stdout: ""
+                        stderr: "axiom: evidence_error: failed to persist evidence: $message"
+                    }
+                }
+            }
+            id
         }
-        id
     } else {
         "none"
     }
@@ -559,6 +589,7 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
 priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let store_opt: Option<str> = .None
     let approval_source_opt: Option<str> = .None
+    let approval_public_key_opt: Option<str> = .None
     let scope_opt: Option<str> = .None
     let domain_opt: Option<str> = .None
     let subject_opt: Option<str> = .None
@@ -578,6 +609,11 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
             if approval_source_opt.is_some() { return rejected("duplicate option '--approval-source'") }
             if i + 1 >= args.len() { return rejected("option '--approval-source' requires a file path") }
             approval_source_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-public-key" {
+            if approval_public_key_opt.is_some() { return rejected("duplicate option '--approval-public-key'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-public-key' requires a file path") }
+            approval_public_key_opt = .Some(args[i + 1].clone())
             i += 2
         } else if flag == "--scope" {
             if scope_opt.is_some() { return rejected("duplicate option '--scope'") }
@@ -625,7 +661,14 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
     let .Some(sid) = subject_opt else { return rejected("verify requires '--subject <id>'") }
     let .Some(cp) = catalog_opt else { return rejected("verify requires '--catalog <path>'") }
 
-    let approval_source = try { load_approval_source_opt(approval_source_opt)? } catch {
+    if approval_source_opt.is_some() && approval_public_key_opt.is_none() {
+        return rejected("'--approval-source' requires '--approval-public-key <path>'")
+    }
+    if approval_public_key_opt.is_some() && approval_source_opt.is_none() {
+        return rejected("'--approval-public-key' requires '--approval-source <file>'")
+    }
+    let read_only_store = approval_source_opt.is_some()
+    let approval_source = try { load_approval_source_opt(approval_source_opt, approval_public_key_opt)? } catch {
         StoreError { message, .. } => return rejected("cannot load approval source: $message")
         RecordingError { message } => return rejected("cannot load approval source: $message")
     }
@@ -671,25 +714,31 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
         }
     }
 
-    // M06/R3-C01: persist verification evidence + metadata as one locked bundle; the
-    // evidence_id binds both bytes and judgment metadata.
-    let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: suite_rules })
-    let ev_id = make_bounded_id("ev", "${ver.recording_json}|$meta_json|")
-    try {
-        store_put_evidence_bundle(sdir, ev_id, EvidenceBundleInput {
-            payload_json: ver.recording_json.clone()
-            meta_json: meta_json.clone()
-            witness_opt: .None
-        })?
-    } catch {
-        StoreError { kind, message } => {
-            let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
-            return CliOutcome {
-                exit_code: code
-                stdout: ""
-                stderr: "axiom: evidence_error: failed to persist verify evidence: $message"
+    // M06/R3-C01/R5: persist verification evidence + metadata as one locked bundle; the
+    // evidence_id binds both bytes and judgment metadata. External approval-source access
+    // is strictly read-only and never mutates the production store.
+    let ev_id = if read_only_store {
+        "none"
+    } else {
+        let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: suite_rules })
+        let id = make_bounded_id("ev", "${ver.recording_json}|$meta_json|")
+        try {
+            store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
+                payload_json: ver.recording_json.clone()
+                meta_json: meta_json.clone()
+                witness_opt: .None
+            })?
+        } catch {
+            StoreError { kind, message } => {
+                let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                return CliOutcome {
+                    exit_code: code
+                    stdout: ""
+                    stderr: "axiom: evidence_error: failed to persist verify evidence: $message"
+                }
             }
         }
+        id
     }
 
     let fmt = format_opt ?? "text"
@@ -775,10 +824,9 @@ priv fn handle_confirm_fixture(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         EventLogError { message, .. } => return rejected("decision log error: $message")
     }
 
-    let safe_store = sanitize_diagnostic(sdir)
     CliOutcome {
         exit_code: EXIT_OK
-        stdout: "confirmed fixture decision '$eid' in store '$safe_store'\n"
+        stdout: "confirmed fixture decision '$eid'\n"
         stderr: ""
     }
 }
@@ -787,6 +835,7 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     let recorded_path: Option<str> = .None
     let store_root: Option<str> = .None
     let approval_source_opt: Option<str> = .None
+    let approval_public_key_opt: Option<str> = .None
     let run_id_opt: Option<str> = .None
     let question_opt: Option<str> = .None
     let option_num_opt: Option<u64> = .None
@@ -815,6 +864,11 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             if approval_source_opt.is_some() { return rejected("duplicate option '--approval-source'") }
             if i + 1 >= args.len() { return rejected("option '--approval-source' requires a file path") }
             approval_source_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-public-key" {
+            if approval_public_key_opt.is_some() { return rejected("duplicate option '--approval-public-key'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-public-key' requires a file path") }
+            approval_public_key_opt = .Some(args[i + 1].clone())
             i += 2
         } else if flag == "--run" {
             if run_id_opt.is_some() { return rejected("duplicate option '--run'") }
@@ -880,7 +934,13 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     if approval_source_opt.is_some() && store_root.is_none() {
         return rejected("'--approval-source' requires '--store <dir>'")
     }
-    let approval_source = try { load_approval_source_opt(approval_source_opt)? } catch {
+    if approval_source_opt.is_some() && approval_public_key_opt.is_none() {
+        return rejected("'--approval-source' requires '--approval-public-key <path>'")
+    }
+    if approval_public_key_opt.is_some() && approval_source_opt.is_none() {
+        return rejected("'--approval-public-key' requires '--approval-source <file>'")
+    }
+    let approval_source = try { load_approval_source_opt(approval_source_opt, approval_public_key_opt)? } catch {
         StoreError { message, .. } => return rejected("cannot load approval source: $message")
         RecordingError { message } => return rejected("cannot load approval source: $message")
     }
@@ -957,7 +1017,8 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     if choice_count > 1 {
         return rejected("choose at most one of '--option', '--custom', '--defer', or '--needs-context'")
     }
-    if choice_count == 0 && (proposal_id_opt.is_some() || base_head_opt.is_some() || out_path_opt.is_some()) {
+    let is_proposal_choice = option_num_opt.is_some() || custom_opt.is_some()
+    if !is_proposal_choice && (proposal_id_opt.is_some() || base_head_opt.is_some() || out_path_opt.is_some()) {
         return rejected("'--proposal-id', '--base-head' and '--out' are only valid with a proposal choice")
     }
 
