@@ -4,6 +4,10 @@ All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
 ## [0.2.0] - 2026-12-29
+### Fixed (CI portability regression: fd-bound ELF argv[0] basename)
+- **Runner argv[0] preservation on rust-coreutils systems:** fd-bound ELF execution now runs the verified open inode through a private 0700 workdir symlink named after the resolved binary basename (pointing at `/proc/self/fd/<raw>`) instead of passing `/proc/self/fd/<raw>` as argv[0]. Ubuntu 26.04 rust-coreutils rejects any argv[0] whose basename differs from `/proc/self/exe` (`Security violation: Requested utility 5 does not match executable name`), which broke ordinary `/bin/cat` and `/bin/echo` catalog subjects in CI; the private symlink preserves argv[0] semantics without copying large binaries and keeps fd-bound identity.
+- **Test portability:** the fd-swap runner test now copies `/bin/sh` (ELF, not a multicall coreutils binary) and uses `-c 'echo verified'`, so it exercises the same fd-bound execution property on both GNU and rust-coreutils distributions.
+- **CI:** full GitHub Actions workflow green (`blood check`, `blood lint`, `blood test` 160/160, smoke tests).
 ### Fixed (Round 14 external re-review residual on 5a38e2b)
 - **REV3-M01 (store symlink validation bypass via trailing slash / `.` / `..`):** store paths are lexically normalized (`std.path.normalize`) before validation and before every join/path helper and store entry point, so `--store <symlink>/`, `--store <symlink>///`, `--store <symlink>/.` and symlink+`..` combinations are validated on the real final component and rejected consistently on read paths (`replay`, `inspect`, `resolve`, `compare`, `verify`) and write paths (`compare` live, `confirm-fixture`), including symlinked `decisions/` with root trailing-slash variants.
 - **Regression test:** `r14_rev3_m01_store_path_trailing_slash_and_dot_do_not_bypass_dir_validation`; full suite 160 tests.
