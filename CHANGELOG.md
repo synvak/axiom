@@ -4,6 +4,10 @@ All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
 ## [0.2.0] - 2026-12-29
+### Fixed (Round 13 external re-review residuals on b1ee359)
+- **REV2-M01 (symlinked store directories on read paths):** every read path now validates existing `<store>`, `<store>/decisions` and `<store>/evidence` with `lstat` (real 0700 directory, never a symlink) before reading decisions, evidence, run references or fixture markers, so a symlinked store root or subdirectory fails closed in `compare`, `replay`, `inspect`, `resolve` and `verify`.
+- **REV2-B01 (16 MiB evidence quota overflow):** when the next case would exceed the evidence document cap, the previously retained case prefix is preserved in `recording/1` with the overflowing case dropped and counted in `skipped` (replayable/consistent planned counts), and the real evidence-limit diagnostic is propagated on stderr instead of being replaced by the generic missing-recording error.
+- **Regression tests:** `r12_rev2_m01_symlinked_store_directories_fail_closed_on_read_paths` and `r12_rev2_b01_evidence_quota_overflow_preserves_retained_prefix`; full suite 159 tests.
 ### Fixed (Round 12 external blind adversarial review on 31f1a86)
 - **REV-A01 (bounded reads and store symlinks):** `read_text_bounded` opens non-blocking and validates the opened fd kind/size before reading (CLI paths reject FIFO/device without blocking); internal store records, locks and sidecars open no-follow so symlinks inside the private store (`decisions/events.json`, `decisions/store.lock`, evidence payloads/sidecars) fail closed.
 - **REV-A02 (descriptor leak to subjects):** every open descriptor `>= 3` is marked close-on-exec before spawning a subject, so operator/orchestrator descriptors are not inherited by untrusted child processes.
