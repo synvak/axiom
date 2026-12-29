@@ -10,6 +10,7 @@ pub struct LiveObservedCase {
 pub struct LiveCampaignOutput {
     pub comparison: ComparisonResult
     pub recording_json: str
+    pub secondary_attempts: u64
 }
 
 priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError } {
@@ -179,7 +180,10 @@ priv fn run_live_campaign_with_evidence(
                 }
                 if shrunk.accepted_steps > 0 {
                     if shrunk.reduced_outcome is .Some(red_out) {
-                        // Use the REAL observed partitions/category for the reduced input (never stale original outputs!)
+                        // A09: Record reduced witness observation alongside original so replay reproduces both
+                        let red_cid = "${cid}_reduced"
+                        let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, red_cid, shrunk.reduced, mut shrink_budget)
+                        recorded_cases.push(move red_obs.recorded)
                         outcome = CaseOutcome {
                             case_id: outcome.case_id.clone()
                             input: shrunk.reduced.clone()
@@ -202,6 +206,7 @@ priv fn run_live_campaign_with_evidence(
     LiveCampaignOutput {
         comparison: move comparison
         recording_json: move recording_json
+        secondary_attempts: shrink_budget.used_attempts
     }
 }
 

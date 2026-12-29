@@ -89,9 +89,7 @@ test "regression_live_compare_with_store_persists_real_evidence_replayable_witho
             "target/e020_store_catalog.json",
             "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
         )?
-        let store_dir = "target/test_compare_store_v2"
-        remove_quiet(evidence_file_path(store_dir, "ev_live_s42_n2"))
-        remove_quiet(evidence_digest_path(store_dir, "ev_live_s42_n2"))
+        let store_dir = "target/test_compare_store_v3"
         let out = dispatch_cli([
             "compare",
             "--old", "old_inv",
@@ -104,10 +102,19 @@ test "regression_live_compare_with_store_persists_real_evidence_replayable_witho
             "--format", "json",
         ])
         assert out.exit_code == 1
-        assert out.stdout.contains("\"evidence_id\":\"ev_live_s42_n2\"")
+        let parsed = parse_strict_json(out.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert ev_id.starts_with("ev_")
+        assert ev_id.len() <= 64
 
         // Replay the persisted evidence_id directly from the private store without spawning any process!
-        let rep = replay_from_store(store_dir, "ev_live_s42_n2")?
+        let rep = replay_from_store(store_dir, ev_id)?
         assert rep.processes_spawned == 0
         assert rep.comparison.exit_code == EXIT_NEEDS_DECISION
         assert rep.comparison.counts.planned == 2

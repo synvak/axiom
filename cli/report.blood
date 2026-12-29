@@ -1,7 +1,16 @@
 namespace axiom
 
+priv fn make_bounded_id(prefix: str, content_tag: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    h = fnv1a_feed_bytes(mut h, prefix)
+    h = fnv1a_feed_bytes(mut h, content_tag)
+    // Always <= 28 chars, strictly matching ^[a-zA-Z0-9_-]{1,64}$ (A08, M01)
+    "${prefix}_${h}"
+}
+
 priv fn render_report_json_mode(res: ComparisonResult, mode: str, source: str, evidence_id: str) -> str {
-    let run_id = "run_${res.scope}"
+    let run_tag = "${mode}|${source}|${res.scope}|${res.domain}|${res.counts.planned}|${res.attempts}|${evidence_id}"
+    let run_id = make_bounded_id("run", run_tag)
 
     let counts_entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "planned", value: Value.Int(res.counts.planned.to_i64()) }

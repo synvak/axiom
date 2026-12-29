@@ -107,3 +107,35 @@ test "regression_shrink_updates_observed_partitions_to_match_reduced_input" {
     }
     assert saw_5 && saw_0
 }
+
+test "a12_signature_distinguishes_value_types_at_first_diff_path" {
+    let int_out = CaseOutcome {
+        case_id: "c_int"
+        input: Value.Null
+        category: .NeedsDecision
+        partitions: [
+            Partition { canonical: "{\"x\":4}", value: parse_strict_json("{\"x\":4}")?, subjects: ["a"] }
+            Partition { canonical: "{\"x\":7}", value: parse_strict_json("{\"x\":7}")?, subjects: ["b"] }
+        ]
+        unstable_subjects: []
+        error_subjects: []
+        attempts_count: 6
+    }
+    let str_out = CaseOutcome {
+        case_id: "c_str"
+        input: Value.Null
+        category: .NeedsDecision
+        partitions: [
+            Partition { canonical: "{\"x\":\"a\"}", value: parse_strict_json("{\"x\":\"a\"}")?, subjects: ["a"] }
+            Partition { canonical: "{\"x\":\"b\"}", value: parse_strict_json("{\"x\":\"b\"}")?, subjects: ["b"] }
+        ]
+        unstable_subjects: []
+        error_subjects: []
+        attempts_count: 6
+    }
+    let sig_int = compute_signature(int_out, PROFILE_VALUE)
+    let sig_str = compute_signature(str_out, PROFILE_VALUE)
+    assert sig_int.is_some()
+    assert sig_str.is_some()
+    assert sig_int != sig_str
+}

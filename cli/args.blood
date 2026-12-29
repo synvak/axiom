@@ -148,15 +148,16 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             evaluate_recording(rec)
         }
         let ev_id = if store_opt is .Some(sdir) {
-            let id = "ev_${res.scope}"
+            let id = make_bounded_id("ev", "${res.scope}|$raw")
             try {
                 store_put_evidence(sdir, id, raw)?
             } catch {
-                StoreError { message, .. } => {
+                StoreError { kind, message } => {
+                    let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
                     return CliOutcome {
-                        exit_code: EXIT_INTERNAL
+                        exit_code: code
                         stdout: ""
-                        stderr: "axiom: internal_error: failed to persist evidence: $message"
+                        stderr: "axiom: evidence_error: failed to persist evidence: $message"
                     }
                 }
             }
@@ -210,7 +211,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         return rejected("requested campaign exceeds global essential budget cap ($MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS attempts)")
     }
     let seed = seed_opt ?? 42
-    let live = run_live_campaign_with_evidence(spec, cat, [old_id, new_id], num_cases, seed)
+    let live = run_live_campaign_with_evidence(spec, cat, [old_id.clone(), new_id.clone()], num_cases, seed)
     let final_comp = if store_opt is .Some(sdir) {
         let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
         let dlog = try { decision_store_load_verified(sdir, env, .None)? } catch {
@@ -222,7 +223,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         live.comparison
     }
     let ev_id = if store_opt is .Some(sdir) {
-        let id = "ev_live_s${seed}_n${num_cases}"
+        let id = make_bounded_id("ev", "${old_id}|${new_id}|${seed}|${num_cases}|${live.recording_json}")
         try {
             store_put_evidence(sdir, id, live.recording_json)?
         } catch {
