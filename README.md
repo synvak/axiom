@@ -1,62 +1,164 @@
 # AXIOM
 
-[![CI](https://github.com/synvak/axiom/actions/workflows/ci.yml/badge.svg)](https://github.com/synvak/axiom/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.1.0-blue)
-![Language](https://img.shields.io/badge/language-Blood%200.0.26-crimson)
-![Offline](https://img.shields.io/badge/mode-100%25%20offline-brightgreen)
+[![CI](https://github.com/synvak/axiom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/synvak/axiom/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/synvak/axiom?include_prereleases)](https://github.com/synvak/axiom/releases)
+[![Blood](https://img.shields.io/badge/Blood-0.0.26-crimson)](https://blood-lang.org)
+[![Offline](https://img.shields.io/badge/mode-100%25%20offline-brightgreen)](#design-principles)
 
-> Local, deterministic differential behavior & intent verification engine written in **Blood**.
+**An offline, deterministic differential behavior & intent verification engine written in [Blood](https://blood-lang.org).**
 
-AXIOM compares observable behavior across two or more implementations (or recorded observations) over a bounded JSON domain, shrinks discrepancies into minimal reproducible counterexamples, surfaces neutral business questions when intent is missing, and persists confirmed human decisions as executable regression tests.
+When two implementations (written by humans or AI coding agents) disagree on an edge case, majority voting, test coverage, and LLM judges cannot tell you what your business actually intends. `axiom` finds behavioral disagreements over a bounded JSON domain, shrinks them to a minimal reproducible counterexample, surfaces a neutral question without picking a winner, and turns confirmed human decisions into executable regression tests.
 
-## Key Properties
+## See it in action (7 vs 4)
 
-- **100 % Offline & Local:** Zero LLM calls, cloud dependencies, remote databases, or telemetry in normal operation.
-- **Strict Value Profile (`strict-int-v1`):** Strict UTF-8 without BOM, exact 53-bit signed integers (`-9007199254740991..=9007199254740991`), no duplicate object keys (even via Unicode escapes), bounded depth (32), size (1 MiB), and node count (65,536).
-- **Canonical Identity (`ax-json-1`):** Key-order-independent comparison with RFC 6901 JSON Pointer diff localization.
-- **Human Authority:** Discrepancies never pick a winner automatically; confirmed human decisions are stored separately from agent proposals.
+Given two inventory implementations receiving a duplicate charge event (`order_id: 42`, `quantity: 3`, `initial_stock: 10`), one deduplicates (`stock: 7`) and the other charges twice (`stock: 4`):
 
-## Requirements
+```sh
+axiom compare \
+  --old old_inv --new new_inv \
+  --schema tests/fixtures/input.json \
+  --catalog catalog.json \
+  --cases 2 --seed 42
+```
 
+```text
+AXIOM compare · scope=live · status=needs_decision · exit=1
+counts: planned=2 ok=1 needs_decision=1 violation=0 inconclusive=0 skipped=0 attempts=12
+case 'case_1': needs_decision (no winner selected)
+  input: {"events":[{"order_id":42,"quantity":3},{"order_id":42,"quantity":3}],"initial_stock":10}
+  partition [old_inv] => {"stock":4}
+  partition [new_inv] => {"stock":7}
+```
+
+Or analyze pre-recorded CI observations with **zero process execution**:
+
+```sh
+axiom compare --recorded tests/fixtures/inventario.json --format json
+```
+
+## Contents
+
+- [See it in action (7 vs 4)](#see-it-in-action-7-vs-4)
+- [Why AXIOM](#why-axiom)
+- [Installation & Build](#installation--build)
+- [Usage](#usage)
+- [Exit Codes & Precedence](#exit-codes--precedence)
+- [Architecture](#architecture)
+- [Design Principles](#design-principles)
+- [Roadmap](#roadmap)
+- [When AXIOM is not the right tool](#when-axiom-is-not-the-right-tool)
+- [Security](#security)
+- [Contributing](#contributing)
+
+## Why AXIOM
+
+- **Majority is not truth:** If 2 agents return `4` and 1 returns `7`, AXIOM reports `needs_decision` (`exit 1`) and never votes a winner.
+- **Errors are never equality:** If two subjects both crash, time out, or emit malformed JSON, AXIOM reports `inconclusive` (`exit 3`), never `observed_ok`.
+- **Zero-loss strict JSON (`strict-int-v1`):** Rejects duplicate object keys even via Unicode escapes (`{"a":1,"\u0061":2}`), floats (`1.0`, `1e0`), integers outside ±(2⁵³−1), UTF-8 BOM, lone surrogates, and unbounded nesting.
+- **Reproducible & offline:** Seeded generation (`SplitMix64`), 3-attempt empirical stability checks, canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, and zero network/LLM/cloud dependencies.
+
+## Installation & Build
+
+### Requirements
 - Linux x86-64
 - [Blood](https://blood-lang.org) `0.0.26`
 - Clang 16+
 
-## Quick Start
+### Build & verify from source
 
-```bash
+```sh
 blood check
 blood lint
 blood test
 blood build -o target/axiom
-./target/axiom --help
 ./target/axiom --version
+```
 
-# Recorded comparison (zero process execution)
-./target/axiom compare --recorded tests/fixtures/inventario.json --format json
+## Usage
 
-# Live supervised comparison against trusted catalog
-./target/axiom compare \
+```sh
+# Help & version (never executes subjects or reads workspace config)
+axiom --help
+axiom --version
+
+# Compare recorded observations (zero process execution)
+axiom compare --recorded tests/fixtures/inventario.json
+axiom compare --recorded tests/fixtures/inventario.json --format json
+
+# Compare two registered binaries over a bounded ax-domain-1 schema
+axiom compare \
   --old old_inv --new new_inv \
   --schema tests/fixtures/input.json \
   --catalog catalog.json \
-  --cases 2 --seed 42 --format json
+  --cases 100 --seed 42 --format json
 ```
+
+## Exit Codes & Precedence
+
+When multiple conditions occur in a run, all findings are preserved and the highest-precedence status determines the process exit code:
+
+| Precedence | Exit | Status | Meaning |
+|---:|---:|---|---|
+| 1 | `70` | `internal_error` | Broken invariant or internal I/O failure |
+| 2 | `4` | `rejected` | Invalid CLI flags, schema, catalog, or recording before execution |
+| 3 | `3` | `inconclusive` | Timeout, crash, invalid JSON, instability (e.g. `7, 7, 4`), or budget exhausted |
+| 4 | `2` | `violation` | At least one subject violates an active confirmed expectation |
+| 5 | `1` | `needs_decision` | Stable behavioral disagreement without an active business rule |
+| 6 | `0` | `observed_ok` | Full planned coverage with no pending discrepancies or violations |
 
 ## Architecture
 
-```text
-producto/
-├── package.blood          # Blood package manifest & capabilities
-├── main.blood             # Composition root & stdio/env boundary
-├── cli/                   # CLI argument parsing, exit codes & formatters
-├── domain/                # Pure core: values, diff, spec, shrink, intent
-├── app/                   # Use-case orchestration & budgets
-├── adapters/              # Process runner, recordings, stores, MCP
-├── docs/progress/         # Persistent state (current.json) & per-version evidence
-└── .github/workflows/     # Continuous integration (check, lint, test, build)
+```mermaid
+flowchart TD
+    CLI["CLI (cli/args.blood, cli/report.blood)"] --> APP["Use Cases (app/compare.blood)"]
+    APP --> CORE["Pure Domain (domain/value, diff, spec, observation, shrink)"]
+    APP --> ADAPTERS["Adapters (adapters/runner, evidence_store)"]
+    ADAPTERS --> OS["Blood std.sys (Process, Fs, Stdio)"]
 ```
 
-## Status
+```text
+.
+├── package.blood              # Blood manifest & explicit host capabilities
+├── main.blood                 # Composition root & stdio/env boundary
+├── cli/                       # Flag parsing, exit codes, text & report/1 JSON formatters
+├── domain/                    # Pure core: strict-int-v1, ax-json-1, ax-domain-1, partitions, shrinking
+├── app/                       # Live campaign orchestration & budgets
+├── adapters/                  # Linear PipeChild process runner & atomic private evidence store
+├── subjects/                  # Standalone synthetic Blood binaries for runner & E2E tests
+├── tests/fixtures/            # Self-contained JSON fixtures (inventario, descuentos, errores, input)
+├── docs/progress/             # Persistent milestone state (current.json) & per-version evidence
+└── .github/workflows/         # CI (check, lint, test, E2E smoke) & tagged release packaging
+```
 
-See [CHANGELOG.md](CHANGELOG.md) and [docs/progress/current.json](docs/progress/current.json) for current verified milestones.
+## Design Principles
+
+1. **100 % Local & Offline:** Zero LLM calls, telemetry, or remote services in normal workflows.
+2. **Closed Trusted Catalog:** Arbitrary paths or shell strings are never executed; live runs require an operator-registered catalog.
+3. **Human Authority Boundary:** Proposals and imported data never self-approve; confirmed human decisions are stored separately from agent outputs.
+4. **Effect-Explicit Blood Core:** Host access (`Fs`, `Process`, `Clock`, `Stdio`) is declared via Blood's `needs` system and substituted cleanly in tests (`MemFs`, `Clock.Fixed`).
+
+## Roadmap
+
+| Phase | Versions | Goal | Status |
+|---|---|---|---|
+| **F01** | `0.0.1` – `0.1.0` | Viability, strict JSON, canonical diff, supervised runner, shrinking & live CLI | Verified (`v0.1.0`) |
+| **F02** | `0.1.1` – `0.2.0` | Intent Memory: private evidence store, data replay, proposals, human authority & `verify` | In progress (`0.1.1`) |
+| **F03** | `0.2.1` – `0.3.0` | Bounded local stdio MCP server reusing the exact same engine | Planned |
+| **F04** | `0.3.1` – `0.4.0` | PR summary, strict CI profile & protected rule provenance | Planned |
+| **F05–F06** | `0.4.1` – `0.6.0` | Boundary generation, stateful sequences, block/tree shrinking & question grouping | Planned |
+| **F07–F08** | `0.6.1` – `0.8.0` | Multi-agent Git revisions, deterministic concurrency, crash-safe log & migrations | Planned |
+| **F09–F10** | `0.8.1` – `1.0.0` | Adversarial fuzzing, mutation testing, packaging & stable `1.0.0` contract | Planned |
+
+## When AXIOM is not the right tool
+
+- **General equivalence proving:** AXIOM compares observable behavior over a bounded JSON domain; it does not prove equivalence of arbitrary programs.
+- **Unbounded floating-point math:** `strict-int-v1` deliberately rejects floats and exponents (represent money in integer minor units).
+- **Automated business policy invention:** AXIOM will never guess whether your business should allow duplicate charges or negative stock.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for our threat model, trust boundaries, and vulnerability reporting process.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, Blood verification gates (`blood check`, `blood lint`, `blood test`), and milestone workflow.

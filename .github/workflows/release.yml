@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux-x86_64:
+    name: Build & Publish Linux x86_64 Artifact
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install pinned Blood 0.0.26 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="0.0.26"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+          mkdir -p "${HOME}/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
+          echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
+          rm -rf "${tmp}"
+
+      - name: Verify full quality gate before packaging
+        run: |
+          blood check
+          blood lint
+          mkdir -p target/subjects
+          for s in inv_dedup inv_apply_all bad_trailing bad_hang; do
+            (cd "subjects/${s}" && blood build -o "${GITHUB_WORKSPACE}/target/subjects/${s}")
+          done
+          blood test
+
+      - name: Build release binary & archive with SHA256SUMS
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          mkdir -p dist/stage
+          blood build --release -o dist/stage/axiom
+          cp README.md CHANGELOG.md SECURITY.md dist/stage/
+          empty_dir="$(mktemp -d)"
+          (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/dist/stage/axiom" --version)
+          rm -rf "${empty_dir}"
+          archive="axiom-${tag}-linux-x86_64.tar.gz"
+          tar -C dist/stage -czf "dist/${archive}" axiom README.md CHANGELOG.md SECURITY.md
+          (cd dist && sha256sum "${archive}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "dist/axiom-${tag}-linux-x86_64.tar.gz" "dist/SHA256SUMS.txt" --clobber
+          else
+            pre_flag=""
+            case "${tag}" in
+              v0.*|*-*) pre_flag="--prerelease" ;;
+            esac
+            gh release create "${tag}" \
+              "dist/axiom-${tag}-linux-x86_64.tar.gz" \
+              "dist/SHA256SUMS.txt" \
+              ${pre_flag} \
+              --generate-notes \
+              --title "AXIOM ${tag}"
+          fi
