@@ -4,6 +4,15 @@ All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
 ## [0.2.0] - 2026-12-29
+### Fixed (Round 12 external blind adversarial review on 31f1a86)
+- **REV-A01 (bounded reads and store symlinks):** `read_text_bounded` opens non-blocking and validates the opened fd kind/size before reading (CLI paths reject FIFO/device without blocking); internal store records, locks and sidecars open no-follow so symlinks inside the private store (`decisions/events.json`, `decisions/store.lock`, evidence payloads/sidecars) fail closed.
+- **REV-A02 (descriptor leak to subjects):** every open descriptor `>= 3` is marked close-on-exec before spawning a subject, so operator/orchestrator descriptors are not inherited by untrusted child processes.
+- **REV-M01 (verification/1 consistency):** `compare --recorded` only accepts `recording/1`; `replay --recorded` rejects `verification/1` uniformly with or without sibling metadata; `replay --store` of a verify run reports `mode: "verify"`.
+- **REV-M02 (cryptographic digests):** binary pins, evidence integrity digests and content-addressed evidence/run ids switch from 64-bit FNV-1a to SHA-256 (`sha256:<hex>` / `sha256:<len>:<hex>`, ids use the full 256-bit tag).
+- **REV-M03 (`inspect`):** implemented read-only `axiom inspect [--store <dir>] --run <id> [--fixture-demo] [--format text|json]` (no process spawn): verifies run reference/digest/id binding and reports metadata, coverage, attempts and limitations.
+- **REV-M04 (`ax-gen-1`):** live generation uses the normative ax-gen-1 LCG with unbiased rejection sampling (32-bit and high-low 64-bit), canonical-byte dedup, exact saturated domain cardinality, adjusted target with proven exhaustion, 20×target+100 sampling attempt limit, incomplete campaign accounting, and stderr exhaustion notes; CLI budget precheck uses the adjusted target.
+- **REV-B01/B02:** evidence quota checks the real recorded case size instead of a worst-case estimate, selected-subject pinning uses `compute_binary_identity_until(deadline_ns)`, cross-case contradiction detection is O(n) via `(canonical input, subject)` indexing, and `resolve --store` loads the decision store once.
+- **Regression tests:** 9 new r11 tests covering FIFO/symlink store rejection, inherited fd visibility, verification replay mode/rejections, SHA-256 vectors/id binding, `inspect` metadata/tampering/isolation, ax-gen-1 vectors/cardinality/exhaustion/incomplete campaigns, CLI exhaustion notes/precheck, and linear contradiction checks; full suite 157 tests.
 ### Fixed (Round 10 self blind reviews)
 - **Non-blocking, no-follow artifact open:** the runner and identity pinner now open the resolved artifact with `ReadNonBlockNoFollow` before validating regular-file kind on the fd, so a catalog entry pointing at a FIFO/device cannot hang the campaign in a blocking open and a symlink swapped in after resolution is not followed; FIFO and `/dev/null` rejection added to the runner regression test.
 ### Fixed (Round 9 self blind reviews)

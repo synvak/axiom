@@ -55,7 +55,7 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 - **Majority is not truth:** If 2 agents return `4` and 1 returns `7`, AXIOM reports `needs_decision` (`exit 1`) and never votes a winner.
 - **Errors are never equality:** If two subjects both crash, time out, or emit malformed JSON, AXIOM reports `inconclusive` (`exit 3`), never `observed_ok`.
 - **Zero-loss strict JSON (`strict-int-v1`):** Rejects duplicate object keys even via Unicode escapes (`{"a":1,"\u0061":2}`), floats (`1.0`, `1e0`), integers outside ±(2⁵³−1), UTF-8 BOM, lone surrogates, and unbounded nesting.
-- **Reproducible & offline:** Seeded generation (`SplitMix64`), 3-attempt empirical stability checks, canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, and zero network/LLM/cloud dependencies.
+- **Reproducible & offline:** Seeded generation (`ax-gen-1` LCG with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion), 3-attempt empirical stability checks, canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, and zero network/LLM/cloud dependencies.
 
 ## Installation & Build
 
@@ -98,8 +98,9 @@ axiom compare \
   --catalog catalog.json \
   --cases 100 --seed 42 --max-invocations 10000 --deadline-ms 120000 --format json
 
-# Replay or resolve stored evidence by the report's local run id
+# Replay, inspect or resolve stored evidence by the report's local run id
 axiom replay --store prod_store --run <report.run_id> --format json
+axiom inspect --store prod_store --run <report.run_id> --format json
 axiom resolve --store prod_store --run <report.run_id>
 
 # Read-only access to an external production store (signed approver proofs)
@@ -176,7 +177,7 @@ See [SECURITY.md](SECURITY.md) for our threat model, trust boundaries, and vulne
 
 **Important scope notes:**
 
-- **Non-cryptographic digests:** AXIOM uses 64-bit FNV-1a digests for deterministic IDs, integrity checks, and content pins. They detect accidental corruption and consistency mismatches; they are **not** cryptographic signatures and do not defend against an adversary who can write to the local store or binaries.
+- **Digests are not signatures:** AXIOM uses SHA-256 for cryptographic content pins (registered binaries), evidence integrity digests, and content-addressed evidence/run ids, and 64-bit FNV-1a for internal case-identity indexing and approval binding checks. These detect corruption and consistency mismatches, but they are **not** digital signatures and do not defend against an adversary who can write to the local store or binaries. Production approvals use separate Ed25519-signed `approval_source/2` proofs.
 - **Local threat model:** The private evidence/decision stores protect against accidental overwrites, partial writes, inconsistent metadata, and agent/CLI misuse on a single operator machine. Protect the store directory with OS permissions and backups; AXIOM does not replace filesystem access control.
 - **Production approval boundary:** The CLI exposes only `axiom confirm-fixture` and requires `--fixture-demo`; it can never confirm a production decision. Production confirmation requires an external approver supplying an `ApprovalSource` through the internal approval port (`confirm_proposal_to_store`), with proofs bound to the exact proposal/event. Read-only commands can load a production store only when the operator supplies an Ed25519-signed `--approval-source <file>` (`approval_source/2`) together with the out-of-band trusted `--approval-public-key <file>`; these invocations never write evidence or lock files into the production store (`evidence_id` is `"none"`). No agent command auto-approves business rules.
 - **Bounded runtime:** Live runner streams stdin via non-blocking `write_some` while draining stdout/stderr live over pipes (1 MiB / 64 KiB limits) and aborts on overflow; campaigns enforce a 120 s wall-clock deadline (configurable down via `--deadline-ms`, max 120000) plus 256 MiB cumulative retained-value budgets (compare and verify), with default 10,000 essential invocations configurable up to 3,000,000 via `--max-invocations`; catalogs are capped at 256 subjects and only selected subjects are pinned/hashed (once per attempt); recordings/evidence/decision logs are bounded at 16 MiB with 1 MiB, depth 32 and 65,536 nodes per embedded value. Private stores enforce 0700 directories and 0600 files/locks (existing managed dirs must be real directories, not symlinks) and keep fixture-demo and production evidence in separate trust zones; imported sibling metadata is untrusted and its rules never grant authority; binary identity pins resolve symlinks, require regular files (non-blocking no-follow open, rejecting FIFO/device paths), cap artifact size, stream hashes and execute the verified fd (scripts via a private verified copy); human text outputs escape C0/DEL/C1 control characters while canonical JSON preserves the `ax-json-1` contract bytes (escaping only U+0000–U+001F). **Degraded supervision profile:** Blood's stdlib does not impose a 256 MiB cgroup/rlimit memory cap or catch descendants that escape the process group with `setsid`; restrict execution to trusted local binaries and use OS-level isolation (cgroups/users) where those guarantees are required.

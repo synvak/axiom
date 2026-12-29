@@ -3,7 +3,7 @@
   "active": "0.2.0",
   "status": "in_review",
   "last_verified": "0.1.9",
-  "revision": "feat/f02-intent-memory@31f1a86",
+  "revision": "feat/f02-intent-memory@b1ee359",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -17,12 +17,13 @@
     "Round 8 self blind reviews on 9688b35/8924f8c: untrusted imported recording_meta/1 never grants rule authority (replay observation-only, verification/1 requires trusted decision store), recording/1 closed contract without skipped (partial coverage in recording_meta/1 and verification/1), per-value 1 MiB limits with 16 MiB document envelopes, private existing store dirs/locks and symlink rejection, shared 16 MiB witness/evidence/meta/proposal/approval caps, executed-over-budget cases retained with only never-started skipped, fixture marker cross-check in replay --store, fixture metadata requires --fixture-demo in resolve --recorded, linear decision-log load/active fold and O(n log n) verify sorting, pre-publish strict parse validation, report/1 planned cap 3000000 -> all fixed in 027dacb with regression tests; check ok, lint 0 findings, test 143/143 passed (cold cache), build ok",
     "Round 9 self blind reviews on 027dacb: 65536-node limit enforced per embedded strict-int-v1 value (16 MiB envelope cap stays), fixture/production trust-zone isolation across store evidence and decisions (compare/verify/resolve/confirm-fixture), persistence failures (resolve --out, confirm-fixture store I/O) exit inconclusive 3, runner identity and execution bound to one open fd (stat+hash same fd, ELF via /proc/self/fd/<raw>, scripts via verified private copy, post-spawn stat_fd recheck) -> all fixed in b4b0434 with regression tests; check ok, lint 0 findings, test 148/148 passed (cold cache), build ok",
     "Round 10 self blind review on b4b0434: non-blocking no-follow artifact open (ReadNonBlockNoFollow) prevents FIFO/device blocking or fresh-symlink following before regular-file kind validation -> fixed in 31f1a86 with FIFO and /dev/null regression assertions; check ok, lint 0 findings, test 148/148 passed (cold cache), build ok",
-    "Round 11 focused self blind review on 31f1a86 (R9/R10 diff + runner/store/fixture-isolation/CLI/value-parser surfaces): 0 Critical / 0 High / 0 Medium; no code changes; check ok, lint 0 findings, test 148/148 passed (cold cache), build ok"
+    "Round 11 focused self blind review on 31f1a86 (R9/R10 diff + runner/store/fixture-isolation/CLI/value-parser surfaces): 0 Critical / 0 High / 0 Medium; no code changes; check ok, lint 0 findings, test 148/148 passed (cold cache), build ok",
+    "Round 12 external blind adversarial review (Gemini Neon Medium on 31f1a86): NO APTO 0C/2H/4M/2L (REV-A01..B02) -> ALL findings fixed in b1ee359 with 9 new regression tests (157 total): non-blocking no-follow bounded reads and store symlink rejection, inherited fd close-on-exec, uniform verification/1 handling and verify replay mode, SHA-256 pins/evidence digests/ids, read-only inspect command, ax-gen-1 sampler with dedup/exhaustion, evidence quota + deadline-aware pinning, O(n) contradiction index and single store load; check ok, lint 0 findings, test 157/157 passed (cold cache), build ok"
   ],
   "open_questions": [],
   "external_gates": [
-    "External blind adversarial review (model indicated by user) on 31f1a86",
+    "Re-run external blind adversarial review (model indicated by user) on b1ee359 after Round 12 fixes",
     "Update PR to main and merge only after CI green and external review clean"
   ],
-  "next_action": "Revisión adversarial ciega externa sobre 31f1a86; luego actualizar PR a main y fusionar solo con CI verde. Leer docs/HANDOFF.md."
+  "next_action": "Repetir la revisión adversarial ciega externa sobre b1ee359; luego actualizar PR a main y fusionar solo con CI verde. Leer docs/HANDOFF.md."
 }

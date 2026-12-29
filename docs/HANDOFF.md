@@ -3,7 +3,7 @@
 **Fecha:** 2026-12-29  
 **Rama activa (PR en curso):** `feat/f02-intent-memory`  
 **Base limpia (`main` / `origin/main`):** `b526386` (NO tocar ni fusionar a `main` hasta cerrar la puerta de calidad)  
-**Último commit de código en la rama:** `31f1a86` (Ronda 10)  
+**Último commit de código en la rama:** `b1ee359` (Ronda 12 — correcciones de la revisión externa)  
 **Compilador obligatorio:** Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`)
 
 ---
@@ -23,13 +23,14 @@
 - **Ronda 9 (auto-revisión ciega propia sobre `027dacb`):** tope de 65 536 nodos por valor embebido (no por sobre de 16 MiB) con `value_nodes_ok` y parser parametrizado; aislamiento fixture/producción en el mismo almacén (compare/verify/confirm-fixture no contaminan un store con evidencia de otra zona; `resolve --store` aplica la misma regla física que `replay --store`); fallos de persistencia (`resolve --out`, bloqueo del almacén en `confirm-fixture`) salen como inconcluso (exit 3); identidad de artefacto ligada al fd abierto (hash+stat del mismo fd y ejecución del inodo verificado: ELF vía `/proc/self/fd/<raw>`, scripts vía copia privada verificada, recheck `stat_fd` post-spawn) → **corregidos y commiteados en `b4b0434`** con tests de regresión.
 - **Ronda 10 (auto-revisión ciega propia sobre `b4b0434`):** regresión introducida por R9 al abrir el artefacto antes de validar el tipo: `Fs.open(.Read)` podía bloquearse en un FIFO (o abrir un dispositivo) antes de `stat_fd`; ahora runner e identity pinner abren con `.ReadNonBlockNoFollow` y rechazan FIFO/dispositivo sin bloquear ni seguir symlinks cambiados → **corregido y commiteado en `31f1a86`** con test de regresión (FIFO + `/dev/null`).
 - **Ronda 11 (auto-revisión ciega focalizada sobre `31f1a86`):** revisados el diff R9/R10 y las superficies de runner (fd-bound + open no bloqueante), almacén de evidencia/decisiones, aislamiento fixture/producción, CLI, parser de valores y límites por valor embebido → **0C / 0A / 0M**; sin cambios de código.
+- **Ronda 12 (revisión adversarial ciega externa — Gemini Neon Medium sobre `31f1a86`):** veredicto inicial **NO APTO** con 0C / 2 Altos / 4 Medios / 2 Bajos (`REV-A01` FIFO + symlinks internos del almacén/locks, `REV-A02` fuga de descriptores heredados `fd>=3` a sujetos, `REV-M01` desajustes `verification/1` entre verify/replay/compare, `REV-M02` FNV-1a no criptográfico en identidad de binarios/evidencia/ids, `REV-M03` `inspect` no implementado, `REV-M04` generador SplitMix64 divergente de `ax-gen-1` y sin dedup/agotamiento, `REV-B01` cuota preventiva de evidencia/deadline en pinning, `REV-B02` contradicciones `O(n²)` y doble carga del almacén en resolve) → **todos corregidos y commiteados en `b1ee359`** con 9 tests de regresión nuevos.
 - **Estado local (verificado tras los últimos tests):**
   - `blood check` → `ok: check`
   - `blood lint` → `ok: 0 lint findings`
-  - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=148 executed=148 passed=148 failed=0 skipped=0 refused=0`
+  - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=157 executed=157 passed=157 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
 - **Pendiente antes de fusionar a `main`:**
-  1. Revisión adversarial ciega externa (modelo indicado por el usuario) sobre `31f1a86`.
+  1. Repetir la revisión adversarial ciega externa (modelo indicado por el usuario) sobre `b1ee359`.
   2. Actualizar PR hacia `main` y fusionar solo con CI verde y revisión externa limpia.
 
 ---
@@ -94,7 +95,18 @@
 - **Apertura no bloqueante y sin seguir symlink:** `compute_binary_identity_until` y `observe_subject_process_until` abren el artefacto con `ReadNonBlockNoFollow` antes de validar `kind == File` y tamaño en `stat_fd`; un FIFO/dispositivo del catálogo falla cerrado sin colgar el open y un symlink cambiado tras `resolve` no se sigue.
 - **Test de regresión:** `r9_runner_fd_bound_identity_script_fallback_and_path_swap` ampliado con `mkfifo`, rechazo de `observe_subject_process` y rechazo de `/dev/null`.
 
-Detalle completo en `docs/progress/0.2.0.md` (secciones Ronda 5–10) y `CHANGELOG.md`.
+## 3g. Resumen de correcciones de Ronda 12 (revisión externa, commit `b1ee359`)
+
+- **`REV-A01`:** `read_text_bounded` abre no bloqueante, valida `kind==File` y tamaño sobre el fd abierto antes de leer; rutas CLI FIFO/dispositivo fallan sin colgarse. Registros internos, locks y sidecars del almacén abren no-follow (`ReadNonBlockNoFollow`/`ReadWriteCreateNoFollow`): symlinks en `decisions/events.json`, `decisions/store.lock` y evidencia/metadatos fallan cerrado.
+- **`REV-A02`:** antes de `spawn_io` se marcan close-on-exec todos los descriptores abiertos `>= 3` (vía `/proc/self/fd` o barrido acotado): el sujeto no hereda descriptores del operador/orquestador.
+- **`REV-M01`:** `compare --recorded` rechaza `verification/1`; `replay --recorded` rechaza `verification/1` de forma uniforme con o sin `.meta.json`; `replay --store` de un run `verify` emite `mode:"verify"`.
+- **`REV-M02`:** SHA-256 para identidad de binarios (`sha256:<hex>`), digest de evidencia (`sha256:<len>:<hex>`) e ids direccionados por contenido (tag 256 bits base64url sin padding); FNV-1a queda solo para índices/vinculación internos.
+- **`REV-M03`:** `axiom inspect [--store <dir>] --run <id> [--fixture-demo] [--format text|json]` solo lectura (sin spawn): valida alias/digest/id y muestra metadatos, cobertura, intentos y limitaciones.
+- **`REV-M04`:** generador `ax-gen-1` (LCG 1664525/1013904223 mod 2^32, vector seed 42), rechazo sin sesgo 32/64 bits, dedup por bytes canónicos, cardinalidad exacta saturada, objetivo ajustado con agotamiento probado, límite `20×objetivo+100`, campaña incompleta contabilizada y nota de agotamiento en stderr; preflight CLI con objetivo ajustado.
+- **`REV-B01`:** cuota de evidencia con tamaño real del caso registrado; pinning seleccionado con `compute_binary_identity_until(deadline_ns)`.
+- **`REV-B02`:** contradicciones entre casos indexadas en `O(n)` por `(entrada canónica, sujeto)`; `resolve --store` carga el almacén una vez y reutiliza el log.
+
+Detalle completo en `docs/progress/0.2.0.md` (secciones Ronda 5–12) y `CHANGELOG.md`.
 
 ---
 
