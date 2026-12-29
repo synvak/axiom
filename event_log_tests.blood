@@ -83,11 +83,41 @@ test "e036_same_event_id_different_body_conflicts_without_overwriting_and_detect
     assert event_log_fold_active(log).rules[0].expected_canonical == "{\"stock\":7}"
 
     // Bifurcation: second confirm on same CaseIdentity while e1 is active -> Bifurcation
-    let e_fork = make_confirm_event("e_fork", 4)
+    let e_fork = DecisionEvent {
+        event_id: "e_fork"
+        rule_scope: e1.rule_scope.clone()
+        base_head: "e1"
+        case_id: "duplicate"
+        input: e1.input.clone()
+        approval_ref: "demo_review_fork"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(Value.Object([ObjectEntry { key: "stock", value: Value.Int(4) }]))
+    }
     let fork_res = try event_log_append(mut log, e_fork, .FixtureDemo)
     match fork_res {
         .Ok(_) => assert false
         .Err(err) => assert err.kind == .Bifurcation
+    }
+
+    // C03 regression: second confirm on a DIFFERENT input still citing stale base_head="genesis" -> StaleBaseHead
+    let e_stale = DecisionEvent {
+        event_id: "e_stale"
+        rule_scope: e1.rule_scope.clone()
+        base_head: "genesis"
+        case_id: "other_case"
+        input: Value.Object([ObjectEntry { key: "initial_stock", value: Value.Int(99) }])
+        approval_ref: "demo_review_stale"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(Value.Object([ObjectEntry { key: "stock", value: Value.Int(99) }]))
+    }
+    let stale_res = try event_log_append(mut log, e_stale, .FixtureDemo)
+    match stale_res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .StaleBaseHead
     }
 
     // Fixture event rejected in Production

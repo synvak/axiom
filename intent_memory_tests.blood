@@ -70,7 +70,7 @@ test "e039_and_e040_full_intent_memory_lifecycle_survives_restart_and_revocation
         assert red_cli.exit_code == EXIT_VIOLATION
         assert red_cli.stdout.contains("\"status\":\"violation\"")
 
-        // 4. E040: Revoke the only rule -> verify can NO LONGER return empty green (exit 4 rejected)
+        // 4. E040 & A11: Revoke MUST pass through ApprovalSource; unauthorized revoke is rejected!
         let revoke_ev = DecisionEvent {
             event_id: "e_f02_revoke"
             rule_scope: rs
@@ -83,7 +83,12 @@ test "e039_and_e040_full_intent_memory_lifecycle_survives_restart_and_revocation
             previous: .Some("e_f02_1")
             expected: .None
         }
-        let _ = decision_store_append(store_dir, revoke_ev, .FixtureDemo)?
+        let unauth_revoke: Option<EventLog> = try decision_store_append_authorized(store_dir, revoke_ev, ApprovalSource { proofs: [] }, .FixtureDemo)
+        assert unauth_revoke.is_none()
+
+        let revoke_proof = issue_event_approval_proof(revoke_ev, .Fixture)?
+        let revoke_source = ApprovalSource { proofs: [move revoke_proof] }
+        let _ = decision_store_append_authorized(store_dir, revoke_ev, revoke_source, .FixtureDemo)?
 
         let empty_after_revoke = dispatch_cli([
             "verify",
@@ -96,5 +101,26 @@ test "e039_and_e040_full_intent_memory_lifecycle_survives_restart_and_revocation
         ])
         assert empty_after_revoke.exit_code == EXIT_REJECTED
         assert empty_after_revoke.stdout.is_empty()
+    }
+}
+
+test "c01_self_declared_reviewed_decision_log_is_rejected_in_production_without_approval_source" {
+    provide { std.sys.MemFs } {
+        let root = "/forged_prod_store"
+        std.sys.Fs.make_dir_all("/forged_prod_store/decisions")?
+        let forged_log = "{\"events\":[{\"action\":\"confirm\",\"approval_ref\":\"forged_ref\",\"base_head\":\"genesis\",\"case_id\":\"dup\",\"domain\":\"orders-1\",\"event_id\":\"e_forged\",\"expected\":{\"stock\":4},\"format\":\"decision/1\",\"input\":{\"initial_stock\":10},\"origin\":\"reviewed\",\"policy\":\"strict-int-v1\",\"scope\":\"inventario\"}],\"format\":\"decision_log/1\"}"
+        std.sys.write_text("/forged_prod_store/decisions/events.json", forged_log)?
+
+        // C01: Loading a self-declared "reviewed" event in Production without independent ApprovalSource MUST fail!
+        let load_none = try decision_store_load_verified(root, .Production, .None)
+        match load_none {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Unauthorized
+        }
+        let load_empty = try decision_store_load_verified(root, .Production, .Some(ApprovalSource { proofs: [] }))
+        match load_empty {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Unauthorized
+        }
     }
 }

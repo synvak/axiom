@@ -5,15 +5,51 @@ priv fn decision_log_path(root: str) -> str {
     std.path.join(dir, "events.json")
 }
 
-priv fn serialize_event_log_json(log: EventLog) -> str {
-    let items: Vec<Value> = []
-    for ev in log.events {
-        let raw = render_decision_event_json(ev)
-        let parsed = try { parse_strict_json(raw)? } catch {
-            ParseError { .. } => Value.Null
-        }
-        items.push(move parsed)
+priv fn decision_prev_log_path(root: str) -> str {
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, "events.prev.json")
+}
+
+priv fn decision_lock_path(root: str) -> str {
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, "store.lock")
+}
+
+priv fn decision_event_to_value(ev: DecisionEvent) -> Value {
+    let origin_str = match ev.origin {
+        .Fixture => "fixture"
+        .Reviewed => "reviewed"
     }
+    let action_str = match ev.action {
+        .Confirm => "confirm"
+        .Supersede => "supersede"
+        .Revoke => "revoke"
+    }
+    let entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_DECISION) }
+        ObjectEntry { key: "event_id", value: Value.Str(ev.event_id.clone()) }
+        ObjectEntry { key: "scope", value: Value.Str(ev.rule_scope.scope.clone()) }
+        ObjectEntry { key: "domain", value: Value.Str(ev.rule_scope.domain.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(ev.rule_scope.policy.clone()) }
+        ObjectEntry { key: "base_head", value: Value.Str(ev.base_head.clone()) }
+        ObjectEntry { key: "case_id", value: Value.Str(ev.case_id.clone()) }
+        ObjectEntry { key: "input", value: ev.input.clone() }
+        ObjectEntry { key: "approval_ref", value: Value.Str(ev.approval_ref.clone()) }
+        ObjectEntry { key: "origin", value: Value.Str(origin_str) }
+        ObjectEntry { key: "action", value: Value.Str(action_str) }
+    ]
+    if ev.previous is .Some(prev) {
+        entries.push(ObjectEntry { key: "previous", value: Value.Str(prev.clone()) })
+    }
+    if ev.expected is .Some(exp) {
+        entries.push(ObjectEntry { key: "expected", value: exp.clone() })
+    }
+    Value.Object(move entries)
+}
+
+priv fn serialize_event_log_json(log: EventLog) -> str {
+    // Build Value tree directly — never re-parse with silent Value.Null fallback (M11)
+    let items: Vec<Value> = [decision_event_to_value(ev) for ev in log.events]
     let root = Value.Object([
         ObjectEntry { key: "format", value: Value.Str("decision_log/1") }
         ObjectEntry { key: "events", value: Value.Array(move items) }
@@ -21,7 +57,11 @@ priv fn serialize_event_log_json(log: EventLog) -> str {
     canonical_json(root)
 }
 
-priv fn decision_store_load(root: str, env: StoreEnvironment) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+priv fn decision_store_load_verified(
+    root: str,
+    env: StoreEnvironment,
+    approval_source: Option<ApprovalSource>,
+) -> EventLog needs { std.sys.Fs } fails { StoreError } {
     let path = decision_log_path(root)
     let present = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
@@ -29,10 +69,7 @@ priv fn decision_store_load(root: str, env: StoreEnvironment) -> EventLog needs 
     if !present {
         return event_log_new()
     }
-    let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to read decision log")
-        std.Malformed { .. } => fail store_err(.Corrupted, "decision log is not valid UTF-8")
-    }
+    let raw = read_text_bounded(path, MAX_JSON_BYTES)?
     let root_val = try { parse_strict_json(raw)? } catch {
         ParseError { message, .. } => fail store_err(.Corrupted, "invalid decision log JSON: $message")
     }
@@ -43,7 +80,7 @@ priv fn decision_store_load(root: str, env: StoreEnvironment) -> EventLog needs 
                 _ => fail store_err(.Corrupted, "decision log missing 'format'")
             }
             if fmt != "decision_log/1" {
-                fail store_err(.Corrupted, "unsupported decision log format '$fmt'")
+                fail store_err(.Corrupted, "unsupported decision log format")
             }
             let .Some(.Array(ev_vals)) = obj_field(entries, "events") else {
                 fail store_err(.Corrupted, "decision log missing 'events' array")
@@ -54,6 +91,33 @@ priv fn decision_store_load(root: str, env: StoreEnvironment) -> EventLog needs 
                 let ev = try { parse_decision_event(ev_json)? } catch {
                     RecordingError { message } => fail store_err(.Corrupted, "invalid decision event in log: $message")
                 }
+
+                // C01: In Production, EVERY event MUST be independently authorized by ApprovalSource!
+                // Self-declared "origin": "reviewed" in JSON NEVER grants authority on its own.
+                match env {
+                    .Production => {
+                        let .Some(src) = approval_source else {
+                            fail store_err(.Unauthorized, "production decision load requires an independent ApprovalSource")
+                        }
+                        try {
+                            let _ = authorize_decision_event(ev, src, .Production)?
+                        } catch {
+                            ApprovalError { message, .. } => fail store_err(.Unauthorized, "unauthorized decision event in log: $message")
+                        }
+                    }
+                    .FixtureDemo => {
+                        if approval_source is .Some(src) {
+                            try {
+                                let _ = authorize_decision_event(ev, src, .FixtureDemo)?
+                            } catch {
+                                ApprovalError { message, .. } => fail store_err(.Unauthorized, "unauthorized fixture event in log: $message")
+                            }
+                        } else if ev.origin != .Fixture {
+                            fail store_err(.Unauthorized, "reviewed event requires independent ApprovalSource even in fixture mode")
+                        }
+                    }
+                }
+
                 try {
                     event_log_append(mut log, ev, env)?
                 } catch {
@@ -66,13 +130,14 @@ priv fn decision_store_load(root: str, env: StoreEnvironment) -> EventLog needs 
     }
 }
 
-priv fn decision_store_append(
+priv fn decision_store_append_authorized(
     root: str,
     ev: DecisionEvent,
+    source: ApprovalSource,
     env: StoreEnvironment,
-) -> EventLog needs { std.sys.Fs } fails { StoreError, EventLogError } {
-    let log = decision_store_load(root, env)?
-    event_log_append(mut log, ev, env)?
+) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    // A11: ALL transitions (Confirm, Supersede, Revoke) MUST pass ApprovalSource verification!
+    let _ = authorize_decision_event(ev, source, env)?
 
     let dir = std.path.join(root, "decisions")
     try {
@@ -81,13 +146,94 @@ priv fn decision_store_append(
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create decisions directory")
     }
 
-    let payload = serialize_event_log_json(log)
-    let raw_bytes = std.bytes.of_str(payload)
-    let path = decision_log_path(root)
-    try {
-        std.sys.Fs.write_atomic(path, raw_bytes)?
+    // C02: Exclusive lock prevents lost updates across concurrent writers
+    let lock_fd = try { std.sys.Fs.open(decision_lock_path(root), .ReadWriteCreate)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open decision store lock")
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
     } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to atomically persist decision log")
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "failed to acquire exclusive decision store lock")
+    }
+
+    // Load current log inside lock
+    let load_src: Option<ApprovalSource> = match env {
+        .Production => .Some(source.clone())
+        .FixtureDemo => .None
+    }
+    let log = try { decision_store_load_verified(root, env, load_src)? } catch {
+        StoreError { kind, message } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(kind, message)
+        }
+    }
+
+    // Append with strict base_head & predecessor validation (C03)
+    try {
+        event_log_append(mut log, ev, env)?
+    } catch {
+        EventLogError { kind, message } => {
+            unlock_and_close_fd(move lock_fd)
+            fail ev_err(kind, message)
+        }
+    }
+
+    // C04: Pre-publish validation — guarantee serialized aggregate is readable under strict limits!
+    let payload = serialize_event_log_json(log)
+    if payload.len() > MAX_JSON_BYTES {
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.Corrupted, "aggregate decision log exceeds 1 MiB limit; previous generation preserved")
+    }
+    let parse_ok = try {
+        let _ = parse_strict_json(payload)?
+        true
+    } catch {
+        ParseError { .. } => false
+    }
+    if !parse_ok {
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.Corrupted, "aggregate decision log exceeds strict parser limits; previous generation preserved")
+    }
+
+    // Preserve previous generation before publishing new generation (ADR-022, C04)
+    let path = decision_log_path(root)
+    let prev_path = decision_prev_log_path(root)
+    let has_prev = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if has_prev {
+        match try read_text_bounded(path, MAX_JSON_BYTES) {
+            .Ok(prev_text) => {
+                let backed_up = try {
+                    std.sys.Fs.write_atomic(prev_path, std.bytes.of_str(prev_text))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !backed_up {
+                    let _ = unlock_and_close_fd(move lock_fd)
+                    fail store_err(.IoFailure, "failed to preserve previous decision log generation")
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let raw_bytes = std.bytes.of_str(payload)
+    let wrote = try {
+        std.sys.Fs.write_atomic(path, raw_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    unlock_and_close_fd(move lock_fd)
+    if !wrote {
+        fail store_err(.IoFailure, "failed to atomically persist decision log")
     }
     log
 }
@@ -113,5 +259,5 @@ priv fn confirm_proposal_to_store(
         previous: .None
         expected: .Some(prop.expected.clone())
     }
-    decision_store_append(root, ev, env)?
+    decision_store_append_authorized(root, ev, source, env)?
 }

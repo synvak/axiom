@@ -7,6 +7,7 @@ pub enum StoreErrorKind {
     NotFound
     IoFailure
     Corrupted
+    Unauthorized
 }
 
 @derive(Eq, Show)
@@ -19,14 +20,102 @@ priv fn store_err(kind: StoreErrorKind, message: str) -> StoreError {
     StoreError { kind, message: message.clone() }
 }
 
+priv fn close_fd_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn unlock_and_close_fd(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let unlocked = try {
+        std.sys.Fs.lock(fd, .Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let closed = close_fd_quiet(move fd)
+    unlocked && closed
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.NotFound, "cannot stat file")
+    }
+    if st.len > max_bytes {
+        fail store_err(.Corrupted, "file size exceeds bounded limit")
+    }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open file for bounded read")
+    }
+    let buf = std.bytes.Bytes.new()
+    let read_ok = true
+    let overflow = false
+    loop () {
+        if buf.len() > max_bytes {
+            overflow = true
+            break
+        }
+        let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
+            std.sys.IoError { .. } => {
+                read_ok = false
+                break
+            }
+        }
+        if n == 0 {
+            break
+        }
+    }
+    close_fd_quiet(move fd)
+    if !read_ok {
+        fail store_err(.IoFailure, "failed while reading file")
+    }
+    if overflow || buf.len() > max_bytes {
+        fail store_err(.Corrupted, "file exceeded bounded byte limit during read")
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail store_err(.Corrupted, "file is not valid UTF-8")
+    }
+}
+
 priv fn evidence_file_path(root: str, run_id: str) -> str {
     let dir = std.path.join(root, "evidence")
     std.path.join(dir, "$run_id.json")
 }
 
+priv fn evidence_digest_path(root: str, run_id: str) -> str {
+    let dir = std.path.join(root, "evidence")
+    std.path.join(dir, "$run_id.digest")
+}
+
+priv fn evidence_lock_path(root: str) -> str {
+    let dir = std.path.join(root, "evidence")
+    std.path.join(dir, "evidence.lock")
+}
+
+priv fn compute_bytes_digest_str(payload: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    h = fnv1a_feed_bytes(mut h, payload)
+    let len = payload.len()
+    "fnv1a64:$len:$h"
+}
+
 priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { std.sys.Fs } fails { StoreError } {
     if !is_valid_id(run_id) {
-        fail store_err(.InvalidId, "invalid run_id '$run_id'")
+        fail store_err(.InvalidId, "invalid run_id")
     }
     if payload_json.len() > MAX_JSON_BYTES {
         fail store_err(.Corrupted, "evidence payload exceeds 1 MiB limit")
@@ -38,44 +127,97 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create evidence directory")
     }
 
+    // Exclusive lock prevents TOCTOU overwrite under concurrent writers (A06)
+    let lock_fd = try { std.sys.Fs.open(evidence_lock_path(root), .ReadWriteCreate)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "failed to acquire exclusive evidence lock")
+    }
+
     let path = evidence_file_path(root, run_id)
+    let dpath = evidence_digest_path(root, run_id)
+
     let already_exists = try { std.sys.Fs.exists(path)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check existing evidence record")
+        std.sys.IoError { .. } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check existing evidence record")
+        }
     }
 
     if already_exists {
-        let existing = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to read existing evidence record")
-            std.Malformed { .. } => fail store_err(.Corrupted, "existing evidence record is not valid UTF-8")
+        let existing = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
         }
+        unlock_and_close_fd(move lock_fd)
         if existing == payload_json {
             return ()
         }
-        fail store_err(.Conflict, "evidence id '$run_id' already exists with different bytes")
+        fail store_err(.Conflict, "evidence id already exists with different bytes")
+    }
+
+    // Write digest first, then payload atomically (A07)
+    let digest_str = compute_bytes_digest_str(payload_json)
+    let digest_bytes = std.bytes.of_str(digest_str)
+    let wrote_digest = try {
+        std.sys.Fs.write_atomic(dpath, digest_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote_digest {
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence integrity digest")
     }
 
     let raw_bytes = std.bytes.of_str(payload_json)
-    try {
+    let wrote_data = try {
         std.sys.Fs.write_atomic(path, raw_bytes)?
+        true
     } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to write evidence atomically")
+        std.sys.IoError { .. } => false
+    }
+    unlock_and_close_fd(move lock_fd)
+    if !wrote_data {
+        remove_quiet(dpath)
+        fail store_err(.IoFailure, "failed to write evidence atomically")
     }
 }
 
 priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } fails { StoreError } {
     if !is_valid_id(run_id) {
-        fail store_err(.InvalidId, "invalid run_id '$run_id'")
+        fail store_err(.InvalidId, "invalid run_id")
     }
     let path = evidence_file_path(root, run_id)
+    let dpath = evidence_digest_path(root, run_id)
     let present = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence record")
     }
     if !present {
-        fail store_err(.NotFound, "evidence '$run_id' not found")
+        fail store_err(.NotFound, "evidence record not found")
     }
-    let text = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to read evidence record")
-        std.Malformed { .. } => fail store_err(.Corrupted, "evidence record is not valid UTF-8")
+    let digest_present = try { std.sys.Fs.exists(dpath)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence digest")
+    }
+    if !digest_present {
+        fail store_err(.Corrupted, "evidence integrity digest missing")
+    }
+
+    let text = read_text_bounded(path, MAX_JSON_BYTES)?
+    let expected_digest = read_text_bounded(dpath, 256)?
+    let actual_digest = compute_bytes_digest_str(text)
+    if actual_digest != expected_digest {
+        fail store_err(.Corrupted, "evidence bytes do not match integrity digest")
     }
     text
 }

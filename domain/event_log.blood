@@ -29,6 +29,7 @@ pub enum EventLogErrorKind {
     IdConflict
     Bifurcation
     PredecessorMismatch
+    StaleBaseHead
     FixtureNotAllowedInProduction
 }
 
@@ -49,6 +50,14 @@ priv fn ev_err(kind: EventLogErrorKind, message: str) -> EventLogError {
 
 priv fn event_log_new() -> EventLog {
     EventLog { events: [] }
+}
+
+priv fn event_log_head(log: EventLog) -> str {
+    let n = log.events.len()
+    if n == 0 {
+        return "genesis"
+    }
+    log.events[n - 1].event_id.clone()
 }
 
 priv fn validate_decision_event(ev: DecisionEvent) fails { EventLogError } {
@@ -140,6 +149,12 @@ priv fn event_log_append(mut log: EventLog, ev: DecisionEvent, env: StoreEnviron
             let eid = ev.event_id
             fail ev_err(.IdConflict, "event_id '$eid' already exists with different body")
         }
+    }
+
+    // Enforce optimistic concurrency head check (ADR-021, C03)
+    let current_head = event_log_head(log)
+    if ev.base_head != current_head {
+        fail ev_err(.StaleBaseHead, "event base_head does not match current log head '$current_head'")
     }
 
     // Fold current active rule for this CaseIdentity to enforce linear predecessor chain

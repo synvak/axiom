@@ -19,6 +19,7 @@ pub enum ApprovalErrorKind {
     ContentTampered
     ScopeMismatch
     HeadMismatch
+    ActionMismatch
     InvalidRef
 }
 
@@ -32,10 +33,14 @@ pub struct ApprovalError {
 pub struct ApprovalProof {
     pub approval_ref: str
     pub origin: ApprovalOrigin
+    pub bound_action: DecisionAction
+    pub bound_proposal_id: str
+    pub bound_case_id: str
     pub bound_scope: RuleScope
     pub bound_base_head: str
+    pub bound_previous: Option<str>
     pub bound_input_canonical: str
-    pub bound_expected_canonical: str
+    pub bound_expected_canonical: Option<str>
     pub bound_digest: u64
 }
 
@@ -48,14 +53,37 @@ priv fn appr_err(kind: ApprovalErrorKind, message: str) -> ApprovalError {
     ApprovalError { kind, message: message.clone() }
 }
 
-priv fn proposal_binding_digest(prop: Proposal) -> u64 {
+priv fn action_tag(a: DecisionAction) -> str {
+    match a {
+        .Confirm => "confirm"
+        .Supersede => "supersede"
+        .Revoke => "revoke"
+    }
+}
+
+priv fn binding_digest(
+    action: DecisionAction,
+    proposal_id: str,
+    case_id: str,
+    rs: RuleScope,
+    base_head: str,
+    previous: Option<str>,
+    input_canon: str,
+    expected_canon: Option<str>,
+) -> u64 {
     let h: u64 = 14695981039346656037u64
-    h = fnv1a_feed_bytes(mut h, prop.rule_scope.scope)
-    h = fnv1a_feed_bytes(mut h, prop.rule_scope.domain)
-    h = fnv1a_feed_bytes(mut h, prop.rule_scope.policy)
-    h = fnv1a_feed_bytes(mut h, prop.base_head)
-    h = fnv1a_feed_bytes(mut h, canonical_json(prop.input))
-    h = fnv1a_feed_bytes(mut h, canonical_json(prop.expected))
+    h = fnv1a_feed_bytes(mut h, action_tag(action))
+    h = fnv1a_feed_bytes(mut h, proposal_id)
+    h = fnv1a_feed_bytes(mut h, case_id)
+    h = fnv1a_feed_bytes(mut h, rs.scope)
+    h = fnv1a_feed_bytes(mut h, rs.domain)
+    h = fnv1a_feed_bytes(mut h, rs.policy)
+    h = fnv1a_feed_bytes(mut h, base_head)
+    let prev_s = previous ?? ""
+    h = fnv1a_feed_bytes(mut h, prev_s)
+    h = fnv1a_feed_bytes(mut h, input_canon)
+    let exp_s = expected_canon ?? ""
+    h = fnv1a_feed_bytes(mut h, exp_s)
     h
 }
 
@@ -63,19 +91,78 @@ priv fn issue_approval_proof(prop: Proposal, approval_ref: str, origin: Approval
     if !is_valid_id(approval_ref) {
         fail appr_err(.InvalidRef, "invalid approval_ref '$approval_ref'")
     }
+    let input_canon = canonical_json(prop.input)
+    let expected_canon = canonical_json(prop.expected)
+    let digest = binding_digest(
+        .Confirm,
+        prop.proposal_id,
+        prop.case_id,
+        prop.rule_scope,
+        prop.base_head,
+        .None,
+        input_canon,
+        .Some(expected_canon.clone()),
+    )
     ApprovalProof {
         approval_ref: approval_ref.clone()
         origin
+        bound_action: .Confirm
+        bound_proposal_id: prop.proposal_id.clone()
+        bound_case_id: prop.case_id.clone()
         bound_scope: prop.rule_scope.clone()
         bound_base_head: prop.base_head.clone()
-        bound_input_canonical: canonical_json(prop.input)
-        bound_expected_canonical: canonical_json(prop.expected)
-        bound_digest: proposal_binding_digest(prop)
+        bound_previous: .None
+        bound_input_canonical: move input_canon
+        bound_expected_canonical: .Some(move expected_canon)
+        bound_digest: digest
     }
 }
 
 priv fn issue_fixture_approval(prop: Proposal, approval_ref: str) -> ApprovalProof fails { ApprovalError } {
     issue_approval_proof(prop, approval_ref, .Fixture)?
+}
+
+priv fn issue_event_approval_proof(ev: DecisionEvent, origin: ApprovalOrigin) -> ApprovalProof fails { ApprovalError } {
+    if !is_valid_id(ev.approval_ref) {
+        fail appr_err(.InvalidRef, "invalid approval_ref")
+    }
+    let input_canon = canonical_json(ev.input)
+    let expected_canon: Option<str> = match ev.expected {
+        .Some(v) => .Some(canonical_json(v))
+        .None => .None
+    }
+    let digest = binding_digest(
+        ev.action,
+        ev.event_id,
+        ev.case_id,
+        ev.rule_scope,
+        ev.base_head,
+        ev.previous,
+        input_canon,
+        expected_canon,
+    )
+    ApprovalProof {
+        approval_ref: ev.approval_ref.clone()
+        origin
+        bound_action: ev.action
+        bound_proposal_id: ev.event_id.clone()
+        bound_case_id: ev.case_id.clone()
+        bound_scope: ev.rule_scope.clone()
+        bound_base_head: ev.base_head.clone()
+        bound_previous: ev.previous.clone()
+        bound_input_canonical: move input_canon
+        bound_expected_canonical: move expected_canon
+        bound_digest: digest
+    }
+}
+
+priv fn lookup_approval_proof(source: ApprovalSource, approval_ref: str) -> Option<ApprovalProof> {
+    for p in source.proofs {
+        if p.approval_ref == approval_ref {
+            return .Some(p.clone())
+        }
+    }
+    .None
 }
 
 priv fn authorize_proposal(
@@ -85,40 +172,86 @@ priv fn authorize_proposal(
     env: StoreEnvironment,
 ) -> ApprovalProof fails { ApprovalError } {
     if !is_valid_id(approval_ref) {
-        fail appr_err(.InvalidRef, "invalid approval_ref '$approval_ref'")
+        fail appr_err(.InvalidRef, "invalid approval_ref")
     }
-
-    let found: Option<ApprovalProof> = for p in source.proofs {
-        if p.approval_ref == approval_ref {
-            break .Some(p.clone())
-        }
-    } else {
-        .None
+    let .Some(proof) = lookup_approval_proof(source, approval_ref) else {
+        fail appr_err(.UnverifiedClaim, "approval_ref not backed by ApprovalSource")
     }
-
-    let .Some(proof) = found else {
-        fail appr_err(.UnverifiedClaim, "approval_ref '$approval_ref' not backed by ApprovalSource")
-    }
-
     if proof.origin == .Fixture && env == .Production {
-        fail appr_err(.FixtureNotAllowedInProduction, "fixture approval '$approval_ref' is forbidden in production store")
+        fail appr_err(.FixtureNotAllowedInProduction, "fixture approval is forbidden in production store")
+    }
+    if proof.bound_action != .Confirm {
+        fail appr_err(.ActionMismatch, "approval action does not match Confirm")
     }
     if proof.bound_scope != prop.rule_scope {
-        fail appr_err(.ScopeMismatch, "approval '$approval_ref' scope/domain/policy does not match proposal")
+        fail appr_err(.ScopeMismatch, "approval scope/domain/policy does not match proposal")
     }
     if proof.bound_base_head != prop.base_head {
-        fail appr_err(.HeadMismatch, "approval '$approval_ref' base_head does not match proposal")
+        fail appr_err(.HeadMismatch, "approval base_head does not match proposal")
     }
-
+    if proof.bound_proposal_id != prop.proposal_id || proof.bound_case_id != prop.case_id {
+        fail appr_err(.ContentTampered, "proposal_id or case_id modified after approval")
+    }
     let current_input = canonical_json(prop.input)
     let current_expected = canonical_json(prop.expected)
-    let current_digest = proposal_binding_digest(prop)
+    let current_digest = binding_digest(
+        .Confirm,
+        prop.proposal_id,
+        prop.case_id,
+        prop.rule_scope,
+        prop.base_head,
+        .None,
+        current_input,
+        .Some(current_expected.clone()),
+    )
     if proof.bound_digest != current_digest
         || proof.bound_input_canonical != current_input
-        || proof.bound_expected_canonical != current_expected
+        || proof.bound_expected_canonical != .Some(move current_expected)
     {
-        fail appr_err(.ContentTampered, "proposal content was modified after approval '$approval_ref'")
+        fail appr_err(.ContentTampered, "proposal content was modified after approval")
     }
+    proof
+}
 
+priv fn authorize_decision_event(
+    ev: DecisionEvent,
+    source: ApprovalSource,
+    env: StoreEnvironment,
+) -> ApprovalProof fails { ApprovalError } {
+    if !is_valid_id(ev.approval_ref) {
+        fail appr_err(.InvalidRef, "invalid approval_ref")
+    }
+    let .Some(proof) = lookup_approval_proof(source, ev.approval_ref) else {
+        fail appr_err(.UnverifiedClaim, "decision event approval_ref not backed by ApprovalSource")
+    }
+    if proof.origin == .Fixture && env == .Production {
+        fail appr_err(.FixtureNotAllowedInProduction, "fixture approval is forbidden in production store")
+    }
+    if proof.origin != ev.origin {
+        fail appr_err(.UnverifiedClaim, "decision event origin does not match ApprovalSource proof")
+    }
+    if proof.bound_action != ev.action {
+        fail appr_err(.ActionMismatch, "approval action does not match decision event action")
+    }
+    if proof.bound_scope != ev.rule_scope {
+        fail appr_err(.ScopeMismatch, "approval scope/domain/policy does not match decision event")
+    }
+    if proof.bound_base_head != ev.base_head {
+        fail appr_err(.HeadMismatch, "approval base_head does not match decision event")
+    }
+    if proof.bound_previous != ev.previous {
+        fail appr_err(.ContentTampered, "approval previous does not match decision event")
+    }
+    if proof.bound_case_id != ev.case_id {
+        fail appr_err(.ContentTampered, "case_id modified after approval")
+    }
+    let current_input = canonical_json(ev.input)
+    let current_expected: Option<str> = match ev.expected {
+        .Some(v) => .Some(canonical_json(v))
+        .None => .None
+    }
+    if proof.bound_input_canonical != current_input || proof.bound_expected_canonical != current_expected {
+        fail appr_err(.ContentTampered, "decision event content modified after approval")
+    }
     proof
 }

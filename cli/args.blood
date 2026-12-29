@@ -352,7 +352,7 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
     let .Some(cp) = catalog_opt else { return rejected("verify requires '--catalog <path>'") }
 
     let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
-    let log = try { decision_store_load(sdir, env)? } catch {
+    let log = try { decision_store_load_verified(sdir, env, .None)? } catch {
         StoreError { message, .. } => return rejected("decision store error: $message")
     }
     let rs = RuleScope { scope: sc.clone(), domain: dom.clone(), policy: PROFILE_VALUE }

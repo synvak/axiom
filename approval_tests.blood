@@ -73,4 +73,20 @@ test "e034_tampered_digit_after_review_invalidates_approval_proof" {
         .Ok(_) => assert false
         .Err(e) => assert e.kind == .HeadMismatch
     }
+
+    // M10 regression: modifying proposal_id or case_id after approval invalidates proof
+    let tampered_id_prop = Proposal {
+        proposal_id: "p_different"
+        rule_scope: original_prop.rule_scope.clone()
+        base_head: original_prop.base_head.clone()
+        case_id: original_prop.case_id.clone()
+        input: original_prop.input.clone()
+        expected: original_prop.expected.clone()
+        status: "proposed"
+    }
+    let res_pid = try authorize_proposal(tampered_id_prop, "demo_review_02", source, .FixtureDemo)
+    match res_pid {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .ContentTampered
+    }
 }

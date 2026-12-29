@@ -44,3 +44,22 @@ test "e022_evidence_store_write_failure_leaves_no_valid_record" {
         assert got.is_err()
     }
 }
+
+test "a07_tampered_evidence_bytes_detected_by_integrity_digest" {
+    provide { std.sys.MemFs } {
+        let root = "/integrity_store"
+        let orig = "{\"format\":\"recording/1\",\"scope\":\"inventario\"}"
+        store_put_evidence(root, "run_int_1", orig)?
+        assert store_get_evidence(root, "run_int_1")? == orig
+
+        // Silently tamper the JSON file on disk with another valid JSON document
+        std.sys.write_text(evidence_file_path(root, "run_int_1"), "{\"format\":\"recording/1\",\"scope\":\"forged\"}")?
+
+        // A07: store_get_evidence MUST detect the digest mismatch and fail with Corrupted!
+        let tampered = try store_get_evidence(root, "run_int_1")
+        match tampered {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
