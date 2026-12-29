@@ -466,23 +466,36 @@ priv fn subject_partition_value(c: CaseOutcome, subj: str) -> Option<str> {
 priv fn detect_cross_case_contradictions(mut cases: Vec<CaseOutcome>) -> Vec<CaseOutcome> {
     // C05: If two cases have the exact same canonical input and any subject produced
     // contradictory stable values across them, mark both cases Inconclusive (never false green!).
+    // R11/B02: index by (canonical input, subject) in O(n) instead of an O(n^2) pair scan.
     let n = cases.len()
     let canons: Vec<str> = [canonical_json(c.input) for c in cases]
     let contradicted: Vec<bool> = [false for _ in 0..n]
+    let first_values: Map<str, str> = Map.new()
+    let conflicts: Set<str> = Set.new()
 
     for i in 0..n {
-        for j in (i + 1)..n {
-            if canons[i] != canons[j] {
-                continue
-            }
-            for p in cases[i].partitions {
-                for s in p.subjects {
-                    if subject_partition_value(cases[j], s) is .Some(other_val) {
-                        if other_val != p.canonical {
-                            contradicted[i] = true
-                            contradicted[j] = true
+        for p in cases[i].partitions {
+            for s in p.subjects {
+                let key = "${canons[i].len()}:${canons[i]}:$s"
+                match first_values.lookup(key) {
+                    .Some(prev) => {
+                        if prev != p.canonical {
+                            let _ = conflicts.insert(key)
                         }
                     }
+                    .None => {
+                        first_values.insert(key, p.canonical.clone())
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for p in cases[i].partitions {
+            for s in p.subjects {
+                let key = "${canons[i].len()}:${canons[i]}:$s"
+                if conflicts.contains(key) {
+                    contradicted[i] = true
                 }
             }
         }

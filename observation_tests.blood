@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e009_and_e010_inventario_three_subject_partitions" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let raw = std.sys.Fs.read_text("tests/fixtures/inventario.json")?
         let rec = parse_recording(raw)?
         let res = evaluate_recording(rec)
@@ -37,7 +37,7 @@ test "e009_and_e010_inventario_three_subject_partitions" {
 }
 
 test "errores_fixture_errors_never_equal_values" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let raw = std.sys.Fs.read_text("tests/fixtures/errores.json")?
         let rec = parse_recording(raw)?
         let res = evaluate_recording(rec)

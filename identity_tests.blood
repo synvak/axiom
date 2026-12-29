@@ -41,7 +41,7 @@ test "e028_different_profile_or_scope_with_same_input_never_matches" {
 }
 
 test "e028_descuentos_and_inventario_rules_isolated_end_to_end" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let desc_raw = std.sys.Fs.read_text("tests/fixtures/descuentos.json")?
         let desc_rec = parse_recording(desc_raw)?
 

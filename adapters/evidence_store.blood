@@ -147,6 +147,11 @@ priv fn lock_fd_is_private(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
     if st.kind != .File {
         return false
     }
+    // Host lock files must be unlinked single-name regular files (O_NOFOLLOW already
+    // rejected symlinks at open; hard links to external files have nlink > 1).
+    if st.mode != 0u16 && st.nlink != 1u64 {
+        return false
+    }
     // Virtual/in-memory layers report mode == 0 (no POSIX bits); real locks must be 0600.
     st.mode == 0u16 || (st.mode & 511u16) == 384u16
 }
@@ -221,15 +226,27 @@ priv fn durable_write_private(path: str, content: str) -> bool needs { std.sys.F
     true
 }
 
-priv fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { StoreError } {
-    let st = try { std.sys.Fs.stat(path)? } catch {
-        std.sys.IoError { .. } => fail store_err(.NotFound, "cannot stat file")
+// R11/A01: open the path non-blocking and validate the opened fd BEFORE reading.
+// - Explicit CLI paths use .ReadNonBlock (symlinks allowed, FIFO/device rejected).
+// - Internal store records use .ReadNonBlockNoFollow (symlinks rejected too).
+priv fn read_text_bounded_impl(path: str, max_bytes: u64, nofollow: bool) -> str needs { std.sys.Fs } fails { StoreError } {
+    let how = if nofollow { std.sys.OpenHow.ReadNonBlockNoFollow } else { std.sys.OpenHow.ReadNonBlock }
+    let fd = try { std.sys.Fs.open(path, how)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open file for bounded read")
+    }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => {
+            close_fd_quiet(move fd)
+            fail store_err(.IoFailure, "cannot stat opened file")
+        }
+    }
+    if st.kind != .File {
+        close_fd_quiet(move fd)
+        fail store_err(.IoFailure, "path is not a regular file")
     }
     if st.len > max_bytes {
+        close_fd_quiet(move fd)
         fail store_err(.Corrupted, "file size exceeds bounded limit")
-    }
-    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open file for bounded read")
     }
     let buf = std.bytes.Bytes.new()
     let read_ok = true
@@ -261,6 +278,14 @@ priv fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs }
     } catch {
         std.Malformed { .. } => fail store_err(.Corrupted, "file is not valid UTF-8")
     }
+}
+
+priv fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    read_text_bounded_impl(path, max_bytes, false)?
+}
+
+priv fn read_text_bounded_strict(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    read_text_bounded_impl(path, max_bytes, true)?
 }
 
 priv fn evidence_file_path(root: str, run_id: str) -> str {
@@ -322,11 +347,11 @@ priv fn parse_run_reference(raw: str) -> Option<str> {
 pub const EVIDENCE_META_SUFFIX: str = ".meta"
 pub const EVIDENCE_WITNESS_SUFFIX: str = ".witness"
 
+// R11/M02: cryptographic SHA-256 integrity digest (256-bit) instead of 64-bit FNV-1a.
 priv fn compute_bytes_digest_str(payload: str) -> str {
-    let h: u64 = 14695981039346656037u64
-    h = fnv1a_feed_bytes(mut h, payload)
     let len = payload.len()
-    "fnv1a64:$len:$h"
+    let hex = sha256_hex_str(payload)
+    "sha256:$len:$hex"
 }
 
 priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { std.sys.Fs } fails { StoreError } {
@@ -342,7 +367,7 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
     }
 
     // Exclusive lock prevents TOCTOU overwrite under concurrent writers (A06)
-    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreateNoFollow, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
     }
     if !lock_fd_is_private(lock_fd) {
@@ -371,7 +396,7 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
     }
 
     if already_exists {
-        let existing = try { read_text_bounded(path, MAX_RECORDING_BYTES)? } catch {
+        let existing = try { read_text_bounded_strict(path, MAX_RECORDING_BYTES)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -393,7 +418,7 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
             unlock_and_close_fd(move lock_fd)
             fail store_err(.Corrupted, "existing evidence record is missing its integrity digest")
         }
-        let existing_digest = try { read_text_bounded(dpath, 256)? } catch {
+        let existing_digest = try { read_text_bounded_strict(dpath, 256)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -444,8 +469,8 @@ priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } f
         fail store_err(.Corrupted, "evidence integrity digest missing")
     }
 
-    let text = read_text_bounded(path, MAX_RECORDING_BYTES)?
-    let expected_digest = read_text_bounded(dpath, 256)?
+    let text = read_text_bounded_strict(path, MAX_RECORDING_BYTES)?
+    let expected_digest = read_text_bounded_strict(dpath, 256)?
     let actual_digest = compute_bytes_digest_str(text)
     if actual_digest != expected_digest {
         fail store_err(.Corrupted, "evidence bytes do not match integrity digest")
@@ -471,7 +496,7 @@ priv fn store_get_evidence_side(root: str, run_id: str, suffix: str) -> Option<s
     if !present {
         return .None
     }
-    match try read_text_bounded(path, MAX_RECORDING_BYTES) {
+    match try read_text_bounded_strict(path, MAX_RECORDING_BYTES) {
         .Ok(t) => .Some(move t)
         .Err(_) => .None
     }
@@ -495,7 +520,7 @@ priv fn store_get_evidence_side_checked(
     if !present {
         return .None
     }
-    let text = read_text_bounded(path, MAX_RECORDING_BYTES)?
+    let text = read_text_bounded_strict(path, MAX_RECORDING_BYTES)?
     .Some(move text)
 }
 
@@ -516,7 +541,7 @@ pub fn evidence_store_env_mismatch(root: str, env: StoreEnvironment) -> Option<s
     for entry in entries {
         if entry.kind == .File && entry.name.ends_with(".meta.json") {
             let mpath = std.path.join(dir, entry.name)
-            let raw = read_text_bounded(mpath, MAX_RECORDING_BYTES)?
+            let raw = read_text_bounded_strict(mpath, MAX_RECORDING_BYTES)?
             let .Some(meta) = parse_recording_meta(raw) else {
                 fail store_err(.Corrupted, "existing evidence metadata is corrupted")
             }
@@ -571,7 +596,7 @@ priv fn store_put_evidence_bundle(
     if !ensure_private_dir(root) || !ensure_private_dir(dir) {
         fail store_err(.IoFailure, "failed to create evidence directory")
     }
-    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreateNoFollow, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
     }
     if !lock_fd_is_private(lock_fd) {
@@ -623,7 +648,7 @@ priv fn store_put_evidence_bundle(
     }
 
     if exists_main {
-        let existing = try { read_text_bounded(path, MAX_RECORDING_BYTES)? } catch {
+        let existing = try { read_text_bounded_strict(path, MAX_RECORDING_BYTES)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -643,7 +668,7 @@ priv fn store_put_evidence_bundle(
             unlock_and_close_fd(move lock_fd)
             fail store_err(.Corrupted, "existing evidence record is missing its integrity digest")
         }
-        let existing_digest = try { read_text_bounded(dpath, 256)? } catch {
+        let existing_digest = try { read_text_bounded_strict(dpath, 256)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -663,7 +688,7 @@ priv fn store_put_evidence_bundle(
             unlock_and_close_fd(move lock_fd)
             fail store_err(.Corrupted, "existing evidence record is missing its judgment metadata")
         }
-        let existing_meta = try { read_text_bounded(mpath, MAX_RECORDING_BYTES)? } catch {
+        let existing_meta = try { read_text_bounded_strict(mpath, MAX_RECORDING_BYTES)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -685,7 +710,7 @@ priv fn store_put_evidence_bundle(
                     unlock_and_close_fd(move lock_fd)
                     fail store_err(.Corrupted, "existing evidence record is missing its reduction witnesses")
                 }
-                let existing_w = try { read_text_bounded(wpath, MAX_RECORDING_BYTES)? } catch {
+                let existing_w = try { read_text_bounded_strict(wpath, MAX_RECORDING_BYTES)? } catch {
                     StoreError { kind, message } => {
                         unlock_and_close_fd(move lock_fd)
                         fail store_err(kind, message)
@@ -775,7 +800,7 @@ priv fn store_put_run_reference(
     if !ensure_private_dir(root) || !ensure_private_dir(dir) {
         fail store_err(.IoFailure, "failed to create evidence directory")
     }
-    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreateNoFollow, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
     }
     if !lock_fd_is_private(lock_fd) {
@@ -801,7 +826,7 @@ priv fn store_put_run_reference(
         }
     }
     if exists {
-        let existing = try { read_text_bounded(rpath, MAX_JSON_BYTES)? } catch {
+        let existing = try { read_text_bounded_strict(rpath, MAX_JSON_BYTES)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -839,7 +864,7 @@ priv fn resolve_evidence_reference(root: str, reference: str) -> str needs { std
     if !alias_present {
         return reference.clone()
     }
-    let raw = read_text_bounded(alias, MAX_JSON_BYTES)?
+    let raw = read_text_bounded_strict(alias, MAX_JSON_BYTES)?
     let .Some(evidence_id) = parse_run_reference(raw) else {
         fail store_err(.Corrupted, "stored run reference is corrupted")
     }

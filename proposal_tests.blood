@@ -69,7 +69,7 @@ test "e032_custom_output_6_against_4_and_7_creates_valid_proposal_1_draft" {
 }
 
 test "e032_parse_official_propuesta_fixture" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let raw = std.sys.Fs.read_text("tests/fixtures/propuesta.json")?
         let prop = parse_proposal(raw)?
         assert prop.proposal_id == "p1"

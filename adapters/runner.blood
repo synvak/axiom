@@ -88,7 +88,8 @@ priv fn stat_identity_same(a: std.sys.Stat, b: std.sys.Stat) -> bool {
 // /proc/self/fd/<raw> after the identity check without a path-based TOCTOU.
 @overflow(wrap)
 priv fn hash_fd_until(fd: std.os.Fd, len: u64, deadline_ns: u64) -> (Option<str>, bool) needs { std.sys.Fs } {
-    let h: u64 = 14695981039346656037u64
+    // R11/M02: stream the artifact through SHA-256 (cryptographic 256-bit identity).
+    let hasher = std.crypto.Sha256.new()
     let at: u64 = 0
     let read_total: u64 = 0
     let ok = true
@@ -109,9 +110,7 @@ priv fn hash_fd_until(fd: std.os.Fd, len: u64, deadline_ns: u64) -> (Option<str>
             ok = false
             break
         }
-        for i in 0..n {
-            h = (h ^ buf.byte(i).to_u64()) * 1099511628211u64
-        }
+        hasher.update(std.bytes.Bytes.view_of(buf))
         at += n
         read_total += n
     }
@@ -121,7 +120,8 @@ priv fn hash_fd_until(fd: std.os.Fd, len: u64, deadline_ns: u64) -> (Option<str>
     if !ok || read_total != len {
         return (.None, false)
     }
-    (.Some("content:${len}:$h"), false)
+    let digest = hasher.finish()
+    (.Some("sha256:${std.enc.hex_32(digest)}"), false)
 }
 
 priv fn fd_has_elf_magic(fd: std.os.Fd, len: u64) -> bool needs { std.sys.Fs } {
@@ -257,9 +257,14 @@ priv fn pin_catalog_identities_selected(
                 if expired {
                     .Some("content:unresolvable")
                 } else {
-                    match compute_binary_identity(s.binary_path) {
-                        .Some(d) => .Some(d)
-                        .None => .Some("content:unresolvable")
+                    let (dig, hash_expired) = compute_binary_identity_until(s.binary_path, deadline_ns)
+                    if hash_expired {
+                        .Some("content:unresolvable")
+                    } else {
+                        match dig {
+                            .Some(d) => .Some(d)
+                            .None => .Some("content:unresolvable")
+                        }
                     }
                 }
             }
@@ -273,12 +278,62 @@ priv fn pin_catalog_identities_selected(
     TrustedCatalog { subjects: move pinned }
 }
 
+// R11/A02: never leak inherited descriptors (fd >= 3) to untrusted subjects. Mark every
+// open descriptor close-on-exec in the parent right before spawn: the child keeps only
+// stdin/stdout/stderr, while /proc/self/fd/N execution still resolves the ELF before the
+// kernel closes CLOEXEC descriptors. /proc/self/fd is authoritative on Linux; the bounded
+// fallback keeps MemFs/unit tests (and unusual environments) covered.
+priv fn mark_open_fds_close_on_exec() needs { std.sys.Fs, std.os.Libc } {
+    let listed_any = false
+    match try std.sys.Fs.list("/proc/self/fd") {
+        .Ok(entries) => {
+            let saw_numeric = false
+            for e in entries {
+                let num_opt: Option<u64> = try {
+                    .Some(std.num.parse_u64(e.name)?)
+                } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                match num_opt {
+                    .Some(n) => {
+                        saw_numeric = true
+                        if n >= 3u64 && n <= 4294967295u64 {
+                            let _ = try {
+                                std.sys.close_on_exec(n.to_i32())?
+                                true
+                            } catch {
+                                std.os.Errno { .. } => false
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            listed_any = saw_numeric
+        }
+        .Err(_) => {}
+    }
+    if !listed_any {
+        let raw: i32 = 3
+        while raw < 4096 {
+            let _ = try {
+                std.sys.close_on_exec(raw)?
+                true
+            } catch {
+                std.os.Errno { .. } => false
+            }
+            raw += 1
+        }
+    }
+}
+
 priv fn observe_subject_process(
     cat: TrustedCatalog,
     subject_id: str,
     input: Value,
     mut budget: Budget,
-) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     observe_subject_process_until(cat, subject_id, input, mut budget, u64.MAX)
 }
 
@@ -288,7 +343,7 @@ priv fn observe_subject_process_until(
     input: Value,
     mut budget: Budget,
     deadline_ns: u64,
-) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     // R6-L2: reject already-expired work before reserving budget, hashing binaries or
     // creating a temporary directory.
     if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
@@ -415,6 +470,8 @@ priv fn observe_subject_process_until(
     std.sys.timeout(mut cmd, effective_timeout_ns)
 
     let opts = std.sys.SpawnOptions.piped()
+    // R11/A02: inherited operator descriptors must never reach the subject process.
+    mark_open_fds_close_on_exec()
     let child = try { std.sys.spawn_io(cmd, opts)? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Fs.close_quiet(move bin_fd)

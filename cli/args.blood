@@ -9,7 +9,7 @@ pub struct CliOutcome {
 }
 
 pub fn help_text() -> str {
-    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two registered subjects or a recorded evidence file\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
+    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two registered subjects or a recorded evidence file\n  inspect   Read stored evidence metadata, coverage and limitations without re-execution\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
 }
 
 pub fn version_text() -> str {
@@ -173,7 +173,37 @@ priv fn load_decision_store_for_cli(
     }
 }
 
-priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+// R11/M04: guide 04 requires reporting proven exhaustion and the adjusted target.
+priv fn generation_stderr_note(
+    requested: u64,
+    target: u64,
+    attempts: u64,
+    exhausted: bool,
+    incomplete: bool,
+) -> str {
+    let notes: Vec<str> = []
+    if exhausted {
+        notes.push("axiom: generation: proven domain exhaustion; adjusted target=$target (requested=$requested, attempts=$attempts)")
+    }
+    if incomplete {
+        notes.push("axiom: generation: campaign incomplete; fewer unique inputs than target=$target (attempts=$attempts)")
+    }
+    std.text.join(notes, "\n")
+}
+
+priv fn campaign_stderr(generation_note: str, witness_error: Option<str>) -> str {
+    let parts: Vec<str> = []
+    if !generation_note.is_empty() {
+        parts.push(generation_note.clone())
+    }
+    match witness_error {
+        .Some(msg) => parts.push("axiom: witness_error: ${sanitize_diagnostic(msg)}")
+        .None => {}
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let recorded_path: Option<str> = .None
     let old_subj: Option<str> = .None
     let new_subj: Option<str> = .None
@@ -328,6 +358,11 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             StoreError { message, .. } => return rejected("cannot read recording file: $message")
             RecordingError { message } => return rejected("invalid recording: $message")
         }
+        // R11/M01: compare --recorded only accepts recording/1 (2..8 subjects); a
+        // single-subject verification/1 document belongs to verify/replay --store.
+        if loaded.is_verification {
+            return rejected("compare --recorded requires recording/1 evidence (verification/1 is single-subject)")
+        }
         let raw = loaded.raw
         let is_verification = loaded.is_verification
         let rec = loaded.rec
@@ -476,7 +511,10 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     let num_cases = cases_opt ?? 100
-    let needed_invocations = num_cases * 6
+    // R11/M04: preflight budget uses the adjusted target when a finite domain proves
+    // exhaustion (e.g. bool domain with --cases 5 still only needs 2 essential cases).
+    let generation_target = effective_generation_target(spec, num_cases).0
+    let needed_invocations = generation_target * 6
     let max_invocations = match max_invocations_opt {
         .Some(mv) => mv
         .None => {
@@ -530,6 +568,10 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         }
     }
     let witness_error = live.witness_error.clone()
+    let generation_note = generation_stderr_note(
+        live.generation_requested, live.generation_target, live.generation_attempts,
+        live.generation_exhausted, live.generation_incomplete,
+    )
     let final_comp = match active_table {
         .Some(table) => {
             // A02/M10: single expectation engine; applies only to primary (original) case identities
@@ -558,10 +600,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                     } else {
                         render_report_text_with_identity(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: "none", run_id: run_id })
                     }
-                    let stderr_msg = match witness_error {
-                        .Some(msg) => "axiom: witness_error: ${sanitize_diagnostic(msg)}"
-                        .None => ""
-                    }
+                    let stderr_msg = campaign_stderr(generation_note, witness_error)
                     return CliOutcome { exit_code: final_comp.exit_code, stdout: move out_str, stderr: stderr_msg }
                 }
                 return CliOutcome {
@@ -642,10 +681,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     } else {
         render_report_text_with_identity(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
     }
-    let stderr_msg = match witness_error {
-        .Some(msg) => "axiom: witness_error: ${sanitize_diagnostic(msg)}"
-        .None => ""
-    }
+    let stderr_msg = campaign_stderr(generation_note, witness_error)
     CliOutcome { exit_code: final_comp.exit_code, stdout: move out_str, stderr: stderr_msg }
 }
 
@@ -708,6 +744,11 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
             StoreError { message, .. } => return rejected("cannot read recording file: $message")
             RecordingError { message } => return rejected("invalid recording: $message")
         }
+        // R11/M01: verification/1 evidence is rejected uniformly by replay --recorded
+        // (with or without a sibling .meta.json); it is only replayable from a trusted store.
+        if loaded.is_verification {
+            return rejected("verification/1 evidence requires trusted decision-store rules")
+        }
         let raw = loaded.raw
         let meta_fixture = match loaded.meta {
             .Some(m) => m.store_env == .FixtureDemo
@@ -752,6 +793,7 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
                     judgments_applied: 0
                     observation_only: true
                     fixture_origin: rep.fixture_origin
+                    is_verification: rep.is_verification
                 }
                 render_replay_text(forced_rep)
             }
@@ -802,14 +844,16 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
     }
     let source_tag = if rep.fixture_origin { "fixture" } else { "imported" }
     let out_str = if fmt == "json" {
-        render_report_json(rep.comparison, source_tag, resolved_ev)
+        // R11/M01: replaying a verification/1 run reports mode=verify (never compare).
+        let mode = if rep.is_verification { "verify" } else { "compare" }
+        render_report_json_mode(rep.comparison, mode, source_tag, resolved_ev)
     } else {
         render_replay_text(rep)
     }
     CliOutcome { exit_code: rep.comparison.exit_code, stdout: move out_str, stderr: "" }
 }
 
-priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let store_opt: Option<str> = .None
     let approval_source_opt: Option<str> = .None
     let approval_public_key_opt: Option<str> = .None
@@ -1265,6 +1309,7 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     let raw: str = ""
     let meta_loaded: Option<RecordingMeta> = .None
     let store_head: Option<str> = .None
+    let store_active_table: Option<ExpectationTable> = .None
     if recorded_path is .Some(path) {
         if store_root.is_some() || run_id_opt.is_some() {
             return rejected("'--recorded' cannot be combined with '--store' or '--run'")
@@ -1300,6 +1345,7 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             StoreError { message, .. } => return rejected("decision store error: $message")
         }
         store_head = .Some(event_log_head(dlog))
+        store_active_table = .Some(event_log_fold_active(dlog))
     } else {
         return rejected("resolve requires '--recorded <path>' or '--store <dir> --run <id>'")
     }
@@ -1345,14 +1391,9 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     }
     // M07/R8: only a trusted decision store supplies active intent rules; sibling
     // recording_meta/1 active_rules are untrusted imported data (I03/I07).
-    let active_table: Option<ExpectationTable> = if store_root is .Some(sdir) {
-        let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
-        let dlog = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
-            StoreError { message, .. } => return rejected("decision store error: $message")
-        }
-        .Some(event_log_fold_active(dlog))
-    } else {
-        .None
+    let active_table: Option<ExpectationTable> = match store_root {
+        .Some(_) => store_active_table,
+        .None => .None
     }
     if is_verification {
         if !verification_rules_cover(rec, active_table) {
@@ -1522,7 +1563,149 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     }
 }
 
-pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+// R11/M03: read-only inspection of a private stored evidence bundle (no process spawn).
+// Validates the run reference, integrity digest and evidence-id binding, then reports
+// metadata, coverage and limitations.
+priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    let store_root: Option<str> = .None
+    let run_id_opt: Option<str> = .None
+    let format_opt: Option<str> = .None
+    let fixture_demo = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--store" {
+            if store_root.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_root = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--run" {
+            if run_id_opt.is_some() { return rejected("duplicate run id") }
+            if i + 1 >= args.len() { return rejected("option '--run' requires a run id") }
+            run_id_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--format" {
+            if format_opt.is_some() { return rejected("duplicate option '--format'") }
+            if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
+            let fv = args[i + 1]
+            if fv != "text" && fv != "json" {
+                return rejected("unsupported format '$fv' (expected 'text' or 'json')")
+            }
+            format_opt = .Some(fv.clone())
+            i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
+        } else if flag.starts_with("-") {
+            return rejected("unknown option '$flag'")
+        } else {
+            // Guide 03 example form: `axiom inspect RUN_ID` (store still required).
+            if run_id_opt.is_some() { return rejected("unexpected positional argument '$flag'") }
+            run_id_opt = .Some(flag.clone())
+            i += 1
+        }
+    }
+
+    let .Some(root) = store_root else { return rejected("inspect requires '--store <dir>'") }
+    let .Some(rid) = run_id_opt else { return rejected("inspect requires a RUN_ID (positional or '--run <id>')") }
+    let fmt = format_opt ?? "text"
+
+    let store_fixture_marked = try { decision_store_fixture_marker_present(root)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    if store_fixture_marked && !fixture_demo {
+        return rejected("fixture-demo store cannot be inspected in production mode; pass '--fixture-demo'")
+    }
+    let (raw, meta) = try { load_store_evidence_bundle(root, rid)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    if store_fixture_marked && meta.store_env != .FixtureDemo {
+        return rejected("production evidence cannot be inspected from a fixture-demo store")
+    }
+    if meta.store_env == .FixtureDemo && !fixture_demo {
+        return rejected("fixture-demo evidence requires '--fixture-demo'")
+    }
+    let resolved_ev = try { resolve_evidence_reference(root, rid)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    let .Some(rec) = parse_any_evidence_recording(raw) else {
+        return rejected("stored evidence payload is invalid")
+    }
+    let is_verification = parse_verification_recording(raw).is_some()
+    let mode = if is_verification { "verify" } else { "compare" }
+    let skipped: u64 = if is_verification { rec.skipped } else { meta.skipped }
+    if rec.cases.len() + skipped > MAX_REPORT_COUNT {
+        return rejected("stored evidence planned count exceeds report/1 limit")
+    }
+    let planned = rec.cases.len() + skipped
+    let attempts: u64 = 0
+    let missing: u64 = 0
+    for c in rec.cases {
+        for ser in c.series {
+            for att in ser.attempts {
+                attempts += 1
+                match att {
+                    .Err(ek) => {
+                        if ek == .Missing {
+                            missing += 1
+                        }
+                    }
+                    .Val(_) => {}
+                }
+            }
+        }
+    }
+    let source_tag = if meta.store_env == .FixtureDemo { "fixture" } else { "trusted_run" }
+    let limitations: Vec<str> = ["no_reexecution", "judgment_not_recomputed"]
+    if skipped > 0 { limitations.push("partial_coverage") }
+    if missing > 0 { limitations.push("missing_attempts") }
+    if is_verification && meta.active_rules.len() == 0 { limitations.push("no_active_rules_recorded") }
+
+    if fmt == "json" {
+        let subj_vals: Vec<Value> = [Value.Str(s.clone()) for s in rec.subjects]
+        let lim_vals: Vec<Value> = [Value.Str(s.clone()) for s in limitations]
+        let root_entries: Vec<ObjectEntry> = [
+            ObjectEntry { key: "format", value: Value.Str("inspect/1") }
+            ObjectEntry { key: "run_id", value: Value.Str(rid.clone()) }
+            ObjectEntry { key: "evidence_id", value: Value.Str(resolved_ev.clone()) }
+            ObjectEntry { key: "mode", value: Value.Str(mode) }
+            ObjectEntry { key: "source", value: Value.Str(source_tag) }
+            ObjectEntry { key: "scope", value: Value.Str(rec.scope.clone()) }
+            ObjectEntry { key: "domain", value: Value.Str(rec.domain.clone()) }
+            ObjectEntry { key: "policy", value: Value.Str(rec.policy.clone()) }
+            ObjectEntry { key: "subjects", value: Value.Array(move subj_vals) }
+            ObjectEntry { key: "planned", value: Value.Int(planned.to_i64()) }
+            ObjectEntry { key: "cases", value: Value.Int(rec.cases.len().to_i64()) }
+            ObjectEntry { key: "skipped", value: Value.Int(skipped.to_i64()) }
+            ObjectEntry { key: "attempts", value: Value.Int(attempts.to_i64()) }
+            ObjectEntry { key: "missing_attempts", value: Value.Int(missing.to_i64()) }
+            ObjectEntry { key: "bytes_verified", value: Value.Bool(true) }
+            ObjectEntry { key: "limitations", value: Value.Array(move lim_vals) }
+        ]
+        let json = canonical_json(Value.Object(move root_entries))
+        return CliOutcome { exit_code: EXIT_OK, stdout: "${json}\n", stderr: "" }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let safe_run = escape_terminal_text(rid)
+    let safe_ev = escape_terminal_text(resolved_ev)
+    let safe_scope = escape_terminal_text(rec.scope)
+    let safe_domain = escape_terminal_text(rec.domain)
+    let safe_policy = escape_terminal_text(rec.policy)
+    let safe_source = escape_terminal_text(source_tag)
+    out.push_str("AXIOM inspect · run=$safe_run · evidence_id=$safe_ev · mode=$mode · source=$safe_source · bytes_verified=yes\n")
+    out.push_str("scope=$safe_scope · domain=$safe_domain · policy=$safe_policy\n")
+    out.push_str("coverage: planned=$planned cases=${rec.cases.len()} skipped=$skipped attempts=$attempts missing_attempts=$missing\n")
+    let safe_subjects = std.text.join(rec.subjects, ", ")
+    out.push_str("subjects: ${escape_terminal_text(safe_subjects)}\n")
+    let safe_limits = std.text.join(limitations, ", ")
+    out.push_str("limitations: ${escape_terminal_text(safe_limits)}\n")
+    CliOutcome { exit_code: EXIT_OK, stdout: bound_report_text(out.to_str() ?? ""), stderr: "" }
+}
+
+pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if args.len() == 0 {
         return CliOutcome {
             exit_code: EXIT_OK
@@ -1558,6 +1741,10 @@ pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Proce
 
     if first == "compare" {
         return handle_compare(args)
+    }
+
+    if first == "inspect" {
+        return handle_inspect(args)
     }
 
     if first == "replay" {

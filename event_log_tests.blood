@@ -130,7 +130,7 @@ test "e036_same_event_id_different_body_conflicts_without_overwriting_and_detect
 }
 
 test "e035_parse_official_decision_demo_fixture_and_roundtrip" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let raw = std.sys.Fs.read_text("tests/fixtures/decision-demo.json")?
         let ev = parse_decision_event(raw)?
         assert ev.event_id == "e1"
@@ -146,7 +146,7 @@ test "e035_parse_official_decision_demo_fixture_and_roundtrip" {
 }
 
 test "m04_idempotent_retry_preserves_physical_previous_generation" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let root = "target/test_m04_store"
         let _ = try std.sys.Fs.remove_tree(root)
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
@@ -210,7 +210,7 @@ test "m05_genesis_is_forbidden_as_a_real_event_id" {
 }
 
 test "m03_backup_generation_failure_aborts_without_publishing" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let root = "target/test_m03_store"
         let _ = try std.sys.Fs.remove_tree(root)
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
@@ -253,7 +253,7 @@ test "m03_backup_generation_failure_aborts_without_publishing" {
 }
 
 test "r3_decision_log_missing_empty_or_duplicated_fails_closed" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let root = "target/test_r3_log_integrity"
         let _ = try std.sys.Fs.remove_tree(root)
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
@@ -313,7 +313,7 @@ test "r3_decision_log_missing_empty_or_duplicated_fails_closed" {
 }
 
 test "r3_decision_previous_generation_must_be_prefix_of_current" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let root = "target/test_r3_prev_prefix"
         let _ = try std.sys.Fs.remove_tree(root)
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
@@ -352,7 +352,7 @@ test "r3_decision_previous_generation_must_be_prefix_of_current" {
 }
 
 test "r4_confirm_fixture_failure_never_poisons_store_and_missing_log_signs_fail_closed" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let inp = parse_strict_json("{\"initial\":10}")?
         let exp = parse_strict_json("{\"stock\":7}")?
@@ -488,7 +488,7 @@ test "r4_confirm_fixture_failure_never_poisons_store_and_missing_log_signs_fail_
 
 
 test "r5_missing_previous_generation_after_multi_event_log_fails_closed" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let inp = parse_strict_json("{\"initial\":10}")?
         let exp = parse_strict_json("{\"stock\":7}")?
@@ -525,7 +525,7 @@ test "r5_missing_previous_generation_after_multi_event_log_fails_closed" {
 }
 
 test "r5_lock_only_fresh_store_is_usable_and_lock_is_never_unlinked" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let exp = parse_strict_json("{\"stock\":7}")?
         let store = "target/test_r5_lock_only"
@@ -554,7 +554,7 @@ test "r5_lock_only_fresh_store_is_usable_and_lock_is_never_unlinked" {
 
 
 test "r5_post_lock_validation_failure_leaves_fresh_store_usable" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let store = "target/test_r5_post_lock_fail"
         let _ = try std.sys.Fs.remove_tree(store)
@@ -606,7 +606,7 @@ test "r5_post_lock_validation_failure_leaves_fresh_store_usable" {
 
 
 test "r6_prev_equal_current_is_accepted_as_interrupted_backup_and_store_remains_usable" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let inp = parse_strict_json("{\"initial\":10}")?
         let exp = parse_strict_json("{\"stock\":7}")?
@@ -645,7 +645,7 @@ test "r6_prev_equal_current_is_accepted_as_interrupted_backup_and_store_remains_
 }
 
 test "r6_empty_current_with_nonempty_prev_and_no_lock_fails_closed_without_trap" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let exp = parse_strict_json("{\"stock\":7}")?
         let store = "target/test_r6_empty_prev"
@@ -673,7 +673,7 @@ test "r6_empty_current_with_nonempty_prev_and_no_lock_fails_closed_without_trap"
 }
 
 test "r6_legacy_store_backfills_initialize_marker_and_detects_later_log_loss" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let exp = parse_strict_json("{\"stock\":7}")?
         let store = "target/test_r6_legacy_backfill"
@@ -704,7 +704,7 @@ test "r6_legacy_store_backfills_initialize_marker_and_detects_later_log_loss" {
 }
 
 test "r6_log_without_markers_is_valid_and_backfills_markers_but_stays_isolated_in_production" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let exp = parse_strict_json("{\"stock\":7}")?
         let store = "target/test_r6_log_no_markers"
@@ -737,7 +737,7 @@ test "r6_log_without_markers_is_valid_and_backfills_markers_but_stays_isolated_i
 }
 
 test "r6_fixture_evidence_only_marker_allows_empty_fixture_load_and_blocks_production" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store = "target/test_r6_fixture_evidence_marker"
         let _ = try std.sys.Fs.remove_tree(store)
         assert ensure_fixture_evidence_store_marker(store)
@@ -777,7 +777,7 @@ test "r7_decision_event_envelope_accepts_depth32_value" {
 }
 
 test "r7_fixture_evidence_marker_upgrades_to_decision_marker" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store = "target/test_r7_marker_upgrade"
         let _ = try std.sys.Fs.remove_tree(store)
         assert ensure_fixture_evidence_store_marker(store)
@@ -800,7 +800,7 @@ test "r7_fixture_evidence_marker_upgrades_to_decision_marker" {
 }
 
 test "r9_decision_log_aggregate_allows_multiple_valid_large_node_values" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store = "target/test_r9_decision_log_nodes"
         let _ = try std.sys.Fs.remove_tree(store)
         let chunk = "0"

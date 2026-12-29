@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e023_replay_from_store_without_process_capability_or_binaries" {
-    provide { std.sys.MemFs } {
+    provide { std.os.Libc, std.sys.MemFs } {
         let root = "/private_replay_store"
         let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\",\"subj_c\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10,\"events\":[{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3},{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3}]},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_c\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]}]}]}"
 
@@ -51,7 +51,7 @@ test "e024_replay_missing_attempt_inconclusive_and_truncated_series_rejected" {
 }
 
 test "e023_cli_replay_from_store_reports_zero_processes" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
         let root = "/cli_replay_store"
         let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
         let meta_json = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
@@ -75,7 +75,7 @@ test "e023_cli_replay_from_store_reports_zero_processes" {
 }
 
 test "a01_cli_replay_text_of_observation_only_evidence_declares_observation_only" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
         // A full-agreement recording with no companion judgment metadata: raw evaluation
         // would be exit 0, but replay MUST NOT present that as a judged green result.
         let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
@@ -98,7 +98,7 @@ test "a01_cli_replay_text_of_observation_only_evidence_declares_observation_only
 
 
 test "r4_observation_only_json_counts_and_cases_are_consistent" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
         let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
         std.sys.write_text("/r4_obs_only.json", rec)?
         let out = handle_replay(["replay", "--recorded", "/r4_obs_only.json", "--format", "json"])
@@ -131,7 +131,7 @@ test "r4_observation_only_json_counts_and_cases_are_consistent" {
 }
 
 test "r4_replay_and_resolve_text_outputs_are_bounded" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
         let big: str = "a"
         for _ in 0..15 {
             big = "${big}${big}"

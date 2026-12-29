@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e039_and_e040_full_intent_memory_lifecycle_survives_restart_and_revocation" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store_dir = "target/test_intent_memory_f02"
         // Clean previous test run artifacts so the fixture store starts fresh
         let _ = try std.sys.Fs.remove_tree(store_dir)
@@ -105,7 +105,7 @@ test "e039_and_e040_full_intent_memory_lifecycle_survives_restart_and_revocation
 }
 
 test "c01_self_declared_reviewed_decision_log_is_rejected_in_production_without_approval_source" {
-    provide { std.sys.MemFs } {
+    provide { std.os.Libc, std.sys.MemFs } {
         let root = "/forged_prod_store"
         std.sys.Fs.make_dir_all("/forged_prod_store/decisions")?
         let forged_log = "{\"events\":[{\"action\":\"confirm\",\"approval_ref\":\"forged_ref\",\"base_head\":\"genesis\",\"case_id\":\"dup\",\"domain\":\"orders-1\",\"event_id\":\"e_forged\",\"expected\":{\"stock\":4},\"format\":\"decision/1\",\"input\":{\"initial_stock\":10},\"origin\":\"reviewed\",\"policy\":\"strict-int-v1\",\"scope\":\"inventario\"}],\"format\":\"decision_log/1\"}"
@@ -126,7 +126,7 @@ test "c01_self_declared_reviewed_decision_log_is_rejected_in_production_without_
 }
 
 test "m06_verify_persists_evidence_with_real_evidence_id_and_replays" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store_dir = "target/test_m06_verify_ev"
         let _ = try std.sys.Fs.remove_tree(store_dir)
         std.sys.write_text(
@@ -207,7 +207,7 @@ test "m06_verify_persists_evidence_with_real_evidence_id_and_replays" {
 }
 
 test "m07_resolve_with_store_excludes_already_resolved_questions_and_reports_violations" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store_dir = "target/test_m07_resolve"
         let _ = try std.sys.Fs.remove_tree(store_dir)
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
@@ -266,7 +266,7 @@ test "m07_resolve_with_store_excludes_already_resolved_questions_and_reports_vio
 }
 
 test "m08_confirm_fixture_cli_rejects_without_flag_and_full_blackbox_flow_works" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store_dir = "target/test_m08_flow"
         let _ = try std.sys.Fs.remove_tree(store_dir)
         std.sys.write_text(
@@ -324,7 +324,7 @@ priv fn run_axiom(args: [str]) -> std.sys.Output needs { std.sys.Process } fails
 }
 
 test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store_dir = "target/test_m08_real_binary"
         let _ = try std.sys.Fs.remove_tree(store_dir)
         std.sys.write_text(
@@ -446,7 +446,7 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
 
 
 test "r3_production_approval_flow_and_fixture_store_isolation" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let prod_store = "target/test_r3_prod_store"
         let fix_store = "target/test_r3_fixture_store"
         let _ = try std.sys.Fs.remove_tree(prod_store)
@@ -514,7 +514,7 @@ test "r3_production_approval_flow_and_fixture_store_isolation" {
 }
 
 test "r3_resolve_uses_store_head_for_next_decision_and_reports_mixed_incidents" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // --- sequential decisions: base_head must be the current store head ---
         let store_dir = "target/test_r3_resolve_head"
         let _ = try std.sys.Fs.remove_tree(store_dir)

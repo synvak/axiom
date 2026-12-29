@@ -18,6 +18,7 @@ pub struct ReplayResult {
     pub judgments_applied: u64
     pub observation_only: bool
     pub fixture_origin: bool
+    pub is_verification: bool
 }
 
 priv fn count_missing_attempts(c: RecordedCase) -> u64 {
@@ -213,6 +214,7 @@ priv fn replay_from_raw_common(
     if parsed.cases.len() + skipped > MAX_REPORT_COUNT {
         fail rec_err("recording planned count exceeds report/1 limit")
     }
+    let is_verification = parse_verification_recording(raw_json).is_some()
     let rec = recording_with_skipped(move parsed, skipped)
     let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
     // A01/M09: finalize (contradictions included) BEFORE building summaries/details
@@ -236,6 +238,7 @@ priv fn replay_from_raw_common(
         judgments_applied: 0
         observation_only: true
         fixture_origin
+        is_verification
     }
 }
 
@@ -277,6 +280,7 @@ priv fn replay_from_raw_with_table_env(
         .Some(s) => s
         .None => rec_parsed.skipped
     }
+    let is_verification = parse_verification_recording(raw_json).is_some()
     let rec = recording_with_skipped(move rec_parsed, effective_skipped)
     if rec.cases.len() + rec.skipped > MAX_REPORT_COUNT {
         fail rec_err("recording planned count exceeds report/1 limit")
@@ -298,6 +302,7 @@ priv fn replay_from_raw_with_table_env(
         judgments_applied: applied
         observation_only: false
         fixture_origin
+        is_verification
     }
 }
 

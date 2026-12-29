@@ -64,7 +64,7 @@ test "e025_mixed_subjects_preserves_per_subject_verdicts_and_error_priority" {
 }
 
 test "a10_cli_compare_with_store_catches_unanimous_wrong_agreement_against_active_rule" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let store_dir = "/a10_store"
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let inp = parse_strict_json("{\"initial\":10}")?
@@ -99,7 +99,7 @@ test "a10_cli_compare_with_store_catches_unanimous_wrong_agreement_against_activ
 }
 
 test "a01_replay_of_stored_violation_never_turns_green" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let store_dir = "/a01_store"
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let inp = parse_strict_json("{\"initial\":10}")?
@@ -175,7 +175,7 @@ test "m09_details_and_aggregate_agree_after_cross_case_contradiction_in_replay" 
 }
 
 test "m02_resolve_accepts_valid_depth32_custom_value_in_proposal_envelope" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // R7: depth 32 is valid for strict-int-v1 values; the proposal envelope must not
         // reject it just for wrapping the value under the expected field.
         let deep = "1"
@@ -261,7 +261,7 @@ test "r3_recording_meta_parser_is_closed_and_rejects_invalid_ids" {
 }
 
 test "r8_replay_recorded_ignores_untrusted_sibling_meta_rules_and_never_false_greens" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
         let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let rule = expectation_rule_new("e_sibling", rs, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)

@@ -183,7 +183,7 @@ priv fn decision_store_load_inner(
         if marker_present {
             if env == .FixtureDemo {
                 let marker_raw = try {
-                    read_text_bounded(marker_path, 256)?
+                    read_text_bounded_strict(marker_path, 256)?
                 } catch {
                     StoreError { .. } => fail store_err(.Corrupted, "fixture store marker is unreadable")
                 }
@@ -200,7 +200,7 @@ priv fn decision_store_load_inner(
         return event_log_new()
     }
 
-    let raw = read_text_bounded(path, MAX_RECORDING_BYTES)?
+    let raw = read_text_bounded_strict(path, MAX_RECORDING_BYTES)?
     let events = parse_decision_log_events(raw)?
     let lock_present_empty_check = try { std.sys.Fs.exists(lock_path)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision store lock")
@@ -259,7 +259,7 @@ priv fn decision_store_load_inner(
         fail store_err(.Corrupted, "previous decision generation is missing for a multi-event log")
     }
     if prev_present {
-        let prev_raw = try { read_text_bounded(prev_path, MAX_RECORDING_BYTES)? } catch {
+        let prev_raw = try { read_text_bounded_strict(prev_path, MAX_RECORDING_BYTES)? } catch {
             StoreError { message, .. } => fail store_err(.Corrupted, "invalid previous decision log generation: $message")
         }
         let prev_events = parse_decision_log_events(prev_raw)?
@@ -379,7 +379,7 @@ priv fn decision_store_append_authorized(
     // C02: Exclusive lock prevents lost updates across concurrent writers. The lock file is
     // durable and NEVER unlinked (R5): unlinking a lock inode while other writers wait lets
     // two writers enter the critical section through different inodes.
-    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreate, 384u32)? } catch {
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open decision store lock")
     }
     if !lock_fd_is_private(lock_fd) {
@@ -480,7 +480,7 @@ priv fn decision_store_append_authorized(
     if has_prev {
         // M03: if a previous generation exists but cannot be read/preserved, abort
         // instead of publishing without a recovery copy.
-        let prev_text = try { read_text_bounded(path, MAX_RECORDING_BYTES)? } catch {
+        let prev_text = try { read_text_bounded_strict(path, MAX_RECORDING_BYTES)? } catch {
             StoreError { message, .. } => {
                 let _ = unlock_and_close_fd(move lock_fd)
                 fail store_err(.IoFailure, "failed to read previous decision log generation: $message")

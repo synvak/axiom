@@ -338,29 +338,151 @@ priv fn parse_domain_spec(raw: str) -> DomainSpec fails { DomainError } {
     spec
 }
 
+// R11/M04: exact domain cardinality saturated at MAX_REPORT_COUNT + 1. Reaching the
+// cap means "at least cap values" and is NEVER proof of exhaustion.
+priv const DOMAIN_CARDINALITY_CAP: u64 = 3000001u64
+
+priv fn sat_add_card(a: u64, b: u64) -> u64 {
+    if a >= DOMAIN_CARDINALITY_CAP || b >= DOMAIN_CARDINALITY_CAP {
+        DOMAIN_CARDINALITY_CAP
+    } else if a > DOMAIN_CARDINALITY_CAP - b {
+        DOMAIN_CARDINALITY_CAP
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_mul_card(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a >= DOMAIN_CARDINALITY_CAP || b >= DOMAIN_CARDINALITY_CAP {
+        return DOMAIN_CARDINALITY_CAP
+    }
+    if a > DOMAIN_CARDINALITY_CAP / b {
+        DOMAIN_CARDINALITY_CAP
+    } else {
+        a * b
+    }
+}
+
+priv fn domain_cardinality_saturated(spec: DomainSpec) -> u64 {
+    match spec {
+        .Null => 1
+        .Bool => 2
+        .Int { min, max } => {
+            if min > max {
+                return 0
+            }
+            let span = (max - min).to_u64() + 1u64
+            if span >= DOMAIN_CARDINALITY_CAP { DOMAIN_CARDINALITY_CAP } else { span }
+        }
+        .StrEnum { values } => {
+            if values.len() >= DOMAIN_CARDINALITY_CAP { DOMAIN_CARDINALITY_CAP } else { values.len() }
+        }
+        .Array { item, min_items, max_items } => {
+            let item_card = domain_cardinality_saturated(item.view())
+            let total: u64 = 0
+            let power: u64 = 1
+            let k: u64 = 0
+            while k <= max_items {
+                if k >= min_items {
+                    total = sat_add_card(total, power)
+                }
+                power = sat_mul_card(power, item_card)
+                k += 1
+            }
+            total
+        }
+        .Object { props } => {
+            let total: u64 = 1
+            for p in props {
+                total = sat_mul_card(total, domain_cardinality_saturated(p.spec))
+            }
+            total
+        }
+    }
+}
+
+// Returns (target, proven_exhaustion): when the finite domain has fewer values than
+// requested, the adjusted target equals the exact cardinality and exhaustion is proven.
+priv fn effective_generation_target(spec: DomainSpec, requested: u64) -> (u64, bool) {
+    let card = domain_cardinality_saturated(spec)
+    if card < DOMAIN_CARDINALITY_CAP && card < requested {
+        (card, true)
+    } else {
+        (requested, false)
+    }
+}
+
 @derive(Copy)
-priv struct SplitMix {
-    state: u64
+priv struct AxGen {
+    state: u32
 }
 
-@overflow(wrap)
-priv fn splitmix_next(mut rng: SplitMix) -> u64 {
-    rng.state = rng.state + 11400714819323198485u64
-    let z = rng.state
-    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
-    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
-    z ^ (z >> 31u64)
+priv fn ax_gen_new(seed: u64) -> AxGen {
+    AxGen { state: (seed & 4294967295u64).to_u32() }
 }
 
-@overflow(wrap)
-priv fn splitmix_seed(seed: u64, index: u64) -> SplitMix {
-    let mixed = seed ^ ((index + 1u64) * 11400714819323198485u64)
-    let rng = SplitMix { state: mixed }
-    let _ = splitmix_next(mut rng)
-    rng
+// Guide 04 normative ax-gen-1 word: x = (1664525*x + 1013904223) mod 2^32 using a
+// 64-bit intermediate. Seed 42 yields 1083814273, 378494188, 2479403867.
+priv fn ax_gen_next_word(mut g: AxGen) -> u32 {
+    let x = g.state.to_u64()
+    let next = (1664525u64 * x + 1013904223u64) % 4294967296u64
+    g.state = next.to_u32()
+    g.state
 }
 
-priv fn gen_node(spec: DomainSpec, mut rng: SplitMix, bias: u64) -> Value {
+priv fn ax_gen_next_u64(mut g: AxGen) -> u64 {
+    let hi = ax_gen_next_word(mut g).to_u64()
+    let lo = ax_gen_next_word(mut g).to_u64()
+    (hi << 32u64) | lo
+}
+
+// Unbiased range sampling in [0, span). Uses rejection above floor(2^32/span)*span for
+// 32-bit spans and high-low 64-bit words with the same scheme for larger spans; the
+// remainder-zero case accepts every word (threshold 2^32 or 2^64).
+priv fn ax_gen_below(mut g: AxGen, span: u64) -> u64 {
+    if span <= 1u64 {
+        return 0
+    }
+    if span <= 4294967296u64 {
+        let rem = 4294967296u64 % span
+        if rem == 0u64 {
+            return ax_gen_next_word(mut g).to_u64() % span
+        }
+        let limit = 4294967296u64 - rem
+        loop () {
+            let w = ax_gen_next_word(mut g).to_u64()
+            if w < limit {
+                break w % span
+            }
+        }
+    } else {
+        // Compute 2^64 mod span without overflowing: r = 2^64 mod span by 64 modular
+        // doublings of 1 (all intermediates stay < span and avoid 2*r overflow).
+        let r: u64 = 1u64 % span
+        for _ in 0..64 {
+            if r >= span - r {
+                r = r - (span - r)
+            } else {
+                r = r + r
+            }
+        }
+        if r == 0u64 {
+            return ax_gen_next_u64(mut g) % span
+        }
+        let limit = u64.MAX - (r - 1u64)
+        loop () {
+            let v = ax_gen_next_u64(mut g)
+            if v < limit {
+                break v % span
+            }
+        }
+    }
+}
+
+priv fn gen_node(spec: DomainSpec, mut rng: AxGen, bias: u64) -> Value {
     match spec {
         .Null => Value.Null
         .Bool => {
@@ -369,7 +491,7 @@ priv fn gen_node(spec: DomainSpec, mut rng: SplitMix, bias: u64) -> Value {
             } else if bias == 1 {
                 Value.Bool(true)
             } else {
-                Value.Bool((splitmix_next(mut rng) % 2u64) == 1u64)
+                Value.Bool(ax_gen_below(mut rng, 2u64) == 1u64)
             }
         }
         .Int { min, max } => {
@@ -380,7 +502,7 @@ priv fn gen_node(spec: DomainSpec, mut rng: SplitMix, bias: u64) -> Value {
                 return Value.Int(max)
             }
             let span = (max - min).to_u64() + 1u64
-            let pick = splitmix_next(mut rng) % span
+            let pick = ax_gen_below(mut rng, span)
             Value.Int(min + pick.to_i64())
         }
         .StrEnum { values } => {
@@ -390,7 +512,7 @@ priv fn gen_node(spec: DomainSpec, mut rng: SplitMix, bias: u64) -> Value {
             if bias == 1 {
                 return Value.Str(values[values.len() - 1].clone())
             }
-            let idx = splitmix_next(mut rng) % values.len()
+            let idx = ax_gen_below(mut rng, values.len())
             Value.Str(values[idx].clone())
         }
         .Array { item, min_items, max_items } => {
@@ -400,11 +522,12 @@ priv fn gen_node(spec: DomainSpec, mut rng: SplitMix, bias: u64) -> Value {
                 max_items
             } else {
                 let span = (max_items - min_items) + 1u64
-                min_items + (splitmix_next(mut rng) % span)
+                min_items + ax_gen_below(mut rng, span)
             }
+            let elem_bias = if bias <= 1 { bias } else { 2u64 }
             let elems: Vec<Value> = []
             for _ in 0..count {
-                elems.push(gen_node(item.view(), mut rng, 2))
+                elems.push(gen_node(item.view(), mut rng, elem_bias))
             }
             Value.Array(move elems)
         }
@@ -419,22 +542,32 @@ priv fn gen_node(spec: DomainSpec, mut rng: SplitMix, bias: u64) -> Value {
     }
 }
 
-priv fn generate_case_value(spec: DomainSpec, seed: u64, index: u64) -> Value {
-    let rng = splitmix_seed(seed, index)
-    let bias = if index == 0 { 0u64 } else if index == 1 { 1u64 } else { 2u64 }
-    gen_node(spec, mut rng, bias)
+// Ordinals 0 and 1 are the structural minimum and maximum exemplars; ordinal >= 2 draws
+// from the sequential ax-gen-1 stream (each candidate consumes words from the same state).
+priv fn generate_candidate(spec: DomainSpec, mut gen: AxGen, ordinal: u64) -> Value {
+    let bias = if ordinal == 0 { 0u64 } else if ordinal == 1 { 1u64 } else { 2u64 }
+    gen_node(spec, mut gen, bias)
 }
 
-// A07: generation bounded both structurally and by serialized size. When a candidate
-// exceeds MAX_JSON_BYTES, the structural minimum (bias 0) is tried; if even that
-// exceeds the limit, .None is returned and the caller must fail the campaign.
+priv fn generate_case_value(spec: DomainSpec, seed: u64, index: u64) -> Value {
+    let gen = ax_gen_new(seed)
+    let v = Value.Null
+    for k in 0..(index + 1) {
+        v = generate_candidate(spec, mut gen, k)
+    }
+    v
+}
+
+// A07/R11-M04: generation bounded both structurally and by serialized size. When a
+// candidate exceeds MAX_JSON_BYTES, the structural minimum (bias 0) is tried; if even
+// that exceeds the limit, .None is returned and the caller must fail the campaign.
 priv fn generate_case_value_bounded(spec: DomainSpec, seed: u64, index: u64) -> Option<Value> {
     let v = generate_case_value(spec, seed, index)
     if canonical_json(v).len() <= MAX_JSON_BYTES {
         return .Some(move v)
     }
-    let rng = splitmix_seed(seed, index)
-    let min_v = gen_node(spec, mut rng, 0)
+    let gen = ax_gen_new(seed)
+    let min_v = gen_node(spec, mut gen, 0)
     if canonical_json(min_v).len() <= MAX_JSON_BYTES {
         return .Some(move min_v)
     }

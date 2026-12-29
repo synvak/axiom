@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e037_empty_regression_suite_is_rejected_never_green" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let log = event_log_new()
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let suite = project_regression_suite(log, rs)
@@ -14,7 +14,7 @@ test "e037_empty_regression_suite_is_rejected_never_green" {
 }
 
 test "e038_approved_value_outside_both_subjects_fails_both_and_regenerates_byte_for_byte" {
-    provide { std.sys.MemFs } {
+    provide { std.os.Libc, std.sys.MemFs } {
         let log = event_log_new()
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
@@ -58,7 +58,7 @@ test "e038_approved_value_outside_both_subjects_fails_both_and_regenerates_byte_
 }
 
 test "e038_live_verify_against_compiled_subjects_red_and_green_paths" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = TrustedCatalog {
             subjects: [
                 TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }
@@ -175,7 +175,7 @@ test "r3_verification_format_is_closed_and_serializer_rejects_invalid_cases" {
 }
 
 test "r4_verify_details_follow_shared_evaluation_projection" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = TrustedCatalog {
             subjects: [
                 TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }
@@ -219,7 +219,7 @@ test "r4_verify_details_follow_shared_evaluation_projection" {
 
 
 test "r6_verify_partial_deadline_and_retained_budget_preserve_completed_and_skip_rest" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = TrustedCatalog {
             subjects: [TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }]
         }
@@ -295,7 +295,7 @@ test "r6_verify_partial_deadline_and_retained_budget_preserve_completed_and_skip
 }
 
 test "r8_verify_executed_over_budget_case_is_retained_not_relabelled_skipped" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = TrustedCatalog {
             subjects: [TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }]
         }

@@ -1,11 +1,14 @@
 namespace axiom
 
+// R11/M02: content-addressed ids use a full 256-bit SHA-256 tag encoded as unpadded
+// base64url (43 chars): <= 47 chars total, strictly matching ^[a-zA-Z0-9_-]{1,64}$.
 priv fn make_bounded_id(prefix: str, content_tag: str) -> str {
-    let h: u64 = 14695981039346656037u64
-    h = fnv1a_feed_bytes(mut h, prefix)
-    h = fnv1a_feed_bytes(mut h, content_tag)
-    // Always <= 28 chars, strictly matching ^[a-zA-Z0-9_-]{1,64}$ (A08, M01)
-    "${prefix}_${h}"
+    let h = std.crypto.Sha256.new()
+    h.update(prefix)
+    h.update(content_tag)
+    let digest = h.finish()
+    let tag = std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+    "${prefix}_${tag}"
 }
 
 priv fn make_run_id() -> str needs { std.sys.Clock } {

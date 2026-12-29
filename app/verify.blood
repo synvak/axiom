@@ -90,7 +90,7 @@ priv fn verify_subject_live(
     suite: RegressionSuite,
     cat: TrustedCatalog,
     subject_id: str,
-) -> ComparisonResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+) -> ComparisonResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
     let rs = RuleScope {
         scope: suite.scope.clone()
         domain: suite.domain.clone()
@@ -106,7 +106,7 @@ priv fn verify_subject_live_recorded(
     cat: TrustedCatalog,
     subject_id: str,
     rs: RuleScope,
-) -> VerifyOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+) -> VerifyOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
     verify_subject_live_recorded_configured(
         suite, cat, subject_id, rs,
         DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
@@ -136,7 +136,7 @@ priv fn verify_subject_live_recorded_configured(
     max_invocations: u64,
     deadline_ms: u64,
     retained_budget: u64,
-) -> VerifyOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+) -> VerifyOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
     if suite.cases.is_empty() {
         fail VerifyError { message: "regression suite has no applicable rules (empty suite rejected)" }
     }

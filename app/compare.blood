@@ -13,6 +13,12 @@ pub struct LiveCampaignOutput {
     pub witnesses_json: Option<str>
     pub secondary_attempts: u64
     pub witness_error: Option<str>
+    // R11/M04 (ax-gen-1): sampled-plan accounting for exhaustion and incomplete draws.
+    pub generation_requested: u64
+    pub generation_target: u64
+    pub generation_attempts: u64
+    pub generation_exhausted: bool
+    pub generation_incomplete: bool
 }
 
 // R4/R6: cumulative retained-value budget for a live campaign (guide 05 campaign
@@ -224,7 +230,7 @@ priv fn observe_case_live_recorded(
     input: Value,
     mut budget: Budget,
     deadline_ns: u64,
-) -> LiveObservedCase needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> LiveObservedCase needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let series: Vec<SubjectSeries> = []
     for sid in subject_ids {
         let attempts: Vec<Attempt> = []
@@ -251,7 +257,7 @@ priv fn observe_case_live(
     case_id: str,
     input: Value,
     mut budget: Budget,
-) -> CaseOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> CaseOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     observe_case_live_recorded(cat, subject_ids, case_id, input, mut budget, u64.MAX).outcome
 }
 
@@ -262,7 +268,7 @@ priv fn run_live_campaign_with_evidence(
     num_cases: u64,
     seed: u64,
     collect_evidence: bool,
-) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
     run_live_campaign_with_evidence_configured(
         spec, cat, subject_ids, num_cases, seed, collect_evidence,
         DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
@@ -279,7 +285,7 @@ priv fn run_live_campaign_with_evidence_configured(
     max_invocations: u64,
     deadline_ms: u64,
     retained_budget: u64,
-) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
     let deadline_ns = std.perf.now_ns() + deadline_ms * 1000000
     run_live_campaign_with_evidence_full(
         spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns, max_invocations, retained_budget,
@@ -294,7 +300,7 @@ priv fn run_live_campaign_with_evidence_deadline(
     seed: u64,
     collect_evidence: bool,
     deadline_ns: u64,
-) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
     run_live_campaign_with_evidence_full(
         spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns,
         DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_RETAINED_BYTES,
@@ -311,9 +317,14 @@ priv fn run_live_campaign_with_evidence_full(
     deadline_ns: u64,
     max_invocations: u64,
     retained_budget: u64,
-) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    // R11/M04 (ax-gen-1): exact cardinality up to the saturation cap. A finite domain
+    // with fewer values than requested adjusts the target and proves exhaustion.
+    let target_info = effective_generation_target(spec, num_cases)
+    let target = target_info.0
+    let proven_exhausted = target_info.1
     let per_case = subject_ids.len() * 3
-    let essential_cap = num_cases * per_case
+    let essential_cap = target * per_case
     if max_invocations > MAX_CONFIGURABLE_INVOCATIONS {
         fail VerifyError { message: "max-invocations exceeds configurable maximum ($MAX_CONFIGURABLE_INVOCATIONS)" }
     }
@@ -335,31 +346,65 @@ priv fn run_live_campaign_with_evidence_full(
     // R8: 16 MiB recording/evidence document cap is tracked before executing a case so
     // the report and completed observations are never discarded after the campaign.
     let evidence_bytes: u64 = 1024
-    let max_case_evidence_bytes: u64 = 256u64 + MAX_JSON_BYTES
-        + subject_ids.len() * 3u64 * (MAX_JSON_BYTES + 64u64)
-        + subject_ids.len() * 64u64 + 256u64
+    // R11/M04: one sequential ax-gen-1 stream produces unique inputs by canonical bytes;
+    // 20 * target + 100 sampling attempts is the default limit (guide 04).
+    let gen = ax_gen_new(seed)
+    let seen_inputs: Set<str> = Set.new()
+    let generation_attempts: u64 = 0
+    let generation_incomplete = false
+    let attempt_limit = 20u64 * target + 100u64
 
-    for idx in 0..num_cases {
+    for idx in 0..target {
         if std.perf.now_ns() >= deadline_ns {
-            skipped = num_cases - idx
+            skipped = target - idx
             break
         }
         let cid = "case_$idx"
-        // R3-M01/B-02: bounded generation failure stops the campaign, never injects null.
-        let input = match generate_case_value_bounded(spec, seed, idx) {
-            .Some(v) => v
-            .None => {
-                skipped = num_cases - idx
+        // R3-M01/B-02 / R11-M04: bounded, deduplicated sampling from the ax-gen-1 stream.
+        // First two candidates are the structural minimum and maximum exemplars; later
+        // draws come from the seeded stream. Failure leaves the campaign incomplete.
+        let input = Value.Null
+        let got_input = false
+        while generation_attempts < attempt_limit && !got_input {
+            let ordinal = if generation_attempts == 0 {
+                0u64
+            } else if generation_attempts == 1 {
+                1u64
+            } else {
+                2u64
+            }
+            let raw_cand = generate_candidate(spec, mut gen, ordinal)
+            generation_attempts += 1
+            let cand = if canonical_json(raw_cand).len() <= MAX_JSON_BYTES {
+                raw_cand
+            } else {
+                gen_node(spec, mut gen, 0)
+            }
+            let key = canonical_json(cand)
+            if key.len() > MAX_JSON_BYTES {
+                generation_incomplete = true
                 break
             }
+            if seen_inputs.insert(key) {
+                input = cand
+                got_input = true
+            }
+        }
+        if !got_input {
+            generation_incomplete = true
+            skipped = target - idx
+            break
         }
         let input_bytes = retained_value_bytes(input)
         if retained_bytes + input_bytes > retained_budget {
-            skipped = num_cases - idx
+            skipped = target - idx
             break
         }
-        if collect_evidence && evidence_bytes + max_case_evidence_bytes > MAX_RECORDING_BYTES {
-            skipped = num_cases - idx
+        // R11/B01: only stop before a case when even its minimal recorded form cannot fit
+        // the 16 MiB document cap. A worst-case per-attempt estimate blocked idx 0 for
+        // 5..8 subjects; the real case size is charged after observation.
+        if collect_evidence && evidence_bytes + input_bytes + 256u64 > MAX_RECORDING_BYTES {
+            skipped = target - idx
             break
         }
         let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns)
@@ -372,13 +417,14 @@ priv fn run_live_campaign_with_evidence_full(
         if collect_evidence {
             evidence_bytes += recorded_case_json_len(rec_case)
         }
+        let evidence_over_after = collect_evidence && evidence_bytes > MAX_RECORDING_BYTES
 
         // A02/A03/A04: the reduction is purely diagnostic. The primary case keeps its
         // original input, identity, category and attempts; the accepted witness comes from
         // the exact evaluation that justified it (no re-execution) and is stored apart.
         // R4: witnesses are only generated when evidence was requested; any witness error
         // is diagnostic and never aborts the campaign or loses the primary comparison.
-        if !over_after_case && collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
+        if !over_after_case && !evidence_over_after && collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
             if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
                 let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, MAX_SHRINK_CANDIDATES_PER_FINDING) { cand =>
                     let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget, deadline_ns)
@@ -412,17 +458,25 @@ priv fn run_live_campaign_with_evidence_full(
             recorded_cases.push(move rec_case)
         }
         outcomes.push(move outcome)
-        if over_after_case {
+        if over_after_case || evidence_over_after {
             // The executed case remains in the report/evidence; only cases that will
             // never start are counted as skipped (never relabel an executed case).
-            skipped = if idx + 1 < num_cases { num_cases - idx - 1 } else { 0 }
+            skipped = if idx + 1 < target { target - idx - 1 } else { 0 }
             break
         }
     }
 
     let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, skipped)
     let recording_json: Option<str> = if collect_evidence && !recorded_cases.is_empty() {
-        .Some(serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases))
+        let rj = serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases)
+        if rj.len() > MAX_RECORDING_BYTES {
+            if witness_error.is_none() {
+                witness_error = .Some("campaign recording exceeds the 16 MiB document limit")
+            }
+            .None
+        } else {
+            .Some(move rj)
+        }
     } else {
         .None
     }
@@ -444,6 +498,11 @@ priv fn run_live_campaign_with_evidence_full(
         witnesses_json: move witnesses_json
         secondary_attempts: shrink_budget.used_attempts
         witness_error: move witness_error
+        generation_requested: num_cases
+        generation_target: target
+        generation_attempts: generation_attempts
+        generation_exhausted: proven_exhausted
+        generation_incomplete: generation_incomplete
     }
 }
 
@@ -453,6 +512,6 @@ priv fn run_live_campaign(
     subject_ids: [str],
     num_cases: u64,
     seed: u64,
-) -> ComparisonResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+) -> ComparisonResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
     run_live_campaign_with_evidence(spec, cat, subject_ids, num_cases, seed, false)?.comparison
 }

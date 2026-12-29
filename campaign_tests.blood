@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e019_two_subjects_failing_identically_returns_exit_3_inconclusive" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         std.sys.write_text(
             "target/e019_catalog.json",
             "{\"subjects\":[{\"id\":\"bad_a\",\"path\":\"target/subjects/bad_trailing\"},{\"id\":\"bad_b\",\"path\":\"target/subjects/bad_trailing\"}]}",
@@ -29,7 +29,7 @@ test "e019_two_subjects_failing_identically_returns_exit_3_inconclusive" {
 }
 
 test "e020_live_inventory_campaign_finds_7_vs_4_and_witness" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         std.sys.write_text(
             "target/e020_catalog.json",
             "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"},{\"id\":\"same_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
@@ -84,7 +84,7 @@ test "e020_live_inventory_campaign_finds_7_vs_4_and_witness" {
 }
 
 test "regression_live_compare_with_store_persists_real_evidence_replayable_without_processes" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         std.sys.write_text(
             "target/e020_store_catalog.json",
             "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
@@ -123,7 +123,7 @@ test "regression_live_compare_with_store_persists_real_evidence_replayable_witho
 }
 
 test "a02_a03_a04_reduction_witness_is_secondary_and_counts_match_replay" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // Schema permits a no-op event so the reductor can accept a reduction on case_1
         std.sys.write_text(
             "target/red_schema.json",
@@ -198,7 +198,7 @@ test "a02_a03_a04_reduction_witness_is_secondary_and_counts_match_replay" {
 }
 
 test "m01_deep_schema_recording_is_not_announced_when_it_fails_its_own_parser" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // Build a nested array schema whose generated input fits the domain
         // limits but exceeds the strict parser depth once wrapped in recording/1.
         let schema = "{\"type\":\"integer\",\"minimum\":0,\"maximum\":1}"
@@ -233,7 +233,7 @@ test "m01_deep_schema_recording_is_not_announced_when_it_fails_its_own_parser" {
 
 
 test "r3_compare_live_validates_store_before_spawning_subjects" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store_dir = "target/test_r3_prevalidate_store"
         let _ = try std.sys.Fs.remove_tree(store_dir)
         std.sys.Fs.make_dir_all("${store_dir}/decisions")?
@@ -304,7 +304,7 @@ test "r3_witness_overflow_fails_evidence_step_instead_of_silent_drop" {
 }
 
 test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let spec = parse_domain_spec(std.sys.Fs.read_text("tests/fixtures/input.json")?)?
         let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}")?
 
@@ -339,7 +339,16 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
         for _ in 0..12 {
             big_payload = "${big_payload}${big_payload}"
         }
-        let big_schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"blob\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"${big_payload}\"]},\"minItems\":32,\"maxItems\":32}},\"required\":[\"blob\"]}"
+        // R11/M04: 12 distinct enum values keep the domain larger than the requested
+        // 10 cases so dedup does not prove exhaustion before the retained budget stops.
+        let big_variants: str = ""
+        for k in 0..12 {
+            if k > 0 {
+                big_variants = "${big_variants},"
+            }
+            big_variants = "${big_variants}\"${big_payload}${k}\""
+        }
+        let big_schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"blob\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[${big_variants}]},\"minItems\":32,\"maxItems\":32}},\"required\":[\"blob\"]}"
         std.sys.write_text("target/r4_big_schema.json", big_schema)?
         std.sys.write_text(
             "target/r4_big_catalog.json",
@@ -368,9 +377,15 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
         assert too_many.stdout.is_empty()
         assert too_many.stderr.contains("essential invocations")
 
+        // R11/M04: a wide domain has cardinality far above the default budget; a
+        // singleton/small finite domain (inventory has 2 values) would adjust instead.
+        std.sys.write_text(
+            "target/r4_wide_schema.json",
+            "{\"type\":\"integer\",\"minimum\":0,\"maximum\":100000}",
+        )?
         let default_cap = dispatch_cli([
             "compare", "--old", "old_inv", "--new", "new_inv",
-            "--schema", "tests/fixtures/input.json",
+            "--schema", "target/r4_wide_schema.json",
             "--catalog", "target/r4_big_catalog.json",
             "--cases", "2000", "--format", "json",
         ])
@@ -381,7 +396,7 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
 
 
 test "r5_r6_campaign_wall_clock_deadline_counts_remaining_skipped" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let spec = parse_domain_spec(std.sys.Fs.read_text("tests/fixtures/input.json")?)?
         let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}")?
         let out = run_live_campaign_with_evidence_deadline(spec, cat, ["old_inv", "new_inv"], 2, 42, false, 0)?
@@ -409,7 +424,7 @@ test "r7_catalog_subject_count_is_capped" {
 }
 
 test "r8_compare_executed_over_budget_case_is_retained_not_relabelled_skipped" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let spec = parse_domain_spec(std.sys.Fs.read_text("tests/fixtures/input.json")?)?
         let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}")?
         let .Some(inp0) = generate_case_value_bounded(spec, 42, 0) else {
@@ -435,5 +450,63 @@ test "r8_compare_executed_over_budget_case_is_retained_not_relabelled_skipped" {
         let rec = parse_recording(rec_json)?
         assert rec.cases.len() == 1
         assert rec.cases[0].id == "case_0"
+    }
+}
+
+test "r11_m04_campaign_exhausts_finite_domains_dedups_and_reports_incomplete" {
+    provide { std.os.Libc, std.sys.Host } {
+        let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"t1\",\"path\":\"/bin/true\"},{\"id\":\"t2\",\"path\":\"/bin/true\"}]}")?
+
+        // Bool domain has exactly 2 values: requested 5 adjusts target to 2, no dupes.
+        let live = run_live_campaign_with_evidence(DomainSpec.Bool, cat, ["t1", "t2"], 5, 42, false)?
+        assert live.generation_requested == 5u64
+        assert live.generation_target == 2u64
+        assert live.generation_exhausted
+        assert !live.generation_incomplete
+        assert live.comparison.counts.planned == 2u64
+        assert live.comparison.cases.len() == 2
+        assert canonical_json(live.comparison.cases[0].input) == "false"
+        assert canonical_json(live.comparison.cases[1].input) == "true"
+
+        // Int range [0,2] has 3 values: requested 10 -> target 3, all unique.
+        let cat2 = parse_trusted_catalog("{\"subjects\":[{\"id\":\"t1\",\"path\":\"/bin/true\"},{\"id\":\"t2\",\"path\":\"/bin/true\"}]}")?
+        let live2 = run_live_campaign_with_evidence(DomainSpec.Int { min: 0, max: 2 }, cat2, ["t1", "t2"], 10, 42, false)?
+        assert live2.generation_target == 3u64
+        assert live2.generation_exhausted
+        assert !live2.generation_incomplete
+        assert live2.comparison.counts.planned == 3u64
+        assert live2.comparison.cases.len() == 3
+        let seen: Set<str> = Set.new()
+        for c in live2.comparison.cases {
+            assert seen.insert(canonical_json(c.input))
+        }
+        assert seen.contains("0")
+        assert seen.contains("1")
+        assert seen.contains("2")
+
+        // Even the minimal exemplar exceeds MAX_JSON_BYTES: cannot generate target 3;
+        // the campaign stays incomplete (all 3 planned entries skipped, exit 3).
+        let s1: str = "z"
+        for _ in 0..20000 {
+            s1.push("z")
+        }
+        let s2: str = "k"
+        for _ in 0..20000 {
+            s2.push("k")
+        }
+        let too_big = DomainSpec.Array {
+            item: Box.new(DomainSpec.StrEnum { values: [s1, s2] })
+            min_items: 64
+            max_items: 64
+        }
+        let cat3 = parse_trusted_catalog("{\"subjects\":[{\"id\":\"t1\",\"path\":\"/bin/true\"},{\"id\":\"t2\",\"path\":\"/bin/true\"}]}")?
+        let live3 = run_live_campaign_with_evidence(too_big, cat3, ["t1", "t2"], 3, 42, false)?
+        assert live3.generation_target == 3u64
+        assert !live3.generation_exhausted
+        assert live3.generation_incomplete
+        assert live3.comparison.counts.planned == 3u64
+        assert live3.comparison.counts.skipped == 3u64
+        assert live3.comparison.cases.is_empty()
+        assert live3.comparison.exit_code == EXIT_INCONCLUSIVE
     }
 }

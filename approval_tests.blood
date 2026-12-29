@@ -132,7 +132,7 @@ test "r3_event_approval_proof_is_bound_to_exact_event_id" {
 }
 
 test "r4_approval_source_roundtrip_and_cli_production_store_access" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let prod_store = "target/test_r4_prod_cli_store"
         let _ = try std.sys.Fs.remove_tree(prod_store)
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
@@ -238,7 +238,7 @@ test "r4_approval_source_roundtrip_and_cli_production_store_access" {
 
 
 test "r5_approval_source_roundtrips_large_canonical_values" {
-    provide { std.sys.MemFs } {
+    provide { std.os.Libc, std.sys.MemFs } {
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let big = "x"
         for _ in 0..16 {
@@ -275,7 +275,7 @@ test "r5_approval_source_roundtrips_large_canonical_values" {
 
 
 test "r5_approval_source_verify_is_read_only" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let store = "target/test_r5_prod_verify"
         let _ = try std.sys.Fs.remove_tree(store)
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }

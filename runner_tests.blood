@@ -12,7 +12,7 @@ priv fn test_catalog() -> TrustedCatalog {
 }
 
 test "synthetic_subjects_inventory_7_vs_4_and_budget_and_catalog" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = test_catalog()
         let budget = budget_new(10, 2000)
         let dup_input = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
@@ -43,7 +43,7 @@ test "synthetic_subjects_inventory_7_vs_4_and_budget_and_catalog" {
 }
 
 test "e013_hanging_child_times_out_cleanly" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = test_catalog()
         let budget = budget_new(5, 150)
         let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
@@ -53,7 +53,7 @@ test "e013_hanging_child_times_out_cleanly" {
 }
 
 test "e014_json_followed_by_trailing_text_is_protocol_error" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = test_catalog()
         let budget = budget_new(5, 2000)
         let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
@@ -63,7 +63,7 @@ test "e014_json_followed_by_trailing_text_is_protocol_error" {
 }
 
 test "a01_and_a05_binary_digest_mismatch_blocked_and_global_budget_cap_enforced" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // A01: Mismatched expected_digest refuses to execute binary -> SpawnError
         let tampered_cat = TrustedCatalog {
             subjects: [TrustedSubject {
@@ -89,7 +89,7 @@ test "a01_and_a05_binary_digest_mismatch_blocked_and_global_budget_cap_enforced"
 
 
 test "r3_runner_fails_closed_on_missing_artifact_and_bounds_noisy_stdout" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // Missing artifact during planning/observation is refused, never skipped or executed.
         let missing_cat = TrustedCatalog {
             subjects: [TrustedSubject { id: "missing_bin", binary_path: "target/r3_no_such_binary" }]
@@ -116,7 +116,7 @@ test "r3_runner_fails_closed_on_missing_artifact_and_bounds_noisy_stdout" {
 }
 
 test "r3_content_digest_pin_detects_binary_bytes_changed_after_pin" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let path = "target/r3_pinned_bin"
         // Copy preserving the executable bit (Fs.write creates non-executable files).
         let cp = std.sys.command("cp")
@@ -145,7 +145,7 @@ test "r3_content_digest_pin_detects_binary_bytes_changed_after_pin" {
 }
 
 test "r4_runner_bounds_stderr_live_aborts_overflow_and_accepts_small_stderr" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // Small stderr with valid JSON stdout still succeeds.
         let ok_script = "#!/bin/sh\n/usr/bin/head -c 100 /dev/zero >&2\n/bin/cat >/dev/null\necho '{\"ok\":true}'\n"
         std.sys.write_text("target/r4_small_stderr.sh", ok_script)?
@@ -179,7 +179,7 @@ test "r4_runner_bounds_stderr_live_aborts_overflow_and_accepts_small_stderr" {
 }
 
 test "r4_binary_identity_resolves_symlinks_rejects_non_regular_and_caps_size" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let link = "/tmp/axiom_r4_symlink_bin"
         let _ = try std.sys.Fs.remove(link)
         let target_abs = std.sys.Fs.resolve("target/subjects/inv_dedup")?
@@ -226,7 +226,7 @@ test "r4_binary_identity_resolves_symlinks_rejects_non_regular_and_caps_size" {
 
 
 test "r5_runner_streams_stdin_and_enforces_live_stderr_bound" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let script = "#!/bin/sh\n/usr/bin/head -c 70000 /dev/zero >&2\n/bin/cat >/dev/null\necho '{}'\n"
         std.sys.write_text("target/r5_big_stderr.sh", script)?
         let ch = std.sys.command("chmod")
@@ -254,7 +254,7 @@ test "r5_runner_streams_stdin_and_enforces_live_stderr_bound" {
 }
 
 test "r5_binary_identity_hashes_bytes_beyond_first_chunk" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let path1 = "/tmp/axiom_r5_chunk_identity_1"
         let path2 = "/tmp/axiom_r5_chunk_identity_2"
         let _ = try std.sys.Fs.remove(path1)
@@ -273,7 +273,7 @@ test "r5_binary_identity_hashes_bytes_beyond_first_chunk" {
         let content = "${body}${tail2}"
         assert content.len() == 70000
         std.sys.write_text(path1, content)?
-        let expected = r5_fnv_identity(content)
+        let expected = r5_sha256_identity(content)
         let id1 = compute_binary_identity(path1)
         assert id1 == .Some(expected)
         // Change a byte beyond the first 64 KiB chunk while keeping length: identity must change.
@@ -288,13 +288,9 @@ test "r5_binary_identity_hashes_bytes_beyond_first_chunk" {
 }
 
 
-@overflow(wrap)
-priv fn r5_fnv_identity(content: str) -> str {
-    let h: u64 = 14695981039346656037u64
-    for i in 0..content.len() {
-        h = (h ^ content.byte(i).to_u64()) * 1099511628211u64
-    }
-    "content:${content.len()}:$h"
+priv fn r5_sha256_identity(content: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(content)
+    "sha256:${std.enc.hex_32(digest)}"
 }
 
 
@@ -305,7 +301,7 @@ priv fn r6_wait_past_descendant_write() needs { std.sys.Clock } {
 }
 
 test "r6_normal_success_terminates_subject_process_group_descendants" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let target_abs = std.sys.Fs.resolve("target")?
         let leak_path = "${target_abs}/r6_process_leak.txt"
         let _ = try std.sys.Fs.remove(leak_path)
@@ -332,7 +328,7 @@ test "r6_normal_success_terminates_subject_process_group_descendants" {
 }
 
 test "r6_attempt_workdir_is_new_and_private" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = TrustedCatalog {
             subjects: [TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }]
         }
@@ -348,7 +344,7 @@ test "r6_attempt_workdir_is_new_and_private" {
 
 
 test "r7_pin_selected_only_pins_requested_subjects_and_respects_deadline" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = TrustedCatalog {
             subjects: [
                 TrustedSubject { id: "keep", binary_path: "target/subjects/inv_dedup" }
@@ -366,7 +362,7 @@ test "r7_pin_selected_only_pins_requested_subjects_and_respects_deadline" {
 }
 
 test "r8_runner_accepts_max_size_input_value_with_lf_framing" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // Build a Value whose canonical JSON is exactly MAX_JSON_BYTES (1 MiB):
         // 15 x 65536-byte strings + one 65487-byte string + array overhead.
         let full = "x"
@@ -405,7 +401,7 @@ test "r8_runner_accepts_max_size_input_value_with_lf_framing" {
 }
 
 test "r9_runner_fd_bound_identity_script_fallback_and_path_swap" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         // R9: stat identity detects a same-size in-place modification of a hashed inode.
         let p = "target/r9_stat_identity_bin"
         std.sys.write_text(p, "AAAA")?
@@ -478,5 +474,42 @@ test "r9_runner_fd_bound_identity_script_fallback_and_path_swap" {
         assert fifo_res == Attempt.Err(.SpawnError)
         let _ = try std.sys.Fs.remove(fifo)
         assert compute_binary_identity("/dev/null").is_none()
+    }
+}
+
+test "r11_m02_binary_identity_uses_sha256_known_vector" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text("target/r11_abc_identity.bin", "abc")?
+        let id = compute_binary_identity("target/r11_abc_identity.bin")
+        assert id == .Some("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        std.sys.write_text("target/r11_abd_identity.bin", "abd")?
+        assert compute_binary_identity("target/r11_abd_identity.bin") != id
+    }
+}
+
+test "r11_a02_inherited_fd_is_not_visible_to_subject" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text("target/r11_fd_secret.txt", "operator-secret")?
+        // Open without O_CLOEXEC, like an operator-inherited descriptor.
+        let raw = std.os.Libc.open("target/r11_fd_secret.txt", 0, 0u32)?
+        let script = "#!/bin/sh\nif [ -e /proc/self/fd/${raw} ]; then echo '{\"leaked\":true}'; else echo '{\"leaked\":false}'; fi\n"
+        std.sys.write_text("target/r11_fd_subject.sh", script)?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, "target/r11_fd_subject.sh")
+        let ch_out = std.sys.Process.run_status(chmod)?
+        assert ch_out.status == std.sys.Exit.Code { code: 0u8 }
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "fd_subject", binary_path: "target/r11_fd_subject.sh" }]
+        }
+        let budget = budget_new(3, 2000)
+        let res = observe_subject_process(cat, "fd_subject", parse_strict_json("{}")?, mut budget)
+        let owned = std.os.from_raw(raw)
+        let _ = try std.os.close(move owned)
+        match res {
+            .Val(v) => assert canonical_json(v) == "{\"leaked\":false}"
+            .Err(_) => assert false
+        }
+        assert raw >= 3
     }
 }

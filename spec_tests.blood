@@ -41,7 +41,7 @@ test "e016_array_min_greater_than_max_rejected" {
 }
 
 test "domain_inventory_schema_reproducible_generation" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let raw = std.sys.Fs.read_text("tests/fixtures/input.json")?
         let spec = parse_domain_spec(raw)?
         let v0a = generate_case_value(spec, 42, 0)
@@ -125,4 +125,57 @@ test "a07_generated_case_value_bounded_never_exceeds_json_byte_limit" {
         max_items: 64
     }
     assert generate_case_value_bounded(too_big, 42, 0).is_none()
+}
+
+test "r11_m04_ax_gen_1_vector_and_domain_cardinality" {
+    // Guide 04 normative vector: seed 42 -> 1083814273, 378494188, 2479403867.
+    let g = ax_gen_new(42)
+    assert ax_gen_next_word(mut g) == 1083814273u32
+    assert ax_gen_next_word(mut g) == 378494188u32
+    assert ax_gen_next_word(mut g) == 2479403867u32
+
+    // Bounded ranges stay in [0, span) including the >2^32 high/low path.
+    let g2 = ax_gen_new(42)
+    for _ in 0..64 {
+        assert ax_gen_below(mut g2, 7u64) < 7u64
+        assert ax_gen_below(mut g2, 5000000000u64) < 5000000000u64
+    }
+
+    // Exact cardinality up to the saturation cap; saturated is never exhaustion.
+    assert domain_cardinality_saturated(DomainSpec.Null) == 1u64
+    assert domain_cardinality_saturated(DomainSpec.Bool) == 2u64
+    assert domain_cardinality_saturated(DomainSpec.Int { min: 0, max: 10 }) == 11u64
+    assert domain_cardinality_saturated(DomainSpec.Int { min: -9000000000000000, max: 9000000000000000 }) == DOMAIN_CARDINALITY_CAP
+    assert domain_cardinality_saturated(DomainSpec.StrEnum { values: ["a", "b", "c"] }) == 3u64
+    let arr_spec = DomainSpec.Array {
+        item: Box.new(DomainSpec.Bool)
+        min_items: 0
+        max_items: 2
+    }
+    // 1 + 2 + 4 = 7 values (empty, length 1, length 2)
+    assert domain_cardinality_saturated(arr_spec) == 7u64
+    let obj_spec = DomainSpec.Object {
+        props: [
+            PropSpec { name: "a", spec: DomainSpec.Bool }
+            PropSpec { name: "b", spec: DomainSpec.Bool }
+        ]
+    }
+    assert domain_cardinality_saturated(obj_spec) == 4u64
+
+    let bool_exhaust = effective_generation_target(DomainSpec.Bool, 5)
+    assert bool_exhaust.0 == 2u64
+    assert bool_exhaust.1
+    let int_not_exhaust = effective_generation_target(DomainSpec.Int { min: 0, max: 10 }, 5)
+    assert int_not_exhaust.0 == 5u64
+    assert !int_not_exhaust.1
+    let huge = DomainSpec.Int { min: -9000000000000000, max: 9000000000000000 }
+    let huge_target = effective_generation_target(huge, 10)
+    assert huge_target.0 == 10u64
+    assert !huge_target.1
+
+    // Reproducible and valid generated exemplars remain deterministic.
+    let b0 = generate_case_value(DomainSpec.Bool, 42, 0)
+    let b1 = generate_case_value(DomainSpec.Bool, 42, 1)
+    assert canonical_json(b0) == "false"
+    assert canonical_json(b1) == "true"
 }
