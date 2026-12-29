@@ -18,6 +18,14 @@ Until `1.0.0`, version numbers represent internal verified milestones; external 
 - **M09/M10:** summaries/details derived from the definitive post-contradiction classification; shared expectation engine and domain-level profile/exit constants.
 - **B01/B02/B03:** UTF-8 safe diagnostic truncation, single `AXIOM replay` header, and `--version` lists proposal/decision/suite profiles.
 
+### Fixed (Round 7 self blind reviews)
+- **Partial evidence:** `recording/1` and `verification/1` carry `skipped`; replay/resolve preserve planned/skipped/exit counts; over-budget cases are not retained and count as skipped; verify never emits empty evidence.
+- **Limits and envelopes:** recording/evidence/decision-log documents up to 16 MiB, with 1 MiB and depth 32 enforced per embedded strict-int value; envelope framing depth is allowed without rejecting valid values; decision event validation enforces value limits.
+- **Fixture isolation:** fixture-origin recorded metadata requires `--fixture-demo` (no production laundering); `replay --store` supports `--fixture-demo` and rejects fixture evidence in production; `resolve --recorded` works with fixture metadata; evidence fixture marker is written only after a valid bundle and upgrades to the decision marker.
+- **Catalog/IO bounds:** catalog capped at 256 subjects; only selected subjects are pinned, with deadline checks; binary identity is hashed once per attempt.
+- **CLI/privacy:** `--deadline-ms` capped at 120000; text reports include `run_id`/`evidence_id`; store dirs are 0700, locks and proposal `--out` files 0600; resolve private view reports the correct origin; observation-only replay summaries are recomputed; idempotent bundle puts reject orphan witnesses.
+- **Declared degraded profile:** README/SECURITY state that Blood std does not enforce cgroup/rlimit memory limits or catch `setsid` descendants; use OS-level isolation for untrusted subjects.
+
 ### Fixed (Round 6 self blind reviews)
 - **Guide 05 budgets:** default campaign budget is 10,000 essential invocations, operator-configurable up to 3,000,000 via `--max-invocations`; `--deadline-ms` configures the campaign wall-clock deadline; shrink accepts up to 256 candidates per finding with 3,000 secondary invocations; retained-value cap is 256 MiB. Preflight rejects over-budget campaigns before spawning.
 - **Report run references:** every report with evidence persists a `run_reference/1` alias (`run_<id>.run.json`) so `replay --store --run <report.run_id>` and `resolve --store --run <report.run_id>` resolve to the content-addressed evidence id; conflicting or corrupted aliases fail closed.

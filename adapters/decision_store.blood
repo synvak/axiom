@@ -14,13 +14,7 @@ priv fn ensure_fixture_evidence_store_marker(root: str) -> bool needs { std.sys.
     if present {
         return true
     }
-    let made = try {
-        std.sys.Fs.make_dir_all(dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !made {
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
         return false
     }
     durable_write_private(marker_path, FIXTURE_EVIDENCE_MARKER)
@@ -94,7 +88,7 @@ priv fn serialize_event_log_json(log: EventLog) -> str {
 }
 
 priv fn parse_decision_log_events(raw: str) -> Vec<DecisionEvent> fails { StoreError } {
-    let root_val = try { parse_strict_json(raw)? } catch {
+    let root_val = try { parse_strict_json_envelope(raw, MAX_RECORDING_BYTES)? } catch {
         ParseError { message, .. } => fail store_err(.Corrupted, "invalid decision log JSON: $message")
     }
     match root_val {
@@ -190,7 +184,7 @@ priv fn decision_store_load_inner(
         return event_log_new()
     }
 
-    let raw = read_text_bounded(path, MAX_JSON_BYTES)?
+    let raw = read_text_bounded(path, MAX_RECORDING_BYTES)?
     let events = parse_decision_log_events(raw)?
     let lock_present_empty_check = try { std.sys.Fs.exists(lock_path)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision store lock")
@@ -247,7 +241,7 @@ priv fn decision_store_load_inner(
         fail store_err(.Corrupted, "previous decision generation is missing for a multi-event log")
     }
     if prev_present {
-        let prev_raw = try { read_text_bounded(prev_path, MAX_JSON_BYTES)? } catch {
+        let prev_raw = try { read_text_bounded(prev_path, MAX_RECORDING_BYTES)? } catch {
             StoreError { message, .. } => fail store_err(.Corrupted, "invalid previous decision log generation: $message")
         }
         let prev_events = parse_decision_log_events(prev_raw)?
@@ -352,17 +346,15 @@ priv fn decision_store_append_authorized(
         EventLogError { kind, message } => fail ev_err(kind, message)
     }
 
-    // Pre-flight passed: only now create the store directory/lock.
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create decisions directory")
+    // Pre-flight passed: only now create the private store directory/lock.
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        fail store_err(.IoFailure, "failed to create decisions directory")
     }
 
     // C02: Exclusive lock prevents lost updates across concurrent writers. The lock file is
     // durable and NEVER unlinked (R5): unlinking a lock inode while other writers wait lets
     // two writers enter the critical section through different inodes.
-    let lock_fd = try { std.sys.Fs.open(lock_path, .ReadWriteCreate)? } catch {
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreate, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open decision store lock")
     }
     let locked = try {
@@ -429,12 +421,12 @@ priv fn decision_store_append_authorized(
 
     // C04: Pre-publish validation — guarantee serialized aggregate is readable under strict limits!
     let payload = serialize_event_log_json(log)
-    if payload.len() > MAX_JSON_BYTES {
+    if payload.len() > MAX_RECORDING_BYTES {
         let _ = unlock_and_close_fd(move lock_fd)
-        fail store_err(.Corrupted, "aggregate decision log exceeds 1 MiB limit; previous generation preserved")
+        fail store_err(.Corrupted, "aggregate decision log exceeds 16 MiB limit; previous generation preserved")
     }
     let parse_ok = try {
-        let _ = parse_strict_json(payload)?
+        let _ = parse_strict_json_envelope(payload, MAX_RECORDING_BYTES)?
         true
     } catch {
         ParseError { .. } => false
@@ -457,7 +449,7 @@ priv fn decision_store_append_authorized(
     if has_prev {
         // M03: if a previous generation exists but cannot be read/preserved, abort
         // instead of publishing without a recovery copy.
-        let prev_text = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
+        let prev_text = try { read_text_bounded(path, MAX_RECORDING_BYTES)? } catch {
             StoreError { message, .. } => {
                 let _ = unlock_and_close_fd(move lock_fd)
                 fail store_err(.IoFailure, "failed to read previous decision log generation: $message")
@@ -480,7 +472,9 @@ priv fn decision_store_append_authorized(
 
     // Publish is durable/live now. Markers are idempotent metadata: failure here cannot
     // roll back the committed event, and the loader can backfill .initialized on read.
-    if env == .FixtureDemo && !marker_present {
+    if env == .FixtureDemo {
+        // R7: upgrade an evidence-only fixture marker to the decision marker so a later
+        // lost events.json is still detected as corruption.
         let _ = durable_write_private(marker_path, FIXTURE_DECISION_MARKER)
     }
     if !init_present {

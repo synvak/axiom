@@ -233,13 +233,13 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             i += 2
         } else if flag == "--deadline-ms" {
             if deadline_ms_opt.is_some() { return rejected("duplicate option '--deadline-ms'") }
-            if i + 1 >= args.len() { return rejected("option '--deadline-ms' requires an integer 1..86400000") }
+            if i + 1 >= args.len() { return rejected("option '--deadline-ms' requires an integer 1..120000") }
             let dm = try { std.num.parse_u64(args[i + 1])? } catch {
                 std.Malformed { .. } => return rejected("invalid '--deadline-ms' integer")
                 std.Overflow { .. } => return rejected("'--deadline-ms' out of range")
             }
-            if dm < 1 || dm > 86400000 {
-                return rejected("'--deadline-ms' must be between 1 and 86400000")
+            if dm < 1 || dm > MAX_CAMPAIGN_DEADLINE_MS {
+                return rejected("'--deadline-ms' must be between 1 and $MAX_CAMPAIGN_DEADLINE_MS")
             }
             deadline_ms_opt = .Some(dm)
             i += 2
@@ -316,6 +316,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             .Some(m) => m.store_env == .FixtureDemo
             .None => false
         }
+        if meta_fixture && !fixture_demo {
+            return rejected("fixture-demo evidence requires '--fixture-demo'")
+        }
         let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
         let active_table: Option<ExpectationTable> = if store_opt is .Some(sdir) {
             let dlog = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
@@ -348,13 +351,6 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 // R3-C01: the immutable evidence id binds both the recording bytes and its
                 // judgment metadata, so different rules never overwrite the same id.
                 let id = make_bounded_id("ev", "$raw|$meta_json|")
-                if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
-                    return CliOutcome {
-                        exit_code: EXIT_INCONCLUSIVE
-                        stdout: ""
-                        stderr: "axiom: evidence_error: failed to mark fixture-demo store"
-                    }
-                }
                 try {
                     store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
                         payload_json: raw.clone()
@@ -369,6 +365,15 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                             stdout: ""
                             stderr: "axiom: evidence_error: failed to persist evidence: $message"
                         }
+                    }
+                }
+                // R7: write the fixture marker only after the bundle was accepted, so a failed
+                // validation/write never marks a store as fixture.
+                if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
+                    return CliOutcome {
+                        exit_code: EXIT_INCONCLUSIVE
+                        stdout: ""
+                        stderr: "axiom: evidence_error: failed to mark fixture-demo store"
                     }
                 }
                 id
@@ -393,9 +398,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             }
         }
         let out_str = if fmt == "json" {
-            render_report_json_mode_with_id(res, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
+            render_report_json_mode_with_id(res, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id.clone() })
         } else {
-            render_report_text(res)
+            render_report_text_with_identity(res, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
         }
         return CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
     }
@@ -498,9 +503,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                     let run_id = make_run_id()
                     let source_tag = if fixture_demo { "fixture" } else { "trusted_run" }
                     let out_str = if fmt == "json" {
-                        render_report_json_mode_with_id(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: "none", run_id: run_id })
+                        render_report_json_mode_with_id(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: "none", run_id: run_id.clone() })
                     } else {
-                        render_report_text(final_comp)
+                        render_report_text_with_identity(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: "none", run_id: run_id })
                     }
                     let stderr_msg = match witness_error {
                         .Some(msg) => "axiom: witness_error: ${sanitize_diagnostic(msg)}"
@@ -535,13 +540,6 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 .None => ""
             }
             let id = make_bounded_id("ev", "${recording_json}|$meta_json|$witness_tag")
-            if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
-                return CliOutcome {
-                    exit_code: EXIT_INCONCLUSIVE
-                    stdout: ""
-                    stderr: "axiom: evidence_error: failed to mark fixture-demo store"
-                }
-            }
             try {
                 store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
                     payload_json: recording_json
@@ -556,6 +554,13 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                         stdout: ""
                         stderr: "axiom: evidence_error: failed to persist evidence: $message"
                     }
+                }
+            }
+            if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
+                return CliOutcome {
+                    exit_code: EXIT_INCONCLUSIVE
+                    stdout: ""
+                    stderr: "axiom: evidence_error: failed to mark fixture-demo store"
                 }
             }
             id
@@ -579,7 +584,11 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         }
     }
     let source_tag = if fixture_demo { "fixture" } else { "trusted_run" }
-    let out_str = if fmt == "json" { render_report_json_mode_with_id(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id }) } else { render_report_text(final_comp) }
+    let out_str = if fmt == "json" {
+        render_report_json_mode_with_id(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id.clone() })
+    } else {
+        render_report_text_with_identity(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
+    }
     let stderr_msg = match witness_error {
         .Some(msg) => "axiom: witness_error: ${sanitize_diagnostic(msg)}"
         .None => ""
@@ -592,6 +601,7 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
     let store_root: Option<str> = .None
     let run_id_opt: Option<str> = .None
     let format_opt: Option<str> = .None
+    let fixture_demo = false
 
     let i: u64 = 1
     while i < args.len() {
@@ -606,6 +616,10 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
             if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
             store_root = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
         } else if flag == "--run" {
             if run_id_opt.is_some() { return rejected("duplicate option '--run'") }
             if i + 1 >= args.len() { return rejected("option '--run' requires a run identifier") }
@@ -651,10 +665,22 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
             if fmt == "json" {
                 render_report_json(forced, "imported", "none")
             } else {
+                // R7: recompute summaries from forced outcomes (no stale signatures/rules).
+                let forced_summaries: Vec<ReplayCaseSummary> = []
+                for s in rep.case_summaries {
+                    let forced_cat = if s.category == .Skipped { CaseCategory.Skipped } else { CaseCategory.Inconclusive }
+                    forced_summaries.push(ReplayCaseSummary {
+                        case_id: s.case_id.clone()
+                        category: forced_cat
+                        signature: .None
+                        missing_attempts: s.missing_attempts
+                        applied_rule_id: .None
+                    })
+                }
                 let forced_rep = ReplayResult {
                     run_id: rep.run_id.clone()
                     comparison: forced
-                    case_summaries: rep.case_summaries.clone()
+                    case_summaries: move forced_summaries
                     processes_spawned: rep.processes_spawned
                     judgments_applied: rep.judgments_applied
                     observation_only: true
@@ -688,6 +714,10 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
     let rep = try { replay_from_store(root, rid)? } catch {
         StoreError { message, .. } => return rejected("store error: $message")
         RecordingError { message } => return rejected("invalid stored recording: $message")
+    }
+    // R7: fixture-origin stored evidence cannot be replayed in production mode.
+    if rep.fixture_origin && !fixture_demo {
+        return rejected("fixture-demo evidence requires '--fixture-demo'")
     }
     let resolved_ev = try { resolve_evidence_reference(root, rid)? } catch {
         StoreError { message, .. } => return rejected("store error: $message")
@@ -770,13 +800,13 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
             i += 2
         } else if flag == "--deadline-ms" {
             if deadline_ms_opt.is_some() { return rejected("duplicate option '--deadline-ms'") }
-            if i + 1 >= args.len() { return rejected("option '--deadline-ms' requires an integer 1..86400000") }
+            if i + 1 >= args.len() { return rejected("option '--deadline-ms' requires an integer 1..120000") }
             let dm = try { std.num.parse_u64(args[i + 1])? } catch {
                 std.Malformed { .. } => return rejected("invalid '--deadline-ms' integer")
                 std.Overflow { .. } => return rejected("'--deadline-ms' out of range")
             }
-            if dm < 1 || dm > 86400000 {
-                return rejected("'--deadline-ms' must be between 1 and 86400000")
+            if dm < 1 || dm > MAX_CAMPAIGN_DEADLINE_MS {
+                return rejected("'--deadline-ms' must be between 1 and $MAX_CAMPAIGN_DEADLINE_MS")
             }
             deadline_ms_opt = .Some(dm)
             i += 2
@@ -856,14 +886,14 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
     // R3-A01: never persist or announce a verification document that its own strict
     // parser cannot read back (depth/size/closed-format limits). An all-skipped campaign
     // has ver.recording_json == "" and therefore no evidence to persist.
-    if ver.recording_json.len() > MAX_JSON_BYTES {
+    if !read_only_store && ver.recording_json.len() > MAX_RECORDING_BYTES {
         return CliOutcome {
             exit_code: EXIT_INCONCLUSIVE
             stdout: ""
-            stderr: "axiom: evidence_error: verification evidence exceeds strict byte limit"
+            stderr: "axiom: evidence_error: verification evidence exceeds 16 MiB recording limit"
         }
     }
-    if !ver.recording_json.is_empty() {
+    if !read_only_store && !ver.recording_json.is_empty() {
         let roundtrip_ok = parse_verification_recording(ver.recording_json).is_some()
         if !roundtrip_ok {
             return CliOutcome {
@@ -882,13 +912,6 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
     } else {
         let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: suite_rules })
         let id = make_bounded_id("ev", "${ver.recording_json}|$meta_json|")
-        if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
-            return CliOutcome {
-                exit_code: EXIT_INCONCLUSIVE
-                stdout: ""
-                stderr: "axiom: evidence_error: failed to mark fixture-demo store"
-            }
-        }
         try {
             store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
                 payload_json: ver.recording_json.clone()
@@ -903,6 +926,13 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
                     stdout: ""
                     stderr: "axiom: evidence_error: failed to persist verify evidence: $message"
                 }
+            }
+        }
+        if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
+            return CliOutcome {
+                exit_code: EXIT_INCONCLUSIVE
+                stdout: ""
+                stderr: "axiom: evidence_error: failed to mark fixture-demo store"
             }
         }
         id
@@ -926,9 +956,9 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
         }
     }
     let out_str = if fmt == "json" {
-        render_report_json_mode_with_id(res, ReportIdentity { mode: "verify", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
+        render_report_json_mode_with_id(res, ReportIdentity { mode: "verify", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id.clone() })
     } else {
-        render_report_text_mode_with_identity(res, "verify", source_tag, ev_id)
+        render_report_text_with_identity(res, ReportIdentity { mode: "verify", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
     }
     CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
 }
@@ -1166,11 +1196,23 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         .None => return rejected("invalid recording")
     }
     let is_verification = parse_verification_recording(raw).is_some()
-    // R6: fixture-origin stored evidence can never be consumed in Production mode.
+    // R6/R7: fixture-origin STORED evidence can never be consumed in Production mode.
+    // Recorded files are read-only input and do not require the store-only flag.
+    let meta_is_fixture = false
     if meta_loaded is .Some(meta_check) {
-        if meta_check.store_env == .FixtureDemo && !fixture_demo {
-            return rejected("fixture-demo evidence requires '--fixture-demo'")
+        if meta_check.store_env == .FixtureDemo {
+            if store_root is .Some(_) && !fixture_demo {
+                return rejected("fixture-demo evidence requires '--fixture-demo'")
+            }
+            meta_is_fixture = true
         }
+    }
+    let resolve_source_tag = if fixture_demo || meta_is_fixture {
+        "fixture"
+    } else if store_root.is_some() {
+        "trusted_run"
+    } else {
+        "imported"
     }
     // M07: with --store, load active intent rules so already-resolved cases are not
     // offered again and existing expectation violations are reported as violations,
@@ -1195,7 +1237,7 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     let judged_comp = evaluate_recorded_with_optional_table(rec, active_table)
     let violations = judged_comp.counts.violation
     let inconclusives = judged_comp.counts.inconclusive
-    let inbox = build_question_inbox(judged_comp, "imported")
+    let inbox = build_question_inbox(judged_comp, resolve_source_tag)
 
     // Count explicit choice flags; if none given, list the neutral private view (never auto-decide!)
     let choice_count: u64 = 0
@@ -1317,10 +1359,9 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
                 return rejected("generated proposal/1 document failed round-trip validation")
             }
             if out_path_opt is .Some(opath) {
-                try {
-                    std.sys.Fs.write_atomic(opath, std.bytes.of_str(json))?
-                } catch {
-                    std.sys.IoError { .. } => return rejected("failed to write proposal file")
+                // R7: proposal drafts contain private business values; write them 0600.
+                if !durable_write_private(opath, json) {
+                    return rejected("failed to write proposal file")
                 }
             }
             let incidents = resolve_incidents_text(violations, inconclusives)

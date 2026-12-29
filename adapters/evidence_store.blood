@@ -54,6 +54,32 @@ priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
 // callers roll back metadata while the primary file was already live. This helper only
 // returns false when the target was NOT replaced (failure before rename). It also uses
 // mode 0600 for private store records instead of the helper's 0644 default.
+// R7: create private directories with explicit 0700 instead of relying on umask.
+priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || path == "." || path == "/" {
+        return true
+    }
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if present {
+        return true
+    }
+    let parent_ok = match try std.path.parent(path) {
+        .Ok(p) => ensure_private_dir(p)
+        .Err(_) => true
+    }
+    if !parent_ok {
+        return false
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 priv fn durable_write_private(path: str, content: str) -> bool needs { std.sys.Fs } {
     let (seed_pid, seed_seq) = std.sys.Fs.temp_seed(path)
     let uniq = std.sync.next_unique_id()
@@ -236,18 +262,16 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
     if !is_valid_id(run_id) {
         fail store_err(.InvalidId, "invalid run_id")
     }
-    if payload_json.len() > MAX_JSON_BYTES {
-        fail store_err(.Corrupted, "evidence payload exceeds 1 MiB limit")
+    if payload_json.len() > MAX_RECORDING_BYTES {
+        fail store_err(.Corrupted, "evidence payload exceeds 16 MiB limit")
     }
     let dir = std.path.join(root, "evidence")
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create evidence directory")
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        fail store_err(.IoFailure, "failed to create evidence directory")
     }
 
     // Exclusive lock prevents TOCTOU overwrite under concurrent writers (A06)
-    let lock_fd = try { std.sys.Fs.open(evidence_lock_path(root), .ReadWriteCreate)? } catch {
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
     }
     let locked = try {
@@ -272,7 +296,7 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
     }
 
     if already_exists {
-        let existing = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
+        let existing = try { read_text_bounded(path, MAX_RECORDING_BYTES)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -345,7 +369,7 @@ priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } f
         fail store_err(.Corrupted, "evidence integrity digest missing")
     }
 
-    let text = read_text_bounded(path, MAX_JSON_BYTES)?
+    let text = read_text_bounded(path, MAX_RECORDING_BYTES)?
     let expected_digest = read_text_bounded(dpath, 256)?
     let actual_digest = compute_bytes_digest_str(text)
     if actual_digest != expected_digest {
@@ -396,7 +420,8 @@ priv fn store_get_evidence_side_checked(
     if !present {
         return .None
     }
-    let text = read_text_bounded(path, MAX_JSON_BYTES)?
+    let max_bytes = if suffix == EVIDENCE_WITNESS_SUFFIX { MAX_RECORDING_BYTES } else { MAX_JSON_BYTES }
+    let text = read_text_bounded(path, max_bytes)?
     .Some(move text)
 }
 
@@ -421,28 +446,26 @@ priv fn store_put_evidence_bundle(
     if !is_valid_id(run_id) {
         fail store_err(.InvalidId, "invalid run_id")
     }
-    if payload_json.len() > MAX_JSON_BYTES {
-        fail store_err(.Corrupted, "evidence payload exceeds 1 MiB limit")
+    if payload_json.len() > MAX_RECORDING_BYTES {
+        fail store_err(.Corrupted, "evidence payload exceeds 16 MiB limit")
     }
     if meta_json.len() > MAX_JSON_BYTES {
         fail store_err(.Corrupted, "evidence metadata exceeds 1 MiB limit")
     }
     match witness_opt {
         .Some(wj) => {
-            if wj.len() > MAX_JSON_BYTES {
-                fail store_err(.Corrupted, "evidence witness exceeds 1 MiB limit")
+            if wj.len() > MAX_RECORDING_BYTES {
+                fail store_err(.Corrupted, "evidence witness exceeds 16 MiB limit")
             }
         }
         .None => {}
     }
 
     let dir = std.path.join(root, "evidence")
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create evidence directory")
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        fail store_err(.IoFailure, "failed to create evidence directory")
     }
-    let lock_fd = try { std.sys.Fs.open(evidence_lock_path(root), .ReadWriteCreate)? } catch {
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
     }
     let locked = try {
@@ -469,7 +492,7 @@ priv fn store_put_evidence_bundle(
     }
 
     if exists_main {
-        let existing = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
+        let existing = try { read_text_bounded(path, MAX_RECORDING_BYTES)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -531,7 +554,7 @@ priv fn store_put_evidence_bundle(
                     unlock_and_close_fd(move lock_fd)
                     fail store_err(.Corrupted, "existing evidence record is missing its reduction witnesses")
                 }
-                let existing_w = try { read_text_bounded(wpath, MAX_JSON_BYTES)? } catch {
+                let existing_w = try { read_text_bounded(wpath, MAX_RECORDING_BYTES)? } catch {
                     StoreError { kind, message } => {
                         unlock_and_close_fd(move lock_fd)
                         fail store_err(kind, message)
@@ -542,7 +565,20 @@ priv fn store_put_evidence_bundle(
                     fail store_err(.Conflict, "evidence id already exists with different reduction witnesses")
                 }
             }
-            .None => {}
+            .None => {
+                // R7: an unexpected orphan witness sidecar would change the later
+                // evidence_id computation and make replay fail Corrupted.
+                let witness_present = try { std.sys.Fs.exists(wpath)? } catch {
+                    std.sys.IoError { .. } => {
+                        unlock_and_close_fd(move lock_fd)
+                        fail store_err(.IoFailure, "failed to check existing unexpected witnesses")
+                    }
+                }
+                if witness_present {
+                    unlock_and_close_fd(move lock_fd)
+                    fail store_err(.Corrupted, "existing evidence record has unexpected reduction witnesses")
+                }
+            }
         }
         let _ = unlock_and_close_fd(move lock_fd)
         return
@@ -605,12 +641,10 @@ priv fn store_put_run_reference(
         fail store_err(.InvalidId, "invalid run reference id")
     }
     let dir = std.path.join(root, "evidence")
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create evidence directory")
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        fail store_err(.IoFailure, "failed to create evidence directory")
     }
-    let lock_fd = try { std.sys.Fs.open(evidence_lock_path(root), .ReadWriteCreate)? } catch {
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
     }
     let locked = try {

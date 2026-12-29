@@ -55,6 +55,7 @@ pub struct Recording {
     pub policy: str
     pub subjects: Vec<str>
     pub cases: Vec<RecordedCase>
+    pub skipped: u64
 }
 
 // Optional intent-judgment metadata stored alongside a private recording so `replay`
@@ -205,6 +206,9 @@ priv fn parse_attempt(v: Value) -> Attempt fails { RecordingError } {
                 let .Some(inner) = obj_field(entries, "value") else {
                     fail rec_err("value attempt missing 'value' field")
                 }
+                if !value_depth_ok(inner) {
+                    fail rec_err("attempt value exceeds strict nesting depth 32")
+                }
                 return Attempt.Val(move inner)
             }
             check_allowed_keys(entries, ["kind"], "error attempt")?
@@ -218,12 +222,12 @@ priv fn parse_attempt(v: Value) -> Attempt fails { RecordingError } {
 }
 
 priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
-    let root = try { parse_strict_json(raw)? } catch {
+    let root = try { parse_strict_json_envelope(raw, MAX_RECORDING_BYTES)? } catch {
         ParseError { message, .. } => fail rec_err("invalid JSON: $message")
     }
     match root {
         .Object(entries) => {
-            check_allowed_keys(entries, ["format", "scope", "domain", "policy", "subjects", "cases"], "recording")?
+            check_allowed_keys(entries, ["format", "scope", "domain", "policy", "subjects", "cases", "skipped"], "recording")?
             let fmt = expect_str_field(entries, "format")?
             if fmt != PROFILE_RECORDING {
                 fail rec_err("unsupported recording format '$fmt'")
@@ -233,6 +237,11 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
             let policy = expect_str_field(entries, "policy")?
             if policy != PROFILE_VALUE {
                 fail rec_err("unsupported policy '$policy'")
+            }
+            let skipped: u64 = match obj_field(entries, "skipped") {
+                .None => 0
+                .Some(.Int(n)) if n >= 0 => n.to_u64()
+                _ => fail rec_err("field 'skipped' must be a non-negative integer")
             }
 
             let .Some(subj_v) = obj_field(entries, "subjects") else {
@@ -274,6 +283,9 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
                         fail rec_err("cases must contain between 1 and 100000 entries")
                     }
                     for c_val in c_items {
+                        if canonical_json(c_val).len() > MAX_JSON_BYTES {
+                            fail rec_err("case exceeds 1 MiB limit")
+                        }
                         match c_val {
                             .Object(c_entries) => {
                                 check_allowed_keys(c_entries, ["id", "input", "series"], "case")?
@@ -283,6 +295,9 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
                                 }
                                 let .Some(inp) = obj_field(c_entries, "input") else {
                                     fail rec_err("case '$cid' missing 'input'")
+                                }
+                                if !value_depth_ok(inp) {
+                                    fail rec_err("case '$cid' input exceeds strict nesting depth 32")
                                 }
                                 let .Some(ser_v) = obj_field(c_entries, "series") else {
                                     fail rec_err("case '$cid' missing 'series'")
@@ -339,6 +354,7 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
                 policy: move policy
                 subjects: move subjects
                 cases: move cases
+                skipped: skipped
             }
         }
         _ => fail rec_err("recording root must be a JSON object")
@@ -557,5 +573,5 @@ priv fn evaluate_recording_skipped(rec: Recording, skipped: u64) -> ComparisonRe
 }
 
 priv fn evaluate_recording(rec: Recording) -> ComparisonResult {
-    evaluate_recording_skipped(rec, 0)
+    evaluate_recording_skipped(rec, rec.skipped)
 }

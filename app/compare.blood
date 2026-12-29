@@ -61,6 +61,9 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
             let seen: Set<str> = Set.new()
             match sv {
                 .Array(items) => {
+                    if items.len() > MAX_CATALOG_SUBJECTS {
+                        fail rec_err("catalog exceeds maximum subject count ($MAX_CATALOG_SUBJECTS)")
+                    }
                     for it in items {
                         match it {
                             .Object(se) => {
@@ -120,6 +123,7 @@ pub fn serialize_recording_json(
     policy: str,
     subjects: [str],
     cases: [RecordedCase],
+    skipped: u64,
 ) -> str {
     let subj_vals: Vec<Value> = [Value.Str(s.clone()) for s in subjects]
     let case_vals: Vec<Value> = []
@@ -138,15 +142,18 @@ pub fn serialize_recording_json(
             ObjectEntry { key: "series", value: Value.Array(move ser_vals) }
         ]))
     }
-    let root = Value.Object([
+    let root_entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "format", value: Value.Str(PROFILE_RECORDING) }
         ObjectEntry { key: "scope", value: Value.Str(scope.clone()) }
         ObjectEntry { key: "domain", value: Value.Str(domain.clone()) }
         ObjectEntry { key: "policy", value: Value.Str(policy.clone()) }
         ObjectEntry { key: "subjects", value: Value.Array(move subj_vals) }
         ObjectEntry { key: "cases", value: Value.Array(move case_vals) }
-    ])
-    canonical_json(root)
+    ]
+    if skipped > 0 {
+        root_entries.push(ObjectEntry { key: "skipped", value: Value.Int(skipped.to_i64()) })
+    }
+    canonical_json(Value.Object(move root_entries))
 }
 
 priv fn category_tag(cat: CaseCategory) -> str {
@@ -313,7 +320,7 @@ priv fn run_live_campaign_with_evidence_full(
     if essential_cap == 0 {
         fail VerifyError { message: "campaign requires at least one subject and one case" }
     }
-    let pinned_cat = pin_catalog_identities(cat)
+    let pinned_cat = pin_catalog_identities_selected(cat, subject_ids, deadline_ns)
     let essential_budget = budget_new(essential_cap, 2000)
     let shrink_budget = budget_new(MAX_SHRINK_SECONDARY_INVOCATIONS, 2000)
     let outcomes: Vec<CaseOutcome> = []
@@ -388,19 +395,22 @@ priv fn run_live_campaign_with_evidence_full(
                 }
             }
         }
+        if over_after_case {
+            // Do not retain a case that would exceed the retained-value budget; count it
+            // and every remaining planned case as skipped (inconclusive), never as a
+            // silent complete campaign even when it happens on the last case.
+            skipped = num_cases - idx
+            break
+        }
         if collect_evidence {
             recorded_cases.push(move rec_case)
         }
         outcomes.push(move outcome)
-        if over_after_case {
-            skipped = num_cases - idx - 1
-            break
-        }
     }
 
     let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, skipped)
     let recording_json: Option<str> = if collect_evidence && !recorded_cases.is_empty() {
-        .Some(serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases))
+        .Some(serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases, skipped))
     } else {
         .None
     }

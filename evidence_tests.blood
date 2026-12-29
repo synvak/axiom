@@ -243,3 +243,26 @@ test "r6_run_reference_alias_resolves_evidence_for_replay_and_rejects_conflict" 
         }
     }
 }
+
+
+test "r7_idempotent_bundle_rejects_orphan_witness_when_none_expected" {
+    provide { std.sys.MemFs } {
+        let root = "/r7_orphan_witness"
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        store_put_evidence_bundle(root, "ev_r7_orphan", EvidenceBundleInput {
+            payload_json: "{}"
+            meta_json: meta.clone()
+            witness_opt: .None
+        })?
+        std.sys.write_text(evidence_side_path(root, "ev_r7_orphan", EVIDENCE_WITNESS_SUFFIX), "{}")?
+        let res = try store_put_evidence_bundle(root, "ev_r7_orphan", EvidenceBundleInput {
+            payload_json: "{}"
+            meta_json: meta
+            witness_opt: .None
+        })
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}

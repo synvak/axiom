@@ -107,7 +107,7 @@ priv fn find_sibling_meta_path(path: str) -> Option<str> needs { std.sys.Fs } fa
 // always fails closed; verification/1 is distinguished so callers never evaluate it as a
 // raw single-subject ObservedOk comparison.
 priv fn load_recorded_evidence_file(path: str) -> LoadedRecordedEvidence needs { std.sys.Fs } fails { StoreError, RecordingError } {
-    let raw = read_text_bounded(path, MAX_JSON_BYTES)?
+    let raw = read_text_bounded(path, MAX_RECORDING_BYTES)?
     let meta_opt: Option<RecordingMeta> = .None
     match find_sibling_meta_path(path)? {
         .Some(mp) => {
@@ -194,7 +194,7 @@ priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { Reco
     }
     let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
     // A01/M09: finalize (contradictions included) BEFORE building summaries/details
-    let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, 0)
+    let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, rec.skipped)
     let details: Vec<EvaluatedCase> = []
     for c in rec.cases {
         let out = find_case_outcome(comparison.cases, c.id) ?? evaluate_case(c)

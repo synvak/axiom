@@ -223,10 +223,11 @@ test "m01_deep_schema_recording_is_not_announced_when_it_fails_its_own_parser" {
             "--store", store_dir.clone(),
             "--format", "json",
         ])
-        // M01: must NOT succeed announcing a stored recording that cannot be parsed
+        // R7: a valid depth-30 generated value must survive the recording envelope
+        // (the 32-level strict-int-v1 depth applies to the value, not the framing).
         assert out.exit_code == EXIT_INCONCLUSIVE
-        assert out.stderr.contains("round-trip")
-        assert out.stdout.is_empty()
+        assert !out.stderr.contains("round-trip")
+        assert out.stdout.contains("\"format\":\"report/1\"")
     }
 }
 
@@ -388,4 +389,20 @@ test "r5_r6_campaign_wall_clock_deadline_counts_remaining_skipped" {
         assert out.comparison.counts.skipped == 2
         assert out.comparison.counts.ok == 0
     }
+}
+
+
+test "r7_catalog_subject_count_is_capped" {
+    let items = ""
+    for i in 0..257 {
+        if i > 0 {
+            items = "${items},"
+        }
+        items = "${items}{\"id\":\"s${i}\",\"path\":\"/bin/true\"}"
+    }
+    let raw = "{\"subjects\":[${items}]}"
+    let rejected = try { let _ = parse_trusted_catalog(raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert rejected
 }

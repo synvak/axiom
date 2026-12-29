@@ -4,6 +4,13 @@ pub const STRICT_INT_MIN: i64 = -9007199254740991
 pub const STRICT_INT_MAX: i64 = 9007199254740991
 pub const STRICT_INT_MAX_U64: u64 = 9007199254740991
 pub const MAX_JSON_BYTES: u64 = 1048576
+// Guide 05: individual recording/evidence documents may reach 16 MiB; per-case inputs
+// and subject responses remain bounded by strict-int-v1 MAX_JSON_BYTES (1 MiB).
+pub const MAX_RECORDING_BYTES: u64 = 16777216
+// Envelope documents (recording/1, verification/1, proposal/1, decision/1, ...) wrap
+// strict-int-v1 values under a few structural levels; the 32-level limit applies to each
+// embedded Value, not to the envelope framing itself.
+pub const MAX_ENVELOPE_DEPTH: u64 = MAX_JSON_DEPTH + 8
 pub const MAX_JSON_DEPTH: u64 = 32
 pub const MAX_JSON_NODES: u64 = 65536
 pub const MAX_STRING_BYTES: u64 = 65536
@@ -305,9 +312,9 @@ priv fn match_literal(data: [u8], mut st: ParserState, lit: str) -> bool {
     true
 }
 
-priv fn parse_value(data: [u8], mut st: ParserState, depth: u64) -> Value fails { ParseError } {
-    if depth > MAX_JSON_DEPTH {
-        fail err(.MaxDepthExceeded, st.pos, "JSON nesting exceeds maximum depth 32")
+priv fn parse_value(data: [u8], mut st: ParserState, depth: u64, max_depth: u64) -> Value fails { ParseError } {
+    if depth > max_depth {
+        fail err(.MaxDepthExceeded, st.pos, "JSON nesting exceeds maximum depth")
     }
     skip_ws(data, mut st)
     if st.pos >= data.len() {
@@ -353,7 +360,7 @@ priv fn parse_value(data: [u8], mut st: ParserState, depth: u64) -> Value fails 
             return Value.Array(move items)
         }
         loop () {
-            let elem = parse_value(data, mut st, depth + 1)?
+            let elem = parse_value(data, mut st, depth + 1, max_depth)?
             items.push(move elem)
             skip_ws(data, mut st)
             if st.pos >= data.len() {
@@ -390,7 +397,7 @@ priv fn parse_value(data: [u8], mut st: ParserState, depth: u64) -> Value fails 
                 fail err(.InvalidSyntax, st.pos, "expected ':' after object key")
             }
             st.pos += 1
-            let val = parse_value(data, mut st, depth + 1)?
+            let val = parse_value(data, mut st, depth + 1, max_depth)?
             entries.push(ObjectEntry { key: move key, value: move val })
             skip_ws(data, mut st)
             if st.pos >= data.len() {
@@ -410,9 +417,9 @@ priv fn parse_value(data: [u8], mut st: ParserState, depth: u64) -> Value fails 
     fail err(.InvalidSyntax, st.pos, "unexpected token")
 }
 
-priv fn parse_strict_json_bytes(input: [u8]) -> Value fails { ParseError } {
-    if input.len() > MAX_JSON_BYTES {
-        fail err(.InputTooLarge, MAX_JSON_BYTES, "input exceeds 1 MiB limit")
+priv fn parse_strict_json_bytes_limit_depth(input: [u8], max_bytes: u64, max_depth: u64) -> Value fails { ParseError } {
+    if input.len() > max_bytes {
+        fail err(.InputTooLarge, max_bytes, "input exceeds strict byte limit")
     }
     if input.len() >= 3 && input[0] == 239u8 && input[1] == 187u8 && input[2] == 191u8 {
         fail err(.Utf8Bom, 0, "UTF-8 BOM is forbidden in strict-int-v1")
@@ -427,7 +434,7 @@ priv fn parse_strict_json_bytes(input: [u8]) -> Value fails { ParseError } {
     if st.pos >= input.len() {
         fail err(.EmptyInput, st.pos, "empty JSON input")
     }
-    let val = parse_value(input, mut st, 0)?
+    let val = parse_value(input, mut st, 0, max_depth)?
     skip_ws(input, mut st)
     if st.pos < input.len() {
         fail err(.TrailingData, st.pos, "trailing tokens after JSON document")
@@ -435,6 +442,50 @@ priv fn parse_strict_json_bytes(input: [u8]) -> Value fails { ParseError } {
     val
 }
 
+priv fn parse_strict_json_bytes(input: [u8]) -> Value fails { ParseError } {
+    parse_strict_json_bytes_limit_depth(input, MAX_JSON_BYTES, MAX_JSON_DEPTH)?
+}
+
 priv fn parse_strict_json(input: str) -> Value fails { ParseError } {
-    parse_strict_json_bytes(std.bytes.of_str(input))?
+    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), MAX_JSON_BYTES, MAX_JSON_DEPTH)?
+}
+
+priv fn parse_strict_json_limited(input: str, max_bytes: u64) -> Value fails { ParseError } {
+    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), max_bytes, MAX_JSON_DEPTH)?
+}
+
+priv fn parse_strict_json_envelope(input: str, max_bytes: u64) -> Value fails { ParseError } {
+    parse_strict_json_bytes_limit_depth(std.bytes.of_str(input), max_bytes, MAX_ENVELOPE_DEPTH)?
+}
+
+// R7: embedded strict-int-v1 values must still respect the 32-level value limit even
+// when parsed inside a deeper recording/verification/proposal/decision envelope.
+priv fn value_depth(v: Value) -> u64 {
+    match v {
+        .Array(items) => {
+            let max_d: u64 = 0
+            for it in items {
+                let d = value_depth(it) + 1
+                if d > max_d {
+                    max_d = d
+                }
+            }
+            max_d
+        }
+        .Object(entries) => {
+            let max_d: u64 = 0
+            for e in entries {
+                let d = value_depth(e.value) + 1
+                if d > max_d {
+                    max_d = d
+                }
+            }
+            max_d
+        }
+        _ => 0
+    }
+}
+
+priv fn value_depth_ok(v: Value) -> bool {
+    value_depth(v) <= MAX_JSON_DEPTH
 }

@@ -139,7 +139,7 @@ priv fn verify_subject_live_recorded_configured(
     }
     // R6-L2: the campaign deadline starts before catalog pinning/hashing.
     let deadline_ns = std.perf.now_ns() + deadline_ms * 1000000
-    let pinned_cat = pin_catalog_identities(cat)
+    let pinned_cat = pin_catalog_identities_selected(cat, [subject_id.clone()], deadline_ns)
 
     let rules: Vec<ExpectationRule> = []
     for c in suite.cases {
@@ -178,14 +178,12 @@ priv fn verify_subject_live_recorded_configured(
         }
         let rec_bytes = retained_recorded_bytes(rc)
         let over_after_case = retained_bytes + rec_bytes > retained_budget
-        if !over_after_case {
-            retained_bytes += rec_bytes
-        }
-        recorded_cases.push(move rc)
         if over_after_case {
-            skipped = suite.cases.len() - idx - 1
+            skipped = suite.cases.len() - idx
             break
         }
+        retained_bytes += rec_bytes
+        recorded_cases.push(move rc)
     }
 
     // R4-L3/R5: serialize before moving the cases into the recording (removes the full-copy
@@ -202,7 +200,7 @@ priv fn verify_subject_live_recorded_configured(
     let recording_json = if recorded_cases.is_empty() {
         ""
     } else {
-        serialize_verification_evidence(spec, recorded_cases)?
+        serialize_verification_evidence_with_skipped(spec, recorded_cases, skipped)?
     }
     let recording = Recording {
         scope: suite.scope.clone()
@@ -210,8 +208,9 @@ priv fn verify_subject_live_recorded_configured(
         policy: suite.policy.clone()
         subjects: [subject_id.clone()]
         cases: recorded_cases
+        skipped: skipped
     }
-    let evaluated = evaluate_recording_with_expectations_skipped(recording, table, skipped)
+    let evaluated = evaluate_recording_with_expectations(recording, table)
     VerifyOutput {
         comparison: evaluated.comparison
         details: evaluated.details
@@ -232,9 +231,10 @@ pub struct VerificationEvidenceSpec {
     pub subject: str
 }
 
-pub fn serialize_verification_evidence(
+pub fn serialize_verification_evidence_with_skipped(
     spec: VerificationEvidenceSpec,
     cases: [RecordedCase],
+    skipped: u64,
 ) -> str fails { VerifyError } {
     let case_vals: Vec<Value> = []
     for c in cases {
@@ -254,19 +254,22 @@ pub fn serialize_verification_evidence(
             ObjectEntry { key: "attempts", value: Value.Array(move att_vals) }
         ]))
     }
-    let root = Value.Object([
+    let root_entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "format", value: Value.Str(PROFILE_VERIFICATION) }
         ObjectEntry { key: "scope", value: Value.Str(spec.scope.clone()) }
         ObjectEntry { key: "domain", value: Value.Str(spec.domain.clone()) }
         ObjectEntry { key: "policy", value: Value.Str(spec.policy.clone()) }
         ObjectEntry { key: "subject", value: Value.Str(spec.subject.clone()) }
         ObjectEntry { key: "cases", value: Value.Array(move case_vals) }
-    ])
-    canonical_json(root)
+    ]
+    if skipped > 0 {
+        root_entries.push(ObjectEntry { key: "skipped", value: Value.Int(skipped.to_i64()) })
+    }
+    canonical_json(Value.Object(move root_entries))
 }
 
 pub fn parse_verification_recording(raw: str) -> Option<Recording> {
-    let root = match try parse_strict_json(raw) {
+    let root = match try parse_strict_json_envelope(raw, MAX_RECORDING_BYTES) {
         .Ok(v) => v
         .Err(_) => return .None
     }
@@ -281,6 +284,7 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
             && e.key != "policy"
             && e.key != "subject"
             && e.key != "cases"
+            && e.key != "skipped"
         {
             return .None
         }
@@ -308,6 +312,11 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
         .Some(.Str(s)) if is_valid_id(s) => s
         _ => return .None
     }
+    let skipped: u64 = match obj_field(entries, "skipped") {
+        .None => 0
+        .Some(.Int(n)) if n >= 0 => n.to_u64()
+        _ => return .None
+    }
     let .Some(.Array(case_items)) = obj_field(entries, "cases") else {
         return .None
     }
@@ -317,6 +326,9 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
     let cases: Vec<RecordedCase> = []
     let seen: Set<str> = Set.new()
     for cv in case_items {
+        if canonical_json(cv).len() > MAX_JSON_BYTES {
+            return .None
+        }
         match cv {
             .Object(ce) => {
                 if ce.len() != 3 {
@@ -335,6 +347,9 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
                     return .None
                 }
                 let .Some(inp) = obj_field(ce, "input") else {
+                    return .None
+                }
+                if !value_depth_ok(inp) {
                     return .None
                 }
                 let .Some(.Array(att_items)) = obj_field(ce, "attempts") else {
@@ -365,5 +380,6 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
         policy: policy
         subjects: [subject]
         cases: move cases
+        skipped: skipped
     })
 }

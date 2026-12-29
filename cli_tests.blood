@@ -458,8 +458,16 @@ test "r6_cli_report_run_id_replays_and_resolves_stored_evidence" {
         assert resolved.exit_code == EXIT_NEEDS_DECISION
         assert resolved.stdout.contains("Question")
         // The content-addressed evidence id keeps working too.
-        let by_ev = dispatch_cli(["replay", "--store", store, "--run", ev_id, "--format", "json"])
+        let by_ev = dispatch_cli(["replay", "--store", store.clone(), "--run", ev_id, "--format", "json"])
         assert by_ev.exit_code == EXIT_NEEDS_DECISION
+        // R7: text reports expose the run_id/evidence_id identity too.
+        let text_out = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", store.clone(), "--format", "text",
+        ])
+        assert text_out.exit_code == EXIT_NEEDS_DECISION
+        assert text_out.stdout.contains("run_id=run_")
+        assert text_out.stdout.contains("evidence_id=ev_")
     }
 }
 
@@ -487,9 +495,75 @@ test "r6_fixture_evidence_store_is_physically_marked_and_blocked_in_production" 
         assert prod.exit_code == EXIT_REJECTED
         assert prod.stderr.contains("fixture")
         // Fixture resolve works and sees the recording's open question.
-        let fix = dispatch_cli(["resolve", "--store", store, "--run", ev_id, "--fixture-demo"])
+        let fix = dispatch_cli(["resolve", "--store", store.clone(), "--run", ev_id.clone(), "--fixture-demo"])
         assert fix.exit_code == EXIT_NEEDS_DECISION
         assert fix.stdout.contains("Question")
+        // R7: replay also rejects fixture evidence in production and requires --fixture-demo.
+        let rep_prod = dispatch_cli(["replay", "--store", store.clone(), "--run", ev_id.clone(), "--format", "json"])
+        assert rep_prod.exit_code == EXIT_REJECTED
+        assert rep_prod.stderr.contains("fixture")
+        let rep_fix = dispatch_cli(["replay", "--store", store, "--run", ev_id, "--fixture-demo", "--format", "json"])
+        assert rep_fix.exit_code == EXIT_NEEDS_DECISION
+    }
+}
+
+test "r7_recorded_fixture_metadata_requires_fixture_flag_and_resolve_recorded_works" {
+    provide { std.sys.Host } {
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]}]}]}"
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .FixtureDemo, active_rules: [] })
+        std.sys.write_text("target/r7_fixture_rec.json", rec)?
+        std.sys.write_text("target/r7_fixture_rec.meta.json", meta)?
+        let store = "target/test_r7_fixture_import_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        // R7: fixture-origin metadata cannot be laundered into a production store.
+        let laundered = dispatch_cli([
+            "compare", "--recorded", "target/r7_fixture_rec.json",
+            "--store", store.clone(), "--format", "json",
+        ])
+        assert laundered.exit_code == EXIT_REJECTED
+        assert laundered.stderr.contains("fixture")
+        assert !std.sys.Fs.exists("${store}/decisions/.fixture-demo")?
+        // Fixture flag accepts it and physically marks the store.
+        let fixture = dispatch_cli([
+            "compare", "--recorded", "target/r7_fixture_rec.json",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert fixture.exit_code == EXIT_NEEDS_DECISION
+        assert std.sys.Fs.exists("${store}/decisions/.fixture-demo")?
+        // R7: resolve --recorded with fixture metadata is read-only and does not require --fixture-demo.
+        let resolved = dispatch_cli(["resolve", "--recorded", "target/r7_fixture_rec.json"])
+        assert resolved.exit_code == EXIT_NEEDS_DECISION
+        assert resolved.stdout.contains("Question")
+    }
+}
+
+test "r7_skipped_recording_roundtrips_through_store_replay" {
+    provide { std.sys.Host } {
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"skipped\":1,\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("target/r7_skipped_rec.json", rec)?
+        let store = "target/test_r7_skipped_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let out = dispatch_cli([
+            "compare", "--recorded", "target/r7_skipped_rec.json",
+            "--store", store.clone(), "--format", "json",
+        ])
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        assert out.stdout.contains("\"planned\":2")
+        assert out.stdout.contains("\"skipped\":1")
+        let run_id = match parse_strict_json(out.stdout)? {
+            .Object(entries) => match obj_field(entries, "run_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        let replayed = dispatch_cli([
+            "replay", "--store", store, "--run", run_id, "--format", "json",
+        ])
+        assert replayed.exit_code == EXIT_INCONCLUSIVE
+        assert replayed.stdout.contains("\"planned\":2")
+        assert replayed.stdout.contains("\"skipped\":1")
+        assert replayed.stdout.contains("\"status\":\"inconclusive\"")
     }
 }
 
@@ -507,5 +581,35 @@ test "r6_cli_budget_flags_validate_ranges" {
         let bad_vmv = dispatch_cli(["verify", "--max-invocations", "3000001"])
         assert bad_vmv.exit_code == EXIT_REJECTED
         assert bad_vmv.stderr.contains("max-invocations")
+        let long_dl = dispatch_cli(["compare", "--deadline-ms", "120001"])
+        assert long_dl.exit_code == EXIT_REJECTED
+        assert long_dl.stderr.contains("deadline-ms")
+    }
+}
+
+test "r7_private_store_dirs_and_proposal_out_use_minimal_permissions" {
+    provide { std.sys.Host } {
+        let store = "target/test_r7_perm_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let out = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let dst = std.sys.Fs.stat("${store}/decisions")?
+        assert (dst.mode & 511u16) == 448u16
+        let est = std.sys.Fs.stat("${store}/evidence")?
+        assert (est.mode & 511u16) == 448u16
+        let mst = std.sys.Fs.stat("${store}/decisions/.fixture-demo")?
+        assert (mst.mode & 511u16) == 384u16
+        let pout = "target/r7_perm_proposal.json"
+        let _ = try std.sys.Fs.remove(pout)
+        let res = dispatch_cli([
+            "resolve", "--recorded", "tests/fixtures/inventario.json",
+            "--question", "q_1", "--custom", "{\"stock\":7}", "--out", pout.clone(),
+        ])
+        assert res.exit_code == EXIT_OK
+        let pst = std.sys.Fs.stat(pout)?
+        assert (pst.mode & 511u16) == 384u16
     }
 }

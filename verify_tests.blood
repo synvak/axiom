@@ -130,7 +130,7 @@ test "r3_verification_format_is_closed_and_serializer_rejects_invalid_cases" {
         input: parse_strict_json("{\"initial\":10}")?
         series: [SubjectSeries { subject: "s1", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }]
     }
-    let raw = serialize_verification_evidence(spec, [case1])?
+    let raw = serialize_verification_evidence_with_skipped(spec, [case1], 0)?
     assert parse_verification_recording(raw).is_some()
 
     // Unknown field at root rejected (closed format).
@@ -143,9 +143,10 @@ test "r3_verification_format_is_closed_and_serializer_rejects_invalid_cases" {
 
     // Serializer refuses a case without exactly one subject series.
     let bad_case = RecordedCase { id: "c1", input: Value.Null, series: [] }
-    let bad_res = try serialize_verification_evidence(
+    let bad_res = try serialize_verification_evidence_with_skipped(
         VerificationEvidenceSpec { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE, subject: "s1" },
         [bad_case],
+        0,
     )
     match bad_res {
         .Ok(_) => assert false
@@ -163,12 +164,14 @@ test "r3_verification_format_is_closed_and_serializer_rejects_invalid_cases" {
         input: Value.Null
         series: [SubjectSeries { subject: "s1", attempts: [Attempt.Val(deep_val.clone()), Attempt.Val(deep_val.clone()), Attempt.Val(deep_val)] }]
     }
-    let deep_raw = serialize_verification_evidence(
+    let deep_raw = serialize_verification_evidence_with_skipped(
         VerificationEvidenceSpec { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE, subject: "s1" },
         [deep_case],
+        0,
     )?
-    // The CLI now rejects this before persisting/announcing it (R3-A01).
-    assert parse_verification_recording(deep_raw).is_none()
+    // R7: valid nested values must survive the verification envelope; the 32-level
+    // limit applies to the value itself, not the surrounding format framing.
+    assert parse_verification_recording(deep_raw).is_some()
 }
 
 test "r4_verify_details_follow_shared_evaluation_projection" {
@@ -266,7 +269,16 @@ test "r6_verify_partial_deadline_and_retained_budget_preserve_completed_and_skip
         assert partial.comparison.exit_code == EXIT_INCONCLUSIVE
         assert partial.details.len() == 1
         assert !partial.recording_json.is_empty()
-        assert parse_verification_recording(partial.recording_json).is_some()
+        let parsed_partial = parse_verification_recording(partial.recording_json)
+        assert parsed_partial.is_some()
+        if parsed_partial is .Some(pr) {
+            assert pr.skipped == 1
+            let replayed = evaluate_recording(pr)
+            assert replayed.counts.planned == 2
+            assert replayed.counts.ok == 1
+            assert replayed.counts.skipped == 1
+            assert replayed.exit_code == EXIT_INCONCLUSIVE
+        }
 
         // Expired deadline before the first case: all planned cases skipped, exit 3, no
         // unparseable zero-case verification evidence is emitted.

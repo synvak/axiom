@@ -107,7 +107,7 @@ priv fn render_proposal_json(p: Proposal) -> str {
 }
 
 priv fn parse_proposal(raw: str) -> Proposal fails { RecordingError } {
-    let root = try { parse_strict_json(raw)? } catch {
+    let root = try { parse_strict_json_envelope(raw, MAX_JSON_BYTES)? } catch {
         ParseError { message, .. } => fail rec_err("invalid proposal JSON: $message")
     }
     match root {
@@ -135,6 +135,9 @@ priv fn parse_proposal(raw: str) -> Proposal fails { RecordingError } {
             }
             let .Some(expected) = obj_field(entries, "expected") else {
                 fail rec_err("proposal missing 'expected'")
+            }
+            if !value_depth_ok(input) || !value_depth_ok(expected) {
+                fail rec_err("proposal value exceeds strict nesting depth 32")
             }
             let status = expect_str_field(entries, "status")?
             if status != "proposed" {

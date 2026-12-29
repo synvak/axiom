@@ -425,7 +425,7 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
         }
 
         // 5. replay via real binary: the persisted verify evidence reproduces the violation
-        let rep = run_axiom(["replay", "--store", store_dir.clone(), "--run", red_ev.clone(), "--format", "json"])?
+        let rep = run_axiom(["replay", "--store", store_dir.clone(), "--run", red_ev.clone(), "--fixture-demo", "--format", "json"])?
         assert rep.status == std.sys.Exit.Code { code: 2u8 }
         assert rep.stdout.contains("\"status\":\"violation\"")
     }

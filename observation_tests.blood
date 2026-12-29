@@ -63,3 +63,55 @@ test "c05_contradictory_results_for_identical_input_across_cases_never_return_gr
     assert res.counts.ok == 0
     assert res.counts.inconclusive == 2
 }
+
+
+test "r7_recording_parser_allows_16mib_document_with_1mib_case_cap" {
+    // Build a ~1.2 MiB recording spread over many small cases (each < 1 MiB).
+    let payload = "x"
+    for _ in 0..14 {
+        payload = "${payload}${payload}"
+    }
+    let cases: str = ""
+    for i in 0..70 {
+        let item = "{\"id\":\"c_$i\",\"input\":{\"blob\":\"$payload\"},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}"
+        if i > 0 {
+            cases = "${cases},"
+        }
+        cases = "${cases}${item}"
+    }
+    let rec_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${cases}]}"
+    assert rec_raw.len() > MAX_JSON_BYTES
+    let parsed = parse_recording(rec_raw)?
+    assert parsed.cases.len() == 70
+
+    // A single case above 1 MiB is still rejected even inside the 16 MiB document.
+    let huge = "x"
+    for _ in 0..20 {
+        huge = "${huge}${huge}"
+    }
+    let huge_case = "{\"id\":\"big\",\"input\":\"$huge\",\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]}"
+    let huge_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${huge_case}]}"
+    let rejected = try { let _ = parse_recording(huge_raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert rejected
+}
+
+
+
+test "r7_recording_envelope_accepts_depth32_value_and_rejects_depth33" {
+    let deep = "1"
+    for _ in 0..32 {
+        deep = "[${deep}]"
+    }
+    let ok_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":${deep}},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]}]}"
+    let parsed_ok = parse_recording(ok_raw)?
+    assert parsed_ok.cases.len() == 1
+
+    let deeper = "[${deep}]"
+    let bad_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":${deeper}},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]}]}"
+    let rejected = try { let _ = parse_recording(bad_raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert rejected
+}

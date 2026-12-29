@@ -345,3 +345,22 @@ test "r6_attempt_workdir_is_new_and_private" {
         }
     }
 }
+
+
+test "r7_pin_selected_only_pins_requested_subjects_and_respects_deadline" {
+    provide { std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [
+                TrustedSubject { id: "keep", binary_path: "target/subjects/inv_dedup" }
+                TrustedSubject { id: "other", binary_path: "target/does_not_exist" }
+            ]
+        }
+        let pinned = pin_catalog_identities_selected(cat, ["keep"], u64.MAX)
+        assert pinned.subjects.len() == 1
+        assert pinned.subjects[0].id == "keep"
+        assert pinned.subjects[0].expected_digest.is_some()
+        let expired = pin_catalog_identities_selected(cat, ["keep"], 0)
+        assert expired.subjects.len() == 1
+        assert expired.subjects[0].expected_digest == .Some("content:unresolvable")
+    }
+}

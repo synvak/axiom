@@ -174,10 +174,10 @@ test "m09_details_and_aggregate_agree_after_cross_case_contradiction_in_replay" 
     assert judged.comparison.counts.ok == 0
 }
 
-test "m02_resolve_rejects_custom_value_that_makes_proposal_unreadable" {
+test "m02_resolve_accepts_valid_depth32_custom_value_in_proposal_envelope" {
     provide { std.sys.Host } {
-        // Depth 32 custom value is valid on its own, but wrapping it in proposal/1
-        // exceeds the strict depth limit: it must NOT be exported with exit 0.
+        // R7: depth 32 is valid for strict-int-v1 values; the proposal envelope must not
+        // reject it just for wrapping the value under the expected field.
         let deep = "1"
         for _ in 0..32 {
             deep = "[${deep}]"
@@ -188,9 +188,9 @@ test "m02_resolve_rejects_custom_value_that_makes_proposal_unreadable" {
             "--question", "q_1",
             "--custom", deep,
         ])
-        assert out.exit_code == EXIT_REJECTED
-        assert out.stdout.is_empty()
-        assert out.stderr.contains("round-trip")
+        assert out.exit_code == EXIT_OK
+        assert out.stdout.contains("\"format\":\"proposal/1\"")
+        assert out.stderr.is_empty()
     }
 }
 

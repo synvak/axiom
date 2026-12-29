@@ -205,7 +205,7 @@ priv fn evaluate_recording_with_expectations_skipped(
 }
 
 priv fn evaluate_recording_with_expectations(rec: Recording, table: ExpectationTable) -> EvaluatedComparison {
-    evaluate_recording_with_expectations_skipped(rec, table, 0)
+    evaluate_recording_with_expectations_skipped(rec, table, rec.skipped)
 }
 
 // A01/M09: replay judgment applied over the definitive (post contradiction detection)
@@ -312,7 +312,7 @@ pub fn serialize_recording_meta(meta: RecordingMeta) -> str {
 }
 
 pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
-    let root = match try parse_strict_json(raw) {
+    let root = match try parse_strict_json_envelope(raw, MAX_JSON_BYTES) {
         .Ok(v) => v
         .Err(_) => return .None
     }
@@ -382,6 +382,9 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
                             return .None
                         }
                         let .Some(exp) = obj_field(re, "expected") else {
+                            return .None
+                        }
+                        if !value_depth_ok(inp) || !value_depth_ok(exp) {
                             return .None
                         }
                         if !seen_rules.insert(rid.clone()) {

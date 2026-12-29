@@ -749,3 +749,50 @@ test "r6_fixture_evidence_only_marker_allows_empty_fixture_load_and_blocks_produ
         }
     }
 }
+
+
+test "r7_decision_event_envelope_accepts_depth32_value" {
+    let deep_str = "1"
+    for _ in 0..32 {
+        deep_str = "[${deep_str}]"
+    }
+    let deep = parse_strict_json(deep_str)?
+    let ev = DecisionEvent {
+        event_id: "e_deep_r7"
+        rule_scope: RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        base_head: "genesis"
+        case_id: "c_deep_r7"
+        input: deep.clone()
+        approval_ref: "a_deep_r7"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(Value.Null)
+    }
+    let raw = render_decision_event_json(ev)
+    let parsed = parse_decision_event(raw)?
+    assert canonical_json(parsed.input) == canonical_json(deep)
+}
+
+test "r7_fixture_evidence_marker_upgrades_to_decision_marker" {
+    provide { std.sys.Host } {
+        let store = "target/test_r7_marker_upgrade"
+        let _ = try std.sys.Fs.remove_tree(store)
+        assert ensure_fixture_evidence_store_marker(store)
+        assert std.sys.Fs.read_text(decision_fixture_marker_path(store))? == "fixture-demo-evidence\n"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let prop = Proposal {
+            proposal_id: "p_r7_upgrade"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c_r7_upgrade"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, prop, "e_r7_upgrade", "demo_r7_upgrade", .FixtureDemo)?
+        assert std.sys.Fs.read_text(decision_fixture_marker_path(store))? == "fixture-demo\n"
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+    }
+}

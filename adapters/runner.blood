@@ -9,6 +9,7 @@ pub const MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS: u64 = MAX_CONFIGURABLE_INVOCATIONS
 pub const MAX_SHRINK_CANDIDATES_PER_FINDING: u64 = 256
 pub const MAX_SHRINK_SECONDARY_INVOCATIONS: u64 = 3000
 pub const MAX_BINARY_BYTES: u64 = 33554432
+pub const MAX_CATALOG_SUBJECTS: u64 = 256
 pub const MAX_CAMPAIGN_DEADLINE_MS: u64 = 120000
 
 @derive(Eq)
@@ -139,6 +140,41 @@ priv fn pin_catalog_identities(cat: TrustedCatalog) -> TrustedCatalog needs { st
     TrustedCatalog { subjects: move pinned }
 }
 
+// R7: pin only the subjects actually used by the campaign, with deadline checks so a
+// large catalog cannot force unbounded hashing before the first case.
+priv fn pin_catalog_identities_selected(
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    deadline_ns: u64,
+) -> TrustedCatalog needs { std.sys.Fs } {
+    let pinned: Vec<TrustedSubject> = []
+    for sid in subject_ids {
+        let .Some(s) = catalog_lookup_subject(cat, sid) else {
+            continue
+        }
+        let dig: Option<str> = match s.expected_digest {
+            .Some(d) => .Some(d.clone())
+            .None => {
+                let expired = deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns
+                if expired {
+                    .Some("content:unresolvable")
+                } else {
+                    match compute_binary_identity(s.binary_path) {
+                        .Some(d) => .Some(d)
+                        .None => .Some("content:unresolvable")
+                    }
+                }
+            }
+        }
+        pinned.push(TrustedSubject {
+            id: s.id.clone()
+            binary_path: s.binary_path.clone()
+            expected_digest: move dig
+        })
+    }
+    TrustedCatalog { subjects: move pinned }
+}
+
 priv fn observe_subject_process(
     cat: TrustedCatalog,
     subject_id: str,
@@ -167,8 +203,13 @@ priv fn observe_subject_process_until(
         return Attempt.Err(.SpawnError)
     }
 
-    // A01/R3-A04: fail closed on missing identity and verify content identity before spawn.
-    let actual_id = match compute_binary_identity(subj.binary_path) {
+    // A01/R3-A04/R7: resolve once, stream-hash the resolved artifact once, and compare
+    // with the pinned content identity before spawn (no redundant double hash).
+    let resolved_bin = match try std.sys.Fs.resolve(subj.binary_path) {
+        .Ok(p) => p
+        .Err(_) => return Attempt.Err(.SpawnError)
+    }
+    let actual_id = match compute_binary_identity(resolved_bin) {
         .Some(a) => a
         .None => return Attempt.Err(.SpawnError)
     }
@@ -176,18 +217,6 @@ priv fn observe_subject_process_until(
         if actual_id != expected_id {
             return Attempt.Err(.SpawnError)
         }
-    }
-
-    let resolved_bin = match try std.sys.Fs.resolve(subj.binary_path) {
-        .Ok(p) => p
-        .Err(_) => return Attempt.Err(.SpawnError)
-    }
-    let resolved_id = match compute_binary_identity(resolved_bin) {
-        .Some(a) => a
-        .None => return Attempt.Err(.SpawnError)
-    }
-    if resolved_id != actual_id {
-        return Attempt.Err(.SpawnError)
     }
 
     if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
@@ -250,7 +279,9 @@ priv fn observe_subject_process_until(
     let over_limit = false
     let exited = false
     let exit_status: Option<std.sys.Exit> = .None
-    let deadline_ns_local = std.perf.now_ns() + effective_timeout_ns
+    // R7: anchor the attempt loop deadline to the pre-spawn timestamp so spawn/mkdir
+    // setup time cannot extend a campaign deadline.
+    let deadline_ns_local = now_ns + effective_timeout_ns
     let timed_out = false
     while !exited && !over_limit && !timed_out && read_err.is_none() {
         let progressed = false

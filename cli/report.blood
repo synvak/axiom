@@ -79,14 +79,15 @@ priv fn bound_report_text(text: str) -> str {
     "${text[0..cut]}\n[truncated]\n"
 }
 
-priv fn render_report_text_mode_with_identity(res: ComparisonResult, mode: str, source: str, evidence_id: str) -> str {
+priv fn render_report_text_with_identity(res: ComparisonResult, ident: ReportIdentity) -> str {
     let out = std.bytes.Bytes.new()
-    let safe_mode = escape_terminal_text(mode)
+    let safe_mode = escape_terminal_text(ident.mode)
     let safe_scope = escape_terminal_text(res.scope)
     let safe_status = escape_terminal_text(res.status)
-    let safe_source = escape_terminal_text(source)
-    let safe_ev = escape_terminal_text(evidence_id)
-    out.push_str("AXIOM $safe_mode · scope=$safe_scope · status=$safe_status · exit=${res.exit_code} · source=$safe_source · evidence_id=$safe_ev\n")
+    let safe_source = escape_terminal_text(ident.source)
+    let safe_ev = escape_terminal_text(ident.evidence_id)
+    let safe_run = escape_terminal_text(ident.run_id)
+    out.push_str("AXIOM $safe_mode · scope=$safe_scope · status=$safe_status · exit=${res.exit_code} · source=$safe_source · evidence_id=$safe_ev · run_id=$safe_run\n")
     out.push_str(render_report_counts_line(res))
     for c in res.cases {
         let safe_case = escape_terminal_text(c.case_id)

@@ -477,9 +477,17 @@ priv fn parse_proof_value(v: Value) -> Option<ApprovalProof> {
         .Some(iv) => iv
         .None => return .None
     }
+    if !value_depth_ok(bound_input_value) {
+        return .None
+    }
     let bound_input_canonical = canonical_json(bound_input_value)
     let bound_expected_canonical: Option<str> = match obj_field(entries, "expected_canonical") {
-        .Some(ev) => .Some(canonical_json(ev))
+        .Some(ev) => {
+            if !value_depth_ok(ev) {
+                return .None
+            }
+            .Some(canonical_json(ev))
+        }
         .None => .None
     }
     let digest_str = match expect_proof_str(entries, "digest") {
@@ -506,7 +514,7 @@ priv fn parse_proof_value(v: Value) -> Option<ApprovalProof> {
 }
 
 pub fn parse_approval_source(raw: str, public_key: [u8; 32]) -> Option<ApprovalSource> {
-    let root = match try parse_strict_json(raw) {
+    let root = match try parse_strict_json_envelope(raw, MAX_RECORDING_BYTES) {
         .Ok(v) => v
         .Err(_) => return .None
     }
