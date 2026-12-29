@@ -1,0 +1,19 @@
+{
+  "format": "progress/1",
+  "active": "0.0.2",
+  "status": "active",
+  "last_verified": "0.0.1",
+  "revision": "initial",
+  "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
+  "checks": [
+    "control/verificar.py: OK (100 fichas, 10 fases, 200 E-cases, 36 ADRs)",
+    "E001: compiler absent diagnostic verified without fallback",
+    "E002: warm-cache red/green test verified in external probe",
+    "ADR-004: std.sys.Clock.Fixed and std.sys.MemFs effects verified"
+  ],
+  "open_questions": [],
+  "external_gates": [
+    "Publicación externa y git push requieren autorización explícita del usuario"
+  ],
+  "next_action": "Implementar 0.0.2 · Esqueleto offline (paquete Blood axiom, --help, --version, E003, E004)."
+}

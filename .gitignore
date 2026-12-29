@@ -1,0 +1,7 @@
+# Build artifacts and local caches
+target/
+*.out
+.blood-cache/
+.axiom/
+*.tmp
+*.bak
