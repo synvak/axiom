@@ -1,0 +1,27 @@
+namespace axiom
+
+test "e003_help_and_version_output" {
+    let h = dispatch_cli(["--help"])
+    assert h.exit_code == 0
+    assert h.stdout.contains("axiom")
+    assert h.stdout.contains("compare")
+    assert h.stderr.is_empty()
+
+    let h2 = dispatch_cli(["help"])
+    assert h2.exit_code == 0
+    assert h2.stdout == h.stdout
+
+    let v = dispatch_cli(["--version"])
+    assert v.exit_code == 0
+    assert v.stdout.contains("0.0.2")
+    assert v.stdout.contains("strict-int-v1")
+    assert v.stdout.contains("ax-json-1")
+    assert v.stderr.is_empty()
+}
+
+test "e004_unknown_option_rejected_exit_4" {
+    let bad = dispatch_cli(["--unknown-flag"])
+    assert bad.exit_code == 4
+    assert bad.stdout.is_empty()
+    assert bad.stderr.contains("unknown")
+}

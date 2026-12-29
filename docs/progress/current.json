@@ -1,19 +1,17 @@
 {
   "format": "progress/1",
-  "active": "0.0.2",
+  "active": "0.0.3",
   "status": "active",
-  "last_verified": "0.0.1",
-  "revision": "initial",
+  "last_verified": "0.0.2",
+  "revision": "pending-commit",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
-    "control/verificar.py: OK (100 fichas, 10 fases, 200 E-cases, 36 ADRs)",
-    "E001: compiler absent diagnostic verified without fallback",
-    "E002: warm-cache red/green test verified in external probe",
-    "ADR-004: std.sys.Clock.Fixed and std.sys.MemFs effects verified"
+    "0.0.1: E001, E002, ADR-004 verified",
+    "0.0.2: blood check, blood lint (0 findings), blood test (2/2), binary E003 & E004 from empty dir"
   ],
   "open_questions": [],
   "external_gates": [
     "Publicación externa y git push requieren autorización explícita del usuario"
   ],
-  "next_action": "Implementar 0.0.2 · Esqueleto offline (paquete Blood axiom, --help, --version, E003, E004)."
+  "next_action": "Implementar 0.0.3 · Lector de valores (strict-int-v1, duplicados tras escapes, límites de entero y profundidad, E005, E006)."
 }

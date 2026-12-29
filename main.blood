@@ -1,0 +1,20 @@
+namespace axiom
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let outcome = dispatch_cli(args)
+    if !outcome.stdout.is_empty() {
+        try {
+            std.sys.Stdio.write_out(outcome.stdout)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("axiom: internal_error: failed to write stdout")
+                return EXIT_INTERNAL
+            }
+        }
+    }
+    if !outcome.stderr.is_empty() {
+        std.sys.Stdio.eprintln(outcome.stderr)
+    }
+    outcome.exit_code
+}

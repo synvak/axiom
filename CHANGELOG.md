@@ -1,0 +1,17 @@
+# Changelog
+
+All notable increments to AXIOM are documented in this file.
+Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
+
+## [0.0.2] - 2026-12-29
+### Added
+- Blood package `axiom` (`package.blood`) with explicit host capabilities (`Stdio`, `Env`, `Fs`, `Process`, `Clock`).
+- Offline CLI skeleton (`cli/args.blood`, `main.blood`) supporting `help`, `--help`, `-h`, `--version`, `-V`, and strict rejection (`exit 4`) of unknown options/commands.
+- End-to-end binary verification from an empty working directory (E003, E004).
+- Project documentation (`README.md`, `AGENTS.md`, `CHANGELOG.md`) and GitHub Actions CI workflow.
+
+## [0.0.1] - 2026-12-29
+### Verified
+- Blood `0.0.26` toolchain installation (SHA-256 verified from `anomalyco/blood`) and machine inventory.
+- Compiler absence diagnostic without language fallback (E001).
+- Warm-cache red/green test verification in an external probe (E002) and Blood effect substitution (`Clock.Fixed`, `MemFs`, ADR-004).

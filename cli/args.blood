@@ -1,0 +1,86 @@
+namespace axiom
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_NEEDS_DECISION: u8 = 1
+pub const EXIT_VIOLATION: u8 = 2
+pub const EXIT_INCONCLUSIVE: u8 = 3
+pub const EXIT_REJECTED: u8 = 4
+pub const EXIT_INTERNAL: u8 = 70
+
+pub const AXIOM_VERSION: str = "0.0.2"
+pub const PROFILE_VALUE: str = "strict-int-v1"
+pub const PROFILE_CANON: str = "ax-json-1"
+pub const PROFILE_DOMAIN: str = "ax-domain-1"
+pub const PROFILE_REPORT: str = "report/1"
+pub const PROFILE_RECORDING: str = "recording/1"
+
+pub struct CliOutcome {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn help_text() -> str {
+    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two or more subjects or a recorded evidence file\n  inspect   Read metadata from a private report without re-execution\n  replay    Reconstruct or re-run a recorded case\n  resolve   Review a discrepancy and export a decision proposal\n  verify    Verify active intent rules against a subject\n  explain   Show observable path, values, counterexample and limits\n  mcp       Run the bounded local stdio MCP server\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
+}
+
+pub fn version_text() -> str {
+    "axiom $AXIOM_VERSION (value=$PROFILE_VALUE, canon=$PROFILE_CANON, domain=$PROFILE_DOMAIN, report=$PROFILE_REPORT, recording=$PROFILE_RECORDING)\n"
+}
+
+pub fn dispatch_cli(args: [str]) -> CliOutcome {
+    if args.len() == 0 {
+        return CliOutcome {
+            exit_code: EXIT_OK
+            stdout: help_text()
+            stderr: ""
+        }
+    }
+
+    let first = args[0]
+    if first == "help" || first == "--help" || first == "-h" {
+        if args.len() > 1 {
+            let extra = args[1]
+            return CliOutcome {
+                exit_code: EXIT_REJECTED
+                stdout: ""
+                stderr: "axiom: rejected: unexpected argument '$extra' after '$first'"
+            }
+        }
+        return CliOutcome {
+            exit_code: EXIT_OK
+            stdout: help_text()
+            stderr: ""
+        }
+    }
+
+    if first == "--version" || first == "-V" {
+        if args.len() > 1 {
+            let extra = args[1]
+            return CliOutcome {
+                exit_code: EXIT_REJECTED
+                stdout: ""
+                stderr: "axiom: rejected: unexpected argument '$extra' after '$first'"
+            }
+        }
+        return CliOutcome {
+            exit_code: EXIT_OK
+            stdout: version_text()
+            stderr: ""
+        }
+    }
+
+    if first.starts_with("-") {
+        return CliOutcome {
+            exit_code: EXIT_REJECTED
+            stdout: ""
+            stderr: "axiom: rejected: unknown option '$first'"
+        }
+    }
+
+    CliOutcome {
+        exit_code: EXIT_REJECTED
+        stdout: ""
+        stderr: "axiom: rejected: unknown or unimplemented command '$first'"
+    }
+}
