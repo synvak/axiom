@@ -77,7 +77,8 @@ priv fn render_replay_text(rep: ReplayResult) -> str {
             out.push_str("  case '${s.case_id}': missing_attempts=${s.missing_attempts}\n")
         }
         if s.signature is .Some(sig) {
-            out.push_str("  case '${s.case_id}': signature path=${sig.first_diff_path} groups=${sig.partition_groups.len()}\n")
+            let safe_path = sanitize_diagnostic(sig.first_diff_path)
+            out.push_str("  case '${s.case_id}': signature path=$safe_path groups=${sig.partition_groups.len()}\n")
         }
     }
     out.to_str() ?? ""

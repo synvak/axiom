@@ -30,35 +30,36 @@ pub struct QuestionInbox {
     pub groups: Vec<QuestionGroup>
 }
 
-priv fn sort_partitions_neutral(partitions: [Partition]) -> Vec<NeutralOption> {
-    let sorted: Vec<Partition> = []
-    for p in partitions {
-        // Deduplicate by canonical value and insert in lexicographical order
-        let dup = false
-        for s in sorted {
-            if s.canonical == p.canonical {
-                dup = true
-            }
+priv fn merge_neutral_options(existing: [NeutralOption], extra_partitions: [Partition]) -> Vec<NeutralOption> {
+    let vals: Vec<NeutralOption> = [e.clone() for e in existing]
+    for p in extra_partitions {
+        let dup = for v in vals {
+            if v.canonical == p.canonical { break true }
+        } else { false }
+        if !dup {
+            vals.push(NeutralOption {
+                number: 0
+                canonical: p.canonical.clone()
+                value: p.value.clone()
+            })
         }
-        if dup {
-            continue
-        }
-        sorted.push(p.clone())
-        let j = sorted.len() - 1
-        while j > 0 && sorted[j].canonical < sorted[j - 1].canonical {
-            let tmp = sorted[j - 1].clone()
-            sorted[j - 1] = sorted[j].clone()
-            sorted[j] = move tmp
+    }
+    // Sort lexicographically by canonical JSON so numbering never leaks model order
+    for i in 1..vals.len() {
+        let j = i
+        while j > 0 && vals[j].canonical < vals[j - 1].canonical {
+            let tmp = vals[j - 1].clone()
+            vals[j - 1] = vals[j].clone()
+            vals[j] = move tmp
             j -= 1
         }
     }
-
     let out: Vec<NeutralOption> = []
-    for i in 0..sorted.len() {
+    for i in 0..vals.len() {
         out.push(NeutralOption {
             number: i + 1
-            canonical: sorted[i].canonical.clone()
-            value: sorted[i].value.clone()
+            canonical: vals[i].canonical.clone()
+            value: vals[i].value.clone()
         })
     }
     out
@@ -74,7 +75,32 @@ priv fn signature_key_for_case(c: CaseOutcome, policy: str) -> str {
                 .Some(.ArrayLength) => "length"
                 .None => "none"
             }
-            "${sig.first_diff_path}|$kind_tag|${sig.partition_groups.len()}"
+            // M09: Include full sorted partition composition + typed value kinds in grouping key
+            let group_strs: Vec<str> = []
+            for g in sig.partition_groups {
+                let sorted_g: Vec<str> = [s.clone() for s in g]
+                for i in 1..sorted_g.len() {
+                    let j = i
+                    while j > 0 && sorted_g[j] < sorted_g[j - 1] {
+                        let tmp = sorted_g[j - 1].clone()
+                        sorted_g[j - 1] = sorted_g[j].clone()
+                        sorted_g[j] = move tmp
+                        j -= 1
+                    }
+                }
+                group_strs.push(std.text.join(sorted_g, ","))
+            }
+            for i in 1..group_strs.len() {
+                let j = i
+                while j > 0 && group_strs[j] < group_strs[j - 1] {
+                    let tmp = group_strs[j - 1].clone()
+                    group_strs[j - 1] = group_strs[j].clone()
+                    group_strs[j] = move tmp
+                    j -= 1
+                }
+            }
+            let part_sig = std.text.join(group_strs, "/")
+            "${sig.first_diff_path}|$kind_tag|${sig.left_value_kind}:${sig.right_value_kind}|$part_sig"
         }
         .None => "unsignatured"
     }
@@ -97,6 +123,8 @@ priv fn build_question_inbox(res: ComparisonResult, source: str) -> QuestionInbo
         let merged = for i in 0..questions.len() {
             if case_identity_matches(questions[i].identity, cid) {
                 questions[i].case_refs.push(c.case_id.clone())
+                // M08: Preserve ALL distinct observed options across duplicate-identity cases
+                questions[i].options = merge_neutral_options(questions[i].options, c.partitions)
                 break true
             }
         } else {
@@ -108,7 +136,7 @@ priv fn build_question_inbox(res: ComparisonResult, source: str) -> QuestionInbo
 
         let qid = "q_${questions.len() + 1}"
         let sig_key = signature_key_for_case(c, res.policy)
-        let opts = sort_partitions_neutral(c.partitions)
+        let opts = merge_neutral_options([], c.partitions)
         let refs: Vec<str> = [c.case_id.clone()]
 
         questions.push(DecisionQuestion {
@@ -146,7 +174,19 @@ priv fn build_question_inbox(res: ComparisonResult, source: str) -> QuestionInbo
 priv fn render_question_private_view(q: DecisionQuestion) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("Question ${q.question_id} · scope=${q.identity.rule_scope.scope} · domain=${q.identity.rule_scope.domain} · policy=${q.identity.rule_scope.policy} · source=${q.source}\n")
-    out.push_str("  cases (${q.case_refs.len()}): ${q.case_refs[0]}\n")
+    // B04: Show all case references (bounded display with overflow count if > 20)
+    let limit = if q.case_refs.len() > 20 { 20 } else { q.case_refs.len() }
+    let shown: Vec<str> = []
+    for i in 0..limit {
+        shown.push(q.case_refs[i].clone())
+    }
+    let refs_line = std.text.join(shown, ", ")
+    if q.case_refs.len() > 20 {
+        let extra = q.case_refs.len() - 20
+        out.push_str("  cases (${q.case_refs.len()}): $refs_line ... (+$extra more)\n")
+    } else {
+        out.push_str("  cases (${q.case_refs.len()}): $refs_line\n")
+    }
     out.push_str("  input: ${q.identity.input_canonical}\n")
     out.push_str("  observed distinct outputs (neutral order):\n")
     for opt in q.options {

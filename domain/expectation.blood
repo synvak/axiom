@@ -11,6 +11,7 @@ pub struct RuleScope {
 pub struct ExpectationRule {
     pub rule_id: str
     pub identity: CaseIdentity
+    pub input_value: Value
     pub expected_canonical: str
     pub expected_value: Value
 }
@@ -58,6 +59,7 @@ priv fn expectation_rule_new(
     ExpectationRule {
         rule_id: rule_id.clone()
         identity: compute_case_identity(rule_scope, input)
+        input_value: input.clone()
         expected_canonical: canonical_json(expected)
         expected_value: expected.clone()
     }

@@ -43,15 +43,13 @@ priv fn project_regression_suite(log: EventLog, target_scope: RuleScope) -> Regr
         }
     }
 
+    // M12: Carry input_value directly from ExpectationRule — never re-parse with silent Value.Null fallback
     let cases: Vec<RegressionCase> = []
     for r in matched {
-        let inp_val = try { parse_strict_json(r.identity.input_canonical)? } catch {
-            ParseError { .. } => Value.Null
-        }
         cases.push(RegressionCase {
             rule_id: r.rule_id.clone()
             rule_scope: r.identity.rule_scope.clone()
-            input: move inp_val
+            input: r.input_value.clone()
             expected: r.expected_value.clone()
         })
     }

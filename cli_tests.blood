@@ -69,3 +69,50 @@ test "e012_compare_recorded_inventario_json_report" {
         assert mix.stdout.is_empty()
     }
 }
+
+test "a14_m01_m13_b02_resolve_cli_e2e_bounded_run_id_and_sanitized_stderr" {
+    provide { std.sys.Host } {
+        // A14: axiom resolve lists inbox and emits valid proposal/1 JSON from real recording
+        let list_out = dispatch_cli(["resolve", "--recorded", "tests/fixtures/inventario.json"])
+        assert list_out.exit_code == EXIT_NEEDS_DECISION
+        assert list_out.stdout.contains("Question q_1")
+
+        let prop_out = dispatch_cli([
+            "resolve",
+            "--recorded", "tests/fixtures/inventario.json",
+            "--question", "q_1",
+            "--option", "2",
+            "--proposal-id", "p_cli_1",
+        ])
+        assert prop_out.exit_code == EXIT_OK
+        let prop = parse_proposal(prop_out.stdout)?
+        assert prop.proposal_id == "p_cli_1"
+        assert prop.status == "proposed"
+
+        // M01: 64-character scope produces run_id <= 64 chars
+        let long_scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let long_rec = "{\"format\":\"recording/1\",\"scope\":\"$long_scope\",\"domain\":\"d1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]}]}"
+        let rep = render_report_json(evaluate_recording(parse_recording(long_rec)?), "imported", "none")
+        let parsed = parse_strict_json(rep)?
+        match parsed {
+            .Object(entries) => {
+                if obj_field(entries, "run_id") is .Some(.Str(rid)) {
+                    assert rid.len() <= 64
+                    assert is_valid_id(rid)
+                } else {
+                    assert false
+                }
+            }
+            _ => assert false
+        }
+
+        // M13: Control character / newline in rejected external key is escaped on stderr
+        let bad = rejected("unexpected field 'line1\nline2'")
+        assert !bad.stderr.contains("\n")
+        assert bad.stderr.contains("\\n")
+
+        // B02: Duplicate --fixture-demo rejected with exit 4
+        let dup_flag = dispatch_cli(["verify", "--fixture-demo", "--fixture-demo"])
+        assert dup_flag.exit_code == EXIT_REJECTED
+    }
+}
