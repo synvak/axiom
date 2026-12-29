@@ -3,7 +3,7 @@
   "active": "0.2.0",
   "status": "in_review",
   "last_verified": "0.1.9",
-  "revision": "feat/f02-intent-memory@d3caf83",
+  "revision": "feat/dogfood-differential",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -23,13 +23,15 @@
     "Round 14 external re-review (Gemini Neon Medium on 5a38e2b): REV2-B01 and REV2-M01 (non-trailing-slash paths) verified fixed; 0C/0H/1M/0L residual REV3-M01 (store symlink validation bypass via trailing slash, '///' or '/.') -> fixed in 3e72c80 with 1 regression test (160 total): lexical std.path.normalize before every lstat/join across store validators, path builders and entry points for read and write paths, including symlinked decisions/ with trailing-slash root variants; check ok, lint 0 findings, test 160/160 passed (cold cache), build ok",
     "Round 15 external re-review (Gemini Neon Medium on 3e72c80): APTO 0C/0H/0M/0L; REV3-M01 verified fixed by code and black-box (trailing slash, ///, /., /./, symlink+.. , dangling/file symlinks, linked decisions/evidence, valid real stores) with contract exit codes and no destination writes; check ok, lint 0 findings, test 160/160 passed, build ok",
     "Round 16 CI portability fix on d3caf83: Ubuntu 26.04 rust-coreutils rejects argv[0]=/proc/self/fd/<raw> basename mismatch; fd-bound ELF execution now uses a private 0700 workdir symlink named after the resolved binary basename targeting /proc/self/fd/<raw> (preserves argv0 semantics and fd-bound identity without copying); fd-swap runner test ported to /bin/sh -c; local check ok, lint 0 findings, test 160/160 cold, build ok; PR #1 CI green (check, lint, test 160/160, smoke)",
-    "Round 17 external re-review (Gemini Neon Medium on d3caf83): APTO 0C/0H/0M/1 low informational REV5-B01 (no direct unit test for argv0 basename via observe_subject_process; non-blocking); black-box verified argv0/exe basename preservation direct and via symlink, leaked_fds=0, ENOENT after CLOEXEC exec, weird/200-char names, cleanup, cat/custom ELF/scripts, REV3-M01; check ok, lint 0 findings, test 160/160; PR #1 CI green on 57d0885"
+    "Round 17 external re-review (Gemini Neon Medium on d3caf83): APTO 0C/0H/0M/1 low informational REV5-B01 (no direct unit test for argv0 basename via observe_subject_process; non-blocking); black-box verified argv0/exe basename preservation direct and via symlink, leaked_fds=0, ENOENT after CLOEXEC exec, weird/200-char names, cleanup, cat/custom ELF/scripts, REV3-M01; check ok, lint 0 findings, test 160/160; PR #1 CI green on 57d0885",
+    "Round 18 dogfooding harness on feat/dogfood-differential (base 35af454): dogfood subjects (production canonical_json vs independent ax-json-1 reference) + 2 E2E tests; golden corpus records/inspects/replays inventario+descuentos (needs_decision exit 1) and errores (inconclusive exit 3) with verified fixture evidence; differential 60 cases x 2 subjects x 3 attempts = 360 attempts observed_ok 60/60 zero violations; CI/README/CONTRIBUTING/HANDOFF build dogfood subjects; check ok, lint 0 findings, test 162/162 cold, build ok",
+    "Round 19 external review on 70c61ed (Gemini Neon Medium): NO APTO 0C/1A/2M/2B -> fixed in 908c631 (release.yml dogfood subject builds, exact golden corpus assertions + bool parser + full compare/replay parity, expanded schema extremes/empty array+object/special keys/8 a_text values verified in 60 seed-42 cases, isolated test catalog cleanup, comment/docs fixes); re-review on 908c631 APTO 0C/0A/0M/1B REV7-B01 fixed in d8f378d (full replay parity assertions in differential test); check ok, lint 0 findings, test 162/162 cold, build ok"
   ],
   "open_questions": [],
   "external_gates": [
     "External blind adversarial review on 3e72c80: APTO (0C/0H/0M/0L)",
     "External blind adversarial review on d3caf83: APTO (0C/0H/0M/1L REV5-B01 non-blocking)",
-    "PR #1 CI green; ready to merge to main"
+    "PR #1 CI green and merged into main as 35af454"
   ],
-  "next_action": "Fusionar PR #1 a main, verificar CI de main y estado final; REV5-B01 queda como mejora futura no bloqueante. Leer docs/HANDOFF.md."
+  "next_action": "Cerrar/revisar PR de dogfooding (feat/dogfood-differential) con CI verde; mantener 0.2.0 en revisión y REV5-B01 como mejora futura no bloqueante. Leer docs/HANDOFF.md."
 }

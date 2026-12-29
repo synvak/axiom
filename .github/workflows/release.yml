@@ -42,6 +42,8 @@ jobs:
           for s in inv_dedup inv_apply_all bad_trailing bad_hang noisy; do
             (cd "subjects/${s}" && blood build -o "${GITHUB_WORKSPACE}/target/subjects/${s}")
           done
+          blood build axiom.dogfood.current.main -o target/subjects/dogfood_canon_current
+          blood build axiom.dogfood.reference.main -o target/subjects/dogfood_canon_reference
           # E2E tests invoke target/axiom from a clean checkout; build it before testing.
           blood build -o target/axiom
           blood test

@@ -42,6 +42,7 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 - [Why AXIOM](#why-axiom)
 - [Installation & Build](#installation--build)
 - [Usage](#usage)
+- [Dogfooding](#dogfooding)
 - [Exit Codes & Precedence](#exit-codes--precedence)
 - [Architecture](#architecture)
 - [Design Principles](#design-principles)
@@ -72,6 +73,8 @@ mkdir -p target/subjects
 for s in inv_dedup inv_apply_all bad_trailing bad_hang noisy; do
   (cd "subjects/${s}" && blood build -o "../../target/subjects/${s}")
 done
+blood build axiom.dogfood.current.main -o target/subjects/dogfood_canon_current
+blood build axiom.dogfood.reference.main -o target/subjects/dogfood_canon_reference
 blood build -o target/axiom
 
 blood check
@@ -109,6 +112,19 @@ axiom compare --recorded rec.json --store prod_store \
   --approval-public-key approver_pubkey.txt --format json
 ```
 
+## Dogfooding
+
+AXIOM audits itself with its own `compare` / `inspect` / `replay` pipeline. `blood test -k dogfood` runs two evidence-producing loops:
+
+- **Golden corpus:** records, inspects and replays the shipped fixture recordings (`inventario`, `descuentos`, `errores`).
+- **Differential `ax-json-1` audit:** compares the production canonical JSON serializer against an independent reference implementation over 60 generated cases (`360` attempts), requiring `observed_ok` with zero violations.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test -k dogfood
+```
+
+Build the two dogfood subjects (`target/subjects/dogfood_canon_current` and `dogfood_canon_reference`) as shown above first. Persistent evidence collection commands and expected counts live in [`dogfood/README.md`](dogfood/README.md).
+
 ## Exit Codes & Precedence
 
 When multiple conditions occur in a run, all findings are preserved and the highest-precedence status determines the process exit code:
@@ -141,6 +157,7 @@ flowchart TD
 ├── app/                       # Live campaign orchestration & budgets
 ├── adapters/                  # Linear PipeChild process runner & atomic private evidence store
 ├── subjects/                  # Standalone synthetic Blood binaries for runner & E2E tests
+├── dogfood/                   # Self-audit harness (golden corpus + differential ax-json-1 check)
 ├── tests/fixtures/            # Self-contained JSON fixtures (inventario, descuentos, errores, input)
 ├── docs/progress/             # Persistent milestone state (current.json) & per-version evidence
 └── .github/workflows/         # CI (check, lint, test, E2E smoke) & tagged release packaging
