@@ -1,0 +1,85 @@
+namespace axiom
+
+test "e029_hundred_copies_of_same_input_collapse_to_one_question_with_refs" {
+    let inp = parse_strict_json("{\"initial\":10,\"order_id\":1}")?
+    let v7 = parse_strict_json("{\"stock\":7}")?
+    let v4 = parse_strict_json("{\"stock\":4}")?
+
+    let cases: Vec<CaseOutcome> = []
+    for i in 0..100u64 {
+        let p1 = Partition { canonical: canonical_json(v7), value: v7.clone(), subjects: ["model_gpt_x", "model_claude_y"] }
+        let p2 = Partition { canonical: canonical_json(v4), value: v4.clone(), subjects: ["legacy_v1"] }
+        cases.push(CaseOutcome {
+            case_id: "copy_$i"
+            input: inp.clone()
+            category: .NeedsDecision
+            partitions: [move p1, move p2]
+            unstable_subjects: []
+            error_subjects: []
+            attempts_count: 9
+        })
+    }
+
+    let comp = finalize_comparison("inventario", "inventory-1", PROFILE_VALUE, move cases, 0)
+    let inbox = build_question_inbox(comp, "imported")
+
+    assert inbox.questions.len() == 1
+    assert inbox.questions[0].case_refs.len() == 100
+    assert inbox.questions[0].options.len() == 2
+    assert inbox.questions[0].options[0].number == 1
+    assert inbox.questions[0].options[1].number == 2
+
+    // Private view must show scope/source and numbered neutral options without model/subject names
+    let view = render_question_private_view(inbox.questions[0])
+    assert view.contains("inventario")
+    assert view.contains("imported")
+    assert view.contains("1)")
+    assert view.contains("2)")
+    assert !view.contains("model_gpt_x")
+    assert !view.contains("model_claude_y")
+    assert !view.contains("legacy_v1")
+}
+
+test "e030_same_signature_different_order_keeps_both_cases_accessible_without_collective_approval" {
+    let inp1 = parse_strict_json("{\"initial\":10,\"order_id\":42}")?
+    let inp2 = parse_strict_json("{\"initial\":10,\"order_id\":43}")?
+    let v7 = parse_strict_json("{\"stock\":7}")?
+    let v4 = parse_strict_json("{\"stock\":4}")?
+
+    let c1 = CaseOutcome {
+        case_id: "ord_42"
+        input: inp1
+        category: .NeedsDecision
+        partitions: [
+            Partition { canonical: canonical_json(v7), value: v7.clone(), subjects: ["subj_a"] }
+            Partition { canonical: canonical_json(v4), value: v4.clone(), subjects: ["subj_b"] }
+        ]
+        unstable_subjects: []
+        error_subjects: []
+        attempts_count: 6
+    }
+    let c2 = CaseOutcome {
+        case_id: "ord_43"
+        input: inp2
+        category: .NeedsDecision
+        partitions: [
+            Partition { canonical: canonical_json(v7), value: v7.clone(), subjects: ["subj_a"] }
+            Partition { canonical: canonical_json(v4), value: v4.clone(), subjects: ["subj_b"] }
+        ]
+        unstable_subjects: []
+        error_subjects: []
+        attempts_count: 6
+    }
+
+    let comp = finalize_comparison("inventario", "inventory-1", PROFILE_VALUE, [move c1, move c2], 0)
+    let inbox = build_question_inbox(comp, "trusted_run")
+
+    // Distinct inputs MUST remain two separate questions (no collective approval, ADR-018)
+    assert inbox.questions.len() == 2
+    assert inbox.questions[0].case_refs == ["ord_42"]
+    assert inbox.questions[1].case_refs == ["ord_43"]
+
+    // Grouped together for navigation by signature
+    assert inbox.groups.len() == 1
+    assert inbox.groups[0].question_ids.len() == 2
+}

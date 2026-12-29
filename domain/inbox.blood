@@ -1,0 +1,156 @@
+namespace axiom
+
+@derive(Eq)
+pub struct NeutralOption {
+    pub number: u64
+    pub canonical: str
+    pub value: Value
+}
+
+@derive(Eq)
+pub struct DecisionQuestion {
+    pub question_id: str
+    pub identity: CaseIdentity
+    pub source: str
+    pub input: Value
+    pub options: Vec<NeutralOption>
+    pub case_refs: Vec<str>
+    pub signature_key: str
+}
+
+@derive(Eq)
+pub struct QuestionGroup {
+    pub signature_key: str
+    pub question_ids: Vec<str>
+}
+
+@derive(Eq)
+pub struct QuestionInbox {
+    pub questions: Vec<DecisionQuestion>
+    pub groups: Vec<QuestionGroup>
+}
+
+priv fn sort_partitions_neutral(partitions: [Partition]) -> Vec<NeutralOption> {
+    let sorted: Vec<Partition> = []
+    for p in partitions {
+        // Deduplicate by canonical value and insert in lexicographical order
+        let dup = false
+        for s in sorted {
+            if s.canonical == p.canonical {
+                dup = true
+            }
+        }
+        if dup {
+            continue
+        }
+        sorted.push(p.clone())
+        let j = sorted.len() - 1
+        while j > 0 && sorted[j].canonical < sorted[j - 1].canonical {
+            let tmp = sorted[j - 1].clone()
+            sorted[j - 1] = sorted[j].clone()
+            sorted[j] = move tmp
+            j -= 1
+        }
+    }
+
+    let out: Vec<NeutralOption> = []
+    for i in 0..sorted.len() {
+        out.push(NeutralOption {
+            number: i + 1
+            canonical: sorted[i].canonical.clone()
+            value: sorted[i].value.clone()
+        })
+    }
+    out
+}
+
+priv fn signature_key_for_case(c: CaseOutcome, policy: str) -> str {
+    match compute_signature(c, policy) {
+        .Some(sig) => {
+            let kind_tag = match sig.first_diff_kind {
+                .Some(.Presence) => "presence"
+                .Some(.TypeMismatch) => "type"
+                .Some(.ValueMismatch) => "value"
+                .Some(.ArrayLength) => "length"
+                .None => "none"
+            }
+            "${sig.first_diff_path}|$kind_tag|${sig.partition_groups.len()}"
+        }
+        .None => "unsignatured"
+    }
+}
+
+priv fn build_question_inbox(res: ComparisonResult, source: str) -> QuestionInbox {
+    let rs = RuleScope {
+        scope: res.scope.clone()
+        domain: res.domain.clone()
+        policy: res.policy.clone()
+    }
+    let questions: Vec<DecisionQuestion> = []
+    let groups: Vec<QuestionGroup> = []
+
+    for c in res.cases {
+        if c.category != .NeedsDecision {
+            continue
+        }
+        let cid = compute_case_identity(rs, c.input)
+        let merged = for i in 0..questions.len() {
+            if case_identity_matches(questions[i].identity, cid) {
+                questions[i].case_refs.push(c.case_id.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if merged {
+            continue
+        }
+
+        let qid = "q_${questions.len() + 1}"
+        let sig_key = signature_key_for_case(c, res.policy)
+        let opts = sort_partitions_neutral(c.partitions)
+        let refs: Vec<str> = [c.case_id.clone()]
+
+        questions.push(DecisionQuestion {
+            question_id: qid.clone()
+            identity: move cid
+            source: source.clone()
+            input: c.input.clone()
+            options: move opts
+            case_refs: move refs
+            signature_key: sig_key.clone()
+        })
+
+        let placed_group = for g in 0..groups.len() {
+            if groups[g].signature_key == sig_key {
+                groups[g].question_ids.push(qid.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !placed_group {
+            groups.push(QuestionGroup {
+                signature_key: move sig_key
+                question_ids: [move qid]
+            })
+        }
+    }
+
+    QuestionInbox {
+        questions: move questions
+        groups: move groups
+    }
+}
+
+priv fn render_question_private_view(q: DecisionQuestion) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Question ${q.question_id} · scope=${q.identity.rule_scope.scope} · domain=${q.identity.rule_scope.domain} · policy=${q.identity.rule_scope.policy} · source=${q.source}\n")
+    out.push_str("  cases (${q.case_refs.len()}): ${q.case_refs[0]}\n")
+    out.push_str("  input: ${q.identity.input_canonical}\n")
+    out.push_str("  observed distinct outputs (neutral order):\n")
+    for opt in q.options {
+        out.push_str("    ${opt.number}) ${opt.canonical}\n")
+    }
+    out.to_str() ?? ""
+}

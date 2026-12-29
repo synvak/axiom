@@ -3,6 +3,10 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.5] - 2026-12-29
+### Added
+- Neutral question inbox (`domain/inbox.blood`) collapsing identical inputs into single questions with all case references (`E029`), sorting distinct outputs without subject/model names, and grouping by signature strictly for navigation without collective approval (`E030`).
+
 ## [0.1.4] - 2026-12-29
 ### Added
 - Composite case identity (`domain/identity.blood`) over `(scope, domain, policy, canonical_json(input))` with length-delimited FNV-1a indexing and byte-for-byte collision verification, isolating rules across `inventario`, `descuentos`, and policies (`E027`, `E028`).
