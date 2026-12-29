@@ -20,6 +20,7 @@ pub enum ShrinkDegree {
 pub struct ShrinkResult {
     pub original: Value
     pub reduced: Value
+    pub reduced_outcome: Option<CaseOutcome>
     pub signature: CounterexampleSignature
     pub steps_tried: u64
     pub accepted_steps: u64
@@ -124,6 +125,7 @@ priv fn shrink_case_events(
     eval_fn: (Value) -> CaseOutcome,
 ) -> ShrinkResult {
     let current = original.clone()
+    let last_accepted_outcome: Option<CaseOutcome> = .None
     let steps_tried: u64 = 0
     let accepted_steps: u64 = 0
     let rejected_steps: u64 = 0
@@ -151,6 +153,7 @@ priv fn shrink_case_events(
             let sig = compute_signature(out, target_sig.policy)
             if sig == .Some(target_sig.clone()) {
                 current = move cand
+                last_accepted_outcome = .Some(move out)
                 accepted_steps += 1
                 improved = true
                 break
@@ -174,6 +177,7 @@ priv fn shrink_case_events(
     ShrinkResult {
         original: original.clone()
         reduced: move current
+        reduced_outcome: move last_accepted_outcome
         signature: target_sig.clone()
         steps_tried
         accepted_steps

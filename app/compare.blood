@@ -1,5 +1,17 @@
 namespace axiom
 
+@derive(Eq)
+pub struct LiveObservedCase {
+    pub recorded: RecordedCase
+    pub outcome: CaseOutcome
+}
+
+@derive(Eq)
+pub struct LiveCampaignOutput {
+    pub comparison: ComparisonResult
+    pub recording_json: str
+}
+
 priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError } {
     let root = try { parse_strict_json(raw)? } catch {
         ParseError { message, .. } => fail rec_err("invalid catalog JSON: $message")
@@ -40,13 +52,70 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
     }
 }
 
-priv fn observe_case_live(
+priv fn attempt_to_value(att: Attempt) -> Value {
+    match att {
+        .Val(v) => Value.Object([
+            ObjectEntry { key: "kind", value: Value.Str("value") }
+            ObjectEntry { key: "value", value: v.clone() }
+        ])
+        .Err(ek) => {
+            let tag = match ek {
+                .Timeout => "timeout"
+                .SpawnError => "spawn_error"
+                .Nonzero => "nonzero"
+                .Signal => "signal"
+                .OutputLimit => "output_limit"
+                .InvalidJson => "invalid_json"
+                .Cancelled => "cancelled"
+                .Missing => "missing"
+            }
+            Value.Object([ObjectEntry { key: "kind", value: Value.Str(tag) }])
+        }
+    }
+}
+
+priv fn serialize_recording_json(
+    scope: str,
+    domain: str,
+    policy: str,
+    subjects: [str],
+    cases: [RecordedCase],
+) -> str {
+    let subj_vals: Vec<Value> = [Value.Str(s.clone()) for s in subjects]
+    let case_vals: Vec<Value> = []
+    for c in cases {
+        let ser_vals: Vec<Value> = []
+        for ser in c.series {
+            let att_vals: Vec<Value> = [attempt_to_value(a) for a in ser.attempts]
+            ser_vals.push(Value.Object([
+                ObjectEntry { key: "subject", value: Value.Str(ser.subject.clone()) }
+                ObjectEntry { key: "attempts", value: Value.Array(move att_vals) }
+            ]))
+        }
+        case_vals.push(Value.Object([
+            ObjectEntry { key: "id", value: Value.Str(c.id.clone()) }
+            ObjectEntry { key: "input", value: c.input.clone() }
+            ObjectEntry { key: "series", value: Value.Array(move ser_vals) }
+        ]))
+    }
+    let root = Value.Object([
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_RECORDING) }
+        ObjectEntry { key: "scope", value: Value.Str(scope.clone()) }
+        ObjectEntry { key: "domain", value: Value.Str(domain.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(policy.clone()) }
+        ObjectEntry { key: "subjects", value: Value.Array(move subj_vals) }
+        ObjectEntry { key: "cases", value: Value.Array(move case_vals) }
+    ])
+    canonical_json(root)
+}
+
+priv fn observe_case_live_recorded(
     cat: TrustedCatalog,
     subject_ids: [str],
     case_id: str,
     input: Value,
     mut budget: Budget,
-) -> CaseOutcome needs { std.sys.Process } {
+) -> LiveObservedCase needs { std.sys.Process } {
     let series: Vec<SubjectSeries> = []
     for sid in subject_ids {
         let attempts: Vec<Attempt> = []
@@ -60,7 +129,74 @@ priv fn observe_case_live(
         input: input.clone()
         series: move series
     }
-    evaluate_case(rc)
+    let outcome = evaluate_case(rc)
+    LiveObservedCase {
+        recorded: move rc
+        outcome: move outcome
+    }
+}
+
+priv fn observe_case_live(
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    case_id: str,
+    input: Value,
+    mut budget: Budget,
+) -> CaseOutcome needs { std.sys.Process } {
+    observe_case_live_recorded(cat, subject_ids, case_id, input, mut budget).outcome
+}
+
+priv fn run_live_campaign_with_evidence(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+) -> LiveCampaignOutput needs { std.sys.Process } {
+    let essential_cap = num_cases * subject_ids.len() * 3
+    let essential_budget = budget_new(essential_cap, 2000)
+    let shrink_budget = budget_new(36, 2000)
+    let outcomes: Vec<CaseOutcome> = []
+    let recorded_cases: Vec<RecordedCase> = []
+
+    for idx in 0..num_cases {
+        let cid = "case_$idx"
+        let input = generate_case_value(spec, seed, idx)
+        let obs = observe_case_live_recorded(cat, subject_ids, cid, input, mut essential_budget)
+        let outcome = obs.outcome
+        let rec_case = obs.recorded
+
+        if outcome.category == .NeedsDecision {
+            if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
+                let shrunk = shrink_case_events(spec, outcome.input, sig, 6) { cand =>
+                    observe_case_live(cat, subject_ids, cid, cand, mut shrink_budget)
+                }
+                if shrunk.accepted_steps > 0 {
+                    if shrunk.reduced_outcome is .Some(red_out) {
+                        // Use the REAL observed partitions/category for the reduced input (never stale original outputs!)
+                        outcome = CaseOutcome {
+                            case_id: outcome.case_id.clone()
+                            input: shrunk.reduced.clone()
+                            category: red_out.category
+                            partitions: red_out.partitions.clone()
+                            unstable_subjects: red_out.unstable_subjects.clone()
+                            error_subjects: red_out.error_subjects.clone()
+                            attempts_count: outcome.attempts_count
+                        }
+                    }
+                }
+            }
+        }
+        recorded_cases.push(move rec_case)
+        outcomes.push(move outcome)
+    }
+
+    let comparison = finalize_comparison("live", "ax-domain-1", PROFILE_VALUE, move outcomes, 0)
+    let recording_json = serialize_recording_json("live", "ax-domain-1", PROFILE_VALUE, subject_ids, recorded_cases)
+    LiveCampaignOutput {
+        comparison: move comparison
+        recording_json: move recording_json
+    }
 }
 
 priv fn run_live_campaign(
@@ -70,36 +206,5 @@ priv fn run_live_campaign(
     num_cases: u64,
     seed: u64,
 ) -> ComparisonResult needs { std.sys.Process } {
-    let essential_cap = num_cases * subject_ids.len() * 3
-    let essential_budget = budget_new(essential_cap, 2000)
-    let shrink_budget = budget_new(36, 2000)
-    let outcomes: Vec<CaseOutcome> = []
-
-    for idx in 0..num_cases {
-        let cid = "case_$idx"
-        let input = generate_case_value(spec, seed, idx)
-        let outcome = observe_case_live(cat, subject_ids, cid, input, mut essential_budget)
-
-        if outcome.category == .NeedsDecision {
-            if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
-                let shrunk = shrink_case_events(spec, outcome.input, sig, 6) { cand =>
-                    observe_case_live(cat, subject_ids, cid, cand, mut shrink_budget)
-                }
-                if shrunk.accepted_steps > 0 {
-                    outcome = CaseOutcome {
-                        case_id: outcome.case_id.clone()
-                        input: shrunk.reduced
-                        category: outcome.category
-                        partitions: outcome.partitions.clone()
-                        unstable_subjects: outcome.unstable_subjects.clone()
-                        error_subjects: outcome.error_subjects.clone()
-                        attempts_count: outcome.attempts_count
-                    }
-                }
-            }
-        }
-        outcomes.push(move outcome)
-    }
-
-    finalize_comparison("live", "ax-domain-1", PROFILE_VALUE, move outcomes, 0)
+    run_live_campaign_with_evidence(spec, cat, subject_ids, num_cases, seed).comparison
 }

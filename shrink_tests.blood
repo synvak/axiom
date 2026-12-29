@@ -74,3 +74,36 @@ test "e017_and_e018_shrink_removes_noop_event_and_keeps_duplicate_charges" {
     assert res.rejected_steps >= 2
     assert res.degree == .OneMinimal
 }
+
+test "regression_shrink_updates_observed_partitions_to_match_reduced_input" {
+    // Reproduces the exact bug where dropping a non-zero event changed the stock values
+    // Original: initial=10, events=[{99, qty=6}, {42, qty=5}, {42, qty=5}] -> dedup=-1, apply_all=-6
+    // Reduced:  initial=10, events=[{42, qty=5}, {42, qty=5}]              -> dedup=5,  apply_all=0
+    let schema_json = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"initial_stock\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":10},\"events\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"order_id\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"quantity\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}},\"required\":[\"order_id\",\"quantity\"]},\"minItems\":1,\"maxItems\":4}},\"required\":[\"initial_stock\",\"events\"]}"
+    let spec = parse_domain_spec(schema_json)?
+
+    let original = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":99,\"quantity\":6},{\"order_id\":42,\"quantity\":5},{\"order_id\":42,\"quantity\":5}]}")?
+    let orig_out = eval_inventory_in_memory(original)
+    let .Some(sig) = compute_signature(orig_out, PROFILE_VALUE) else {
+        assert false
+        return ()
+    }
+
+    let res = shrink_case_events(spec, original, sig, 20) { v => eval_inventory_in_memory(v) }
+    assert res.accepted_steps == 1
+    let .Some(red_out) = res.reduced_outcome else {
+        assert false
+        return ()
+    }
+
+    // Must report the REAL outputs for the reduced input (5 and 0), NEVER the stale original (-1 and -6)
+    let saw_5 = false
+    let saw_0 = false
+    for p in red_out.partitions {
+        if p.canonical == "{\"stock\":5}" { saw_5 = true }
+        if p.canonical == "{\"stock\":0}" { saw_0 = true }
+        assert p.canonical != "{\"stock\":-1}"
+        assert p.canonical != "{\"stock\":-6}"
+    }
+    assert saw_5 && saw_0
+}

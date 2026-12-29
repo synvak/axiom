@@ -1,8 +1,7 @@
 namespace axiom
 
-priv fn render_report_json(res: ComparisonResult, source: str) -> str {
+priv fn render_report_json(res: ComparisonResult, source: str, evidence_id: str) -> str {
     let run_id = "run_${res.scope}"
-    let ev_id = "ev_${res.scope}"
 
     let counts_entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "planned", value: Value.Int(res.counts.planned.to_i64()) }
@@ -22,7 +21,7 @@ priv fn render_report_json(res: ComparisonResult, source: str) -> str {
         ObjectEntry { key: "counts", value: Value.Object(move counts_entries) }
         ObjectEntry { key: "exit", value: Value.Int(res.exit_code.to_i64()) }
         ObjectEntry { key: "status", value: Value.Str(res.status.clone()) }
-        ObjectEntry { key: "evidence_id", value: Value.Str(move ev_id) }
+        ObjectEntry { key: "evidence_id", value: Value.Str(evidence_id.clone()) }
         ObjectEntry { key: "attempts", value: Value.Int(res.attempts.to_i64()) }
     ]
 

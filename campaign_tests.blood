@@ -79,5 +79,36 @@ test "e020_live_inventory_campaign_finds_7_vs_4_and_witness" {
         ])
         assert eq.exit_code == 0
         assert eq.stdout.contains("\"status\":\"observed_ok\"")
+        assert eq.stdout.contains("\"evidence_id\":\"none\"")
+    }
+}
+
+test "regression_live_compare_with_store_persists_real_evidence_replayable_without_processes" {
+    provide { std.sys.Host } {
+        std.sys.write_text(
+            "target/e020_store_catalog.json",
+            "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        let store_dir = "target/test_compare_store"
+        let out = dispatch_cli([
+            "compare",
+            "--old", "old_inv",
+            "--new", "new_inv",
+            "--schema", "tests/fixtures/input.json",
+            "--catalog", "target/e020_store_catalog.json",
+            "--cases", "2",
+            "--seed", "42",
+            "--store", store_dir.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == 1
+        assert out.stdout.contains("\"evidence_id\":\"ev_live_s42_n2\"")
+
+        // Replay the persisted evidence_id directly from the private store without spawning any process!
+        let rep = replay_from_store(store_dir, "ev_live_s42_n2")?
+        assert rep.processes_spawned == 0
+        assert rep.comparison.exit_code == EXIT_NEEDS_DECISION
+        assert rep.comparison.counts.planned == 2
+        assert rep.comparison.counts.needs_decision == 1
     }
 }

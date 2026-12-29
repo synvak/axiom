@@ -45,6 +45,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let cases_opt: Option<u64> = .None
     let seed_opt: Option<u64> = .None
     let format_opt: Option<str> = .None
+    let store_opt: Option<str> = .None
 
     let i: u64 = 1
     while i < args.len() {
@@ -107,6 +108,11 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             }
             format_opt = .Some(fv.clone())
             i += 2
+        } else if flag == "--store" {
+            if store_opt.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_opt = .Some(args[i + 1].clone())
+            i += 2
         } else if flag.starts_with("-") {
             return rejected("unknown option '$flag'")
         } else {
@@ -128,7 +134,24 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             RecordingError { message } => return rejected("invalid recording: $message")
         }
         let res = evaluate_recording(rec)
-        let out_str = if fmt == "json" { render_report_json(res, "imported") } else { render_report_text(res) }
+        let ev_id = if store_opt is .Some(sdir) {
+            let id = "ev_${res.scope}"
+            try {
+                store_put_evidence(sdir, id, raw)?
+            } catch {
+                StoreError { message, .. } => {
+                    return CliOutcome {
+                        exit_code: EXIT_INTERNAL
+                        stdout: ""
+                        stderr: "axiom: internal_error: failed to persist evidence: $message"
+                    }
+                }
+            }
+            id
+        } else {
+            "none"
+        }
+        let out_str = if fmt == "json" { render_report_json(res, "imported", ev_id) } else { render_report_text(res) }
         return CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
     }
 
@@ -173,9 +196,26 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
 
     let num_cases = cases_opt ?? 100
     let seed = seed_opt ?? 42
-    let res = run_live_campaign(spec, cat, [old_id, new_id], num_cases, seed)
-    let out_str = if fmt == "json" { render_report_json(res, "trusted_run") } else { render_report_text(res) }
-    CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
+    let live = run_live_campaign_with_evidence(spec, cat, [old_id, new_id], num_cases, seed)
+    let ev_id = if store_opt is .Some(sdir) {
+        let id = "ev_live_s${seed}_n${num_cases}"
+        try {
+            store_put_evidence(sdir, id, live.recording_json)?
+        } catch {
+            StoreError { message, .. } => {
+                return CliOutcome {
+                    exit_code: EXIT_INTERNAL
+                    stdout: ""
+                    stderr: "axiom: internal_error: failed to persist evidence: $message"
+                }
+            }
+        }
+        id
+    } else {
+        "none"
+    }
+    let out_str = if fmt == "json" { render_report_json(live.comparison, "trusted_run", ev_id) } else { render_report_text(live.comparison) }
+    CliOutcome { exit_code: live.comparison.exit_code, stdout: move out_str, stderr: "" }
 }
 
 priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs } {
@@ -231,7 +271,7 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         let rep = try { replay_from_raw("replay_file", raw)? } catch {
             RecordingError { message } => return rejected("invalid recording: $message")
         }
-        let out_str = if fmt == "json" { render_report_json(rep.comparison, "imported") } else { render_replay_text(rep) }
+        let out_str = if fmt == "json" { render_report_json(rep.comparison, "imported", rep.run_id) } else { render_replay_text(rep) }
         return CliOutcome { exit_code: rep.comparison.exit_code, stdout: move out_str, stderr: "" }
     }
 
@@ -245,7 +285,7 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         StoreError { message, .. } => return rejected("store error: $message")
         RecordingError { message } => return rejected("invalid stored recording: $message")
     }
-    let out_str = if fmt == "json" { render_report_json(rep.comparison, "imported") } else { render_replay_text(rep) }
+    let out_str = if fmt == "json" { render_report_json(rep.comparison, "imported", rep.run_id) } else { render_replay_text(rep) }
     CliOutcome { exit_code: rep.comparison.exit_code, stdout: move out_str, stderr: "" }
 }
 
