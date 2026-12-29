@@ -1,8 +1,8 @@
 {
   "format": "progress/1",
-  "active": "0.0.8",
+  "active": "0.0.9",
   "status": "active",
-  "last_verified": "0.0.7",
+  "last_verified": "0.0.8",
   "revision": "pending-commit",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
@@ -12,11 +12,12 @@
     "0.0.4: E007, E008 verified",
     "0.0.5: E009, E010 verified (7 vs 4)",
     "0.0.6: E011, E012 verified (report/1 schema valid)",
-    "0.0.7: blood check, blood lint (0 findings), blood test (15/15), E013 & E014 verified, 0 orphans"
+    "0.0.7: E013, E014 verified (0 orphans)",
+    "0.0.8: blood check, blood lint (0 findings), blood test (18/18), E015 & E016 verified"
   ],
   "open_questions": [],
   "external_gates": [
     "Publicación externa y git push requieren autorización explícita del usuario"
   ],
-  "next_action": "Implementar 0.0.8 · Primer dominio y estabilidad (ax-domain-1, generador reproducible semillado, 3 intentos por sujeto y caso, E015, E016)."
+  "next_action": "Implementar 0.0.9 · Primera reducción (firma de contraejemplo, descenso acotado preservando validez y firma, original intacto, E017, E018)."
 }

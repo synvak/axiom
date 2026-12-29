@@ -7,7 +7,7 @@ pub const EXIT_INCONCLUSIVE: u8 = 3
 pub const EXIT_REJECTED: u8 = 4
 pub const EXIT_INTERNAL: u8 = 70
 
-pub const AXIOM_VERSION: str = "0.0.7"
+pub const AXIOM_VERSION: str = "0.0.8"
 pub const PROFILE_VALUE: str = "strict-int-v1"
 pub const PROFILE_CANON: str = "ax-json-1"
 pub const PROFILE_DOMAIN: str = "ax-domain-1"

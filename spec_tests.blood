@@ -1,0 +1,54 @@
+namespace axiom
+
+test "e015_unstable_subject_7_7_4_is_inconclusive" {
+    let s1 = SubjectSeries {
+        subject: "stable_a"
+        attempts: [
+            Attempt.Val(parse_strict_json("{\"stock\":7}")?)
+            Attempt.Val(parse_strict_json("{\"stock\":7}")?)
+            Attempt.Val(parse_strict_json("{\"stock\":7}")?)
+        ]
+    }
+    let s2 = SubjectSeries {
+        subject: "flaky_b"
+        attempts: [
+            Attempt.Val(parse_strict_json("{\"stock\":7}")?)
+            Attempt.Val(parse_strict_json("{\"stock\":7}")?)
+            Attempt.Val(parse_strict_json("{\"stock\":4}")?)
+        ]
+    }
+    let c = RecordedCase {
+        id: "flaky_case"
+        input: parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        series: [move s1, move s2]
+    }
+    let out = evaluate_case(c)
+    assert out.category == .Inconclusive
+    assert out.unstable_subjects == ["flaky_b"]
+}
+
+test "e016_array_min_greater_than_max_rejected" {
+    let bad_schema = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1},\"minItems\":3,\"maxItems\":1}"
+    let res = try parse_domain_spec(bad_schema)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("minItems")
+    }
+
+    // Remote $ref rejected
+    let ref_schema = "{\"$$ref\":\"https://example.com/s.json\"}"
+    assert (try parse_domain_spec(ref_schema)).is_err()
+}
+
+test "domain_inventory_schema_reproducible_generation" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/input.json")?
+        let spec = parse_domain_spec(raw)?
+        let v0a = generate_case_value(spec, 42, 0)
+        let v0b = generate_case_value(spec, 42, 0)
+        let v1 = generate_case_value(spec, 42, 1)
+        assert canonical_json(v0a) == canonical_json(v0b)
+        assert validate_against_domain(spec, v0a)
+        assert validate_against_domain(spec, v1)
+    }
+}

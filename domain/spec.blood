@@ -1,0 +1,357 @@
+namespace axiom
+
+@derive(Eq)
+pub struct PropSpec {
+    pub name: str
+    pub spec: DomainSpec
+}
+
+@derive(Eq)
+pub enum DomainSpec {
+    Null
+    Bool
+    Int { min: i64, max: i64 }
+    StrEnum { values: Vec<str> }
+    Array { item: Box<DomainSpec>, min_items: u64, max_items: u64 }
+    Object { props: Vec<PropSpec> }
+}
+
+@derive(Eq, Show)
+pub struct DomainError {
+    pub path: str
+    pub message: str
+}
+
+priv fn dom_err(path: str, message: str) -> DomainError {
+    DomainError { path: path.clone(), message: message.clone() }
+}
+
+priv fn check_domain_keys(entries: [ObjectEntry], allowed: [str], is_root: bool, path: str) fails { DomainError } {
+    for e in entries {
+        if is_root && e.key == "$$schema" {
+            continue
+        }
+        let ok = false
+        for a in allowed {
+            if e.key == a {
+                ok = true
+            }
+        }
+        if !ok {
+            let k = e.key
+            fail dom_err(path, "unsupported keyword '$k' in ax-domain-1")
+        }
+    }
+}
+
+priv fn expect_dom_int(entries: [ObjectEntry], key: str, path: str) -> i64 fails { DomainError } {
+    let .Some(v) = obj_field(entries, key) else {
+        fail dom_err(path, "missing required keyword '$key'")
+    }
+    match v {
+        .Int(n) => n
+        _ => fail dom_err(path, "keyword '$key' must be an integer")
+    }
+}
+
+priv fn parse_spec_node(v: Value, path: str, is_root: bool, depth: u64) -> DomainSpec fails { DomainError } {
+    if depth > MAX_JSON_DEPTH {
+        fail dom_err(path, "schema nesting exceeds maximum depth 32")
+    }
+    match v {
+        .Object(entries) => {
+            if is_root {
+                if obj_field(entries, "$$schema") is .Some(sv) {
+                    match sv {
+                        .Str(s) => {
+                            if s != "https://json-schema.org/draft/2020-12/schema" {
+                                fail dom_err(path, "unsupported $$schema dialect '$s'")
+                            }
+                        }
+                        _ => fail dom_err(path, "$$schema must be a string")
+                    }
+                }
+            }
+            let .Some(type_v) = obj_field(entries, "type") else {
+                fail dom_err(path, "missing required keyword 'type'")
+            }
+            let tname = match type_v {
+                .Str(s) => s
+                _ => fail dom_err(path, "'type' must be a simple string")
+            }
+
+            if tname == "null" {
+                check_domain_keys(entries, ["title", "description", "type"], is_root, path)?
+                return DomainSpec.Null
+            }
+            if tname == "boolean" {
+                check_domain_keys(entries, ["title", "description", "type"], is_root, path)?
+                return DomainSpec.Bool
+            }
+            if tname == "integer" {
+                check_domain_keys(entries, ["title", "description", "type", "minimum", "maximum"], is_root, path)?
+                let mn = expect_dom_int(entries, "minimum", path)?
+                let mx = expect_dom_int(entries, "maximum", path)?
+                if mn > mx {
+                    fail dom_err(path, "integer minimum ($mn) exceeds maximum ($mx)")
+                }
+                return DomainSpec.Int { min: mn, max: mx }
+            }
+            if tname == "string" {
+                check_domain_keys(entries, ["title", "description", "type", "enum"], is_root, path)?
+                let .Some(ev) = obj_field(entries, "enum") else {
+                    fail dom_err(path, "string domain requires finite 'enum'")
+                }
+                let vals: Vec<str> = []
+                let seen: Set<str> = Set.new()
+                match ev {
+                    .Array(items) => {
+                        if items.len() == 0 {
+                            fail dom_err(path, "string 'enum' must be non-empty")
+                        }
+                        for it in items {
+                            match it {
+                                .Str(s) => {
+                                    if !seen.insert(s.clone()) {
+                                        fail dom_err(path, "duplicate value '$s' in string enum")
+                                    }
+                                    vals.push(s.clone())
+                                }
+                                _ => fail dom_err(path, "string enum entries must be strings")
+                            }
+                        }
+                    }
+                    _ => fail dom_err(path, "'enum' must be an array")
+                }
+                return DomainSpec.StrEnum { values: move vals }
+            }
+            if tname == "array" {
+                check_domain_keys(entries, ["title", "description", "type", "items", "minItems", "maxItems"], is_root, path)?
+                let mn = expect_dom_int(entries, "minItems", path)?
+                let mx = expect_dom_int(entries, "maxItems", path)?
+                if mn < 0 || mx < 0 || mx > 64 {
+                    fail dom_err(path, "array minItems/maxItems must be within 0..64")
+                }
+                if mn > mx {
+                    fail dom_err(path, "array minItems ($mn) exceeds maxItems ($mx)")
+                }
+                let .Some(item_v) = obj_field(entries, "items") else {
+                    fail dom_err(path, "array domain requires 'items'")
+                }
+                let item_spec = parse_spec_node(item_v, join_pointer(path, "items"), false, depth + 1)?
+                return DomainSpec.Array {
+                    item: Box.new(move item_spec)
+                    min_items: mn.to_u64()
+                    max_items: mx.to_u64()
+                }
+            }
+            if tname == "object" {
+                check_domain_keys(entries, ["title", "description", "type", "properties", "required", "additionalProperties"], is_root, path)?
+                let .Some(ap_v) = obj_field(entries, "additionalProperties") else {
+                    fail dom_err(path, "object domain requires additionalProperties=false")
+                }
+                match ap_v {
+                    .Bool(b) => {
+                        if b {
+                            fail dom_err(path, "object domain requires additionalProperties=false")
+                        }
+                    }
+                    _ => fail dom_err(path, "additionalProperties must be false")
+                }
+                let .Some(props_v) = obj_field(entries, "properties") else {
+                    fail dom_err(path, "object domain requires 'properties'")
+                }
+                let .Some(req_v) = obj_field(entries, "required") else {
+                    fail dom_err(path, "object domain requires 'required'")
+                }
+                let req_set: Set<str> = Set.new()
+                match req_v {
+                    .Array(ritems) => {
+                        for ri in ritems {
+                            match ri {
+                                .Str(rs) => {
+                                    if !req_set.insert(rs.clone()) {
+                                        fail dom_err(path, "duplicate entry '$rs' in required")
+                                    }
+                                }
+                                _ => fail dom_err(path, "'required' entries must be strings")
+                            }
+                        }
+                    }
+                    _ => fail dom_err(path, "'required' must be an array")
+                }
+                let props: Vec<PropSpec> = []
+                match props_v {
+                    .Object(pentries) => {
+                        let sorted = sorted_entries(pentries)
+                        if sorted.len() != req_set.len() {
+                            fail dom_err(path, "all object properties must be listed in 'required' in ax-domain-1")
+                        }
+                        for pe in sorted {
+                            if !req_set.contains(pe.key) {
+                                let k = pe.key
+                                fail dom_err(path, "property '$k' is missing from 'required'")
+                            }
+                            let pspec = parse_spec_node(pe.value, join_pointer(path, pe.key), false, depth + 1)?
+                            props.push(PropSpec { name: pe.key.clone(), spec: move pspec })
+                        }
+                    }
+                    _ => fail dom_err(path, "'properties' must be an object")
+                }
+                return DomainSpec.Object { props: move props }
+            }
+
+            fail dom_err(path, "unsupported type '$tname'")
+        }
+        _ => fail dom_err(path, "domain schema node must be a JSON object")
+    }
+}
+
+priv fn parse_domain_spec(raw: str) -> DomainSpec fails { DomainError } {
+    let v = try { parse_strict_json(raw)? } catch {
+        ParseError { message, .. } => fail dom_err("", "invalid JSON schema: $message")
+    }
+    parse_spec_node(v, "", true, 0)?
+}
+
+@derive(Copy)
+priv struct SplitMix {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn splitmix_next(mut rng: SplitMix) -> u64 {
+    rng.state = rng.state + 11400714819323198485u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+priv fn splitmix_seed(seed: u64, index: u64) -> SplitMix {
+    let mixed = seed ^ ((index + 1u64) * 11400714819323198485u64)
+    let rng = SplitMix { state: mixed }
+    let _ = splitmix_next(mut rng)
+    rng
+}
+
+priv fn gen_node(spec: DomainSpec, mut rng: SplitMix, bias: u64) -> Value {
+    match spec {
+        .Null => Value.Null
+        .Bool => {
+            if bias == 0 {
+                Value.Bool(false)
+            } else if bias == 1 {
+                Value.Bool(true)
+            } else {
+                Value.Bool((splitmix_next(mut rng) % 2u64) == 1u64)
+            }
+        }
+        .Int { min, max } => {
+            if min == max || bias == 0 {
+                return Value.Int(min)
+            }
+            if bias == 1 {
+                return Value.Int(max)
+            }
+            let span = (max - min).to_u64() + 1u64
+            let pick = splitmix_next(mut rng) % span
+            Value.Int(min + pick.to_i64())
+        }
+        .StrEnum { values } => {
+            if bias == 0 {
+                return Value.Str(values[0].clone())
+            }
+            if bias == 1 {
+                return Value.Str(values[values.len() - 1].clone())
+            }
+            let idx = splitmix_next(mut rng) % values.len()
+            Value.Str(values[idx].clone())
+        }
+        .Array { item, min_items, max_items } => {
+            let count = if bias == 0 {
+                min_items
+            } else if bias == 1 {
+                max_items
+            } else {
+                let span = (max_items - min_items) + 1u64
+                min_items + (splitmix_next(mut rng) % span)
+            }
+            let elems: Vec<Value> = []
+            for _ in 0..count {
+                elems.push(gen_node(item.view(), mut rng, 2))
+            }
+            Value.Array(move elems)
+        }
+        .Object { props } => {
+            let entries: Vec<ObjectEntry> = []
+            for p in props {
+                let val = gen_node(p.spec, mut rng, bias)
+                entries.push(ObjectEntry { key: p.name.clone(), value: move val })
+            }
+            Value.Object(move entries)
+        }
+    }
+}
+
+priv fn generate_case_value(spec: DomainSpec, seed: u64, index: u64) -> Value {
+    let rng = splitmix_seed(seed, index)
+    let bias = if index == 0 { 0u64 } else if index == 1 { 1u64 } else { 2u64 }
+    gen_node(spec, mut rng, bias)
+}
+
+priv fn validate_against_domain(spec: DomainSpec, v: Value) -> bool {
+    match spec {
+        .Null => v is .Null
+        .Bool => v is .Bool(_)
+        .Int { min, max } => {
+            match v {
+                .Int(n) => n >= min && n <= max
+                _ => false
+            }
+        }
+        .StrEnum { values } => {
+            match v {
+                .Str(s) => values.contains(s)
+                _ => false
+            }
+        }
+        .Array { item, min_items, max_items } => {
+            match v {
+                .Array(elems) => {
+                    if elems.len() < min_items || elems.len() > max_items {
+                        return false
+                    }
+                    for e in elems {
+                        if !validate_against_domain(item.view(), e) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .Object { props } => {
+            match v {
+                .Object(entries) => {
+                    let sorted = sorted_entries(entries)
+                    if sorted.len() != props.len() {
+                        return false
+                    }
+                    for i in 0..props.len() {
+                        if sorted[i].key != props[i].name {
+                            return false
+                        }
+                        if !validate_against_domain(props[i].spec, sorted[i].value) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}

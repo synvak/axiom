@@ -3,6 +3,11 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.0.8] - 2026-12-29
+### Added
+- `ax-domain-1` schema compiler and validator (`domain/spec.blood`) rejecting `$ref`, unknown keywords, and invalid ranges (`minItems > maxItems`, `minimum > maximum`, E016).
+- Deterministic seeded case generator (`SplitMix64` with boundary coverage) and 3-attempt empirical stability check rejecting `7, 7, 4` as `inconclusive` (E015).
+
 ## [0.0.7] - 2026-12-29
 ### Added
 - Supervised process runner (`adapters/runner.blood`) using Blood's linear `PipeChild` (`std.sys.spawn_stdin`), clean child environment, per-attempt timeout with process-group kill/reap, closed `TrustedCatalog` (ADR-011), and checked `Budget` (ADR-012).
