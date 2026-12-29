@@ -1,0 +1,155 @@
+namespace axiom
+
+pub const PROFILE_PROPOSAL: str = "proposal/1"
+
+@derive(Eq)
+pub struct Proposal {
+    pub proposal_id: str
+    pub rule_scope: RuleScope
+    pub base_head: str
+    pub case_id: str
+    pub input: Value
+    pub expected: Value
+    pub status: str
+}
+
+@derive(Eq)
+pub enum ResolveChoice {
+    OptionNumber(u64)
+    CustomJson(str)
+    Defer
+    NeedsContext
+    EmptyEof
+}
+
+@derive(Eq)
+pub enum ResolveOutcome {
+    Proposed(Proposal)
+    Deferred
+    ContextRequested
+    NoDecision { reason: str }
+}
+
+priv fn resolve_question_draft(
+    q: DecisionQuestion,
+    proposal_id: str,
+    base_head: str,
+    has_tty: bool,
+    choice: ResolveChoice,
+) -> ResolveOutcome {
+    if !has_tty {
+        return ResolveOutcome.NoDecision { reason: "interactive TTY required; no automatic decision" }
+    }
+    if !is_valid_id(proposal_id) {
+        return ResolveOutcome.NoDecision { reason: "invalid proposal_id" }
+    }
+    if !is_valid_id(base_head) {
+        return ResolveOutcome.NoDecision { reason: "invalid base_head" }
+    }
+    if q.case_refs.is_empty() {
+        return ResolveOutcome.NoDecision { reason: "question has no case references" }
+    }
+    let primary_case = q.case_refs[0].clone()
+
+    match choice {
+        .EmptyEof => ResolveOutcome.NoDecision { reason: "empty stdin / EOF; no decision taken" }
+        .Defer => ResolveOutcome.Deferred
+        .NeedsContext => ResolveOutcome.ContextRequested
+        .OptionNumber(num) => {
+            for opt in q.options {
+                if opt.number == num {
+                    return ResolveOutcome.Proposed(Proposal {
+                        proposal_id: proposal_id.clone()
+                        rule_scope: q.identity.rule_scope.clone()
+                        base_head: base_head.clone()
+                        case_id: move primary_case
+                        input: q.input.clone()
+                        expected: opt.value.clone()
+                        status: "proposed"
+                    })
+                }
+            }
+            ResolveOutcome.NoDecision { reason: "option number out of range" }
+        }
+        .CustomJson(raw_expected) => {
+            let parsed = try { parse_strict_json(raw_expected)? } catch {
+                ParseError { message, .. } => {
+                    return ResolveOutcome.NoDecision { reason: "invalid strict-int-v1 custom value: $message" }
+                }
+            }
+            ResolveOutcome.Proposed(Proposal {
+                proposal_id: proposal_id.clone()
+                rule_scope: q.identity.rule_scope.clone()
+                base_head: base_head.clone()
+                case_id: move primary_case
+                input: q.input.clone()
+                expected: move parsed
+                status: "proposed"
+            })
+        }
+    }
+}
+
+priv fn render_proposal_json(p: Proposal) -> str {
+    let entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_PROPOSAL) }
+        ObjectEntry { key: "proposal_id", value: Value.Str(p.proposal_id.clone()) }
+        ObjectEntry { key: "scope", value: Value.Str(p.rule_scope.scope.clone()) }
+        ObjectEntry { key: "domain", value: Value.Str(p.rule_scope.domain.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(p.rule_scope.policy.clone()) }
+        ObjectEntry { key: "base_head", value: Value.Str(p.base_head.clone()) }
+        ObjectEntry { key: "case_id", value: Value.Str(p.case_id.clone()) }
+        ObjectEntry { key: "input", value: p.input.clone() }
+        ObjectEntry { key: "expected", value: p.expected.clone() }
+        ObjectEntry { key: "status", value: Value.Str("proposed") }
+    ]
+    canonical_json(Value.Object(move entries))
+}
+
+priv fn parse_proposal(raw: str) -> Proposal fails { RecordingError } {
+    let root = try { parse_strict_json(raw)? } catch {
+        ParseError { message, .. } => fail rec_err("invalid proposal JSON: $message")
+    }
+    match root {
+        .Object(entries) => {
+            check_allowed_keys(
+                entries,
+                ["format", "proposal_id", "scope", "domain", "policy", "base_head", "case_id", "input", "expected", "status"],
+                "proposal",
+            )?
+            let fmt = expect_str_field(entries, "format")?
+            if fmt != PROFILE_PROPOSAL {
+                fail rec_err("unsupported proposal format '$fmt'")
+            }
+            let proposal_id = expect_id_field(entries, "proposal_id")?
+            let scope = expect_id_field(entries, "scope")?
+            let domain = expect_id_field(entries, "domain")?
+            let policy = expect_str_field(entries, "policy")?
+            if policy != PROFILE_VALUE {
+                fail rec_err("unsupported proposal policy '$policy'")
+            }
+            let base_head = expect_id_field(entries, "base_head")?
+            let case_id = expect_id_field(entries, "case_id")?
+            let .Some(input) = obj_field(entries, "input") else {
+                fail rec_err("proposal missing 'input'")
+            }
+            let .Some(expected) = obj_field(entries, "expected") else {
+                fail rec_err("proposal missing 'expected'")
+            }
+            let status = expect_str_field(entries, "status")?
+            if status != "proposed" {
+                fail rec_err("proposal status must be 'proposed', got '$status'")
+            }
+            Proposal {
+                proposal_id: move proposal_id
+                rule_scope: RuleScope { scope: move scope, domain: move domain, policy: move policy }
+                base_head: move base_head
+                case_id: move case_id
+                input: move input
+                expected: move expected
+                status: move status
+            }
+        }
+        _ => fail rec_err("proposal root must be a JSON object")
+    }
+}

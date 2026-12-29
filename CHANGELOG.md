@@ -3,6 +3,10 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.6] - 2026-12-29
+### Added
+- Draft resolution and `proposal/1` codec (`domain/proposal.blood`) supporting observed options, custom `strict-int-v1` values (`E032`), deferral, context requests, and strict refusal on missing TTY or EOF (`E031`) without activating any rule.
+
 ## [0.1.5] - 2026-12-29
 ### Added
 - Neutral question inbox (`domain/inbox.blood`) collapsing identical inputs into single questions with all case references (`E029`), sorting distinct outputs without subject/model names, and grouping by signature strictly for navigation without collective approval (`E030`).
