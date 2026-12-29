@@ -10,8 +10,7 @@ pub struct RuleScope {
 @derive(Eq)
 pub struct ExpectationRule {
     pub rule_id: str
-    pub rule_scope: RuleScope
-    pub input_canonical: str
+    pub identity: CaseIdentity
     pub expected_canonical: str
     pub expected_value: Value
 }
@@ -58,8 +57,7 @@ priv fn expectation_rule_new(
 ) -> ExpectationRule {
     ExpectationRule {
         rule_id: rule_id.clone()
-        rule_scope: rule_scope.clone()
-        input_canonical: canonical_json(input)
+        identity: compute_case_identity(rule_scope, input)
         expected_canonical: canonical_json(expected)
         expected_value: expected.clone()
     }
@@ -67,11 +65,10 @@ priv fn expectation_rule_new(
 
 priv fn lookup_expectation(
     table: ExpectationTable,
-    rule_scope: RuleScope,
-    input_canonical: str,
+    target: CaseIdentity,
 ) -> Option<ExpectationRule> {
     for r in table.rules {
-        if r.rule_scope == rule_scope && r.input_canonical == input_canonical {
+        if case_identity_matches(r.identity, target) {
             return .Some(r.clone())
         }
     }
@@ -84,8 +81,8 @@ priv fn evaluate_case_with_expectations(
     table: ExpectationTable,
 ) -> EvaluatedCase {
     let base = evaluate_case(c)
-    let input_canon = canonical_json(base.input)
-    let .Some(rule) = lookup_expectation(table, rule_scope, input_canon) else {
+    let target_id = compute_case_identity(rule_scope, base.input)
+    let .Some(rule) = lookup_expectation(table, target_id) else {
         return EvaluatedCase {
             outcome: move base
             applied_rule_id: .None

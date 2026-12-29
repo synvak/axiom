@@ -3,6 +3,10 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.4] - 2026-12-29
+### Added
+- Composite case identity (`domain/identity.blood`) over `(scope, domain, policy, canonical_json(input))` with length-delimited FNV-1a indexing and byte-for-byte collision verification, isolating rules across `inventario`, `descuentos`, and policies (`E027`, `E028`).
+
 ## [0.1.3] - 2026-12-29
 ### Added
 - Post-partition exact expectation evaluator (`domain/expectation.blood`) with `RuleScope`, `ExpectationTable`, and per-subject verdicts (`Matched`, `Violated`, `Unstable`, `Errored`), detecting unanimous wrong agreement as `exit 2` (`E025`) while strictly isolating distinct inputs (`E026`).

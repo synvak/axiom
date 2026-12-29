@@ -1,0 +1,47 @@
+namespace axiom
+
+@derive(Eq, Show)
+pub struct CaseIdentity {
+    pub rule_scope: RuleScope
+    pub input_canonical: str
+    pub index_hash: u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_feed_bytes(mut h: u64, s: str) -> u64 {
+    let n = s.len()
+    // Mix length delimiter first so ("ab", "c") != ("a", "bc")
+    h = (h ^ n) * 1099511628211u64
+    for i in 0..n {
+        let b = s.byte(i).to_u64()
+        h = (h ^ b) * 1099511628211u64
+    }
+    h
+}
+
+priv fn compute_identity_hash(rs: RuleScope, input_canonical: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv1a_feed_bytes(mut h, rs.scope)
+    h = fnv1a_feed_bytes(mut h, rs.domain)
+    h = fnv1a_feed_bytes(mut h, rs.policy)
+    h = fnv1a_feed_bytes(mut h, input_canonical)
+    h
+}
+
+priv fn compute_case_identity(rule_scope: RuleScope, input: Value) -> CaseIdentity {
+    let canon = canonical_json(input)
+    let hash = compute_identity_hash(rule_scope, canon)
+    CaseIdentity {
+        rule_scope: rule_scope.clone()
+        input_canonical: move canon
+        index_hash: hash
+    }
+}
+
+priv fn case_identity_matches(a: CaseIdentity, b: CaseIdentity) -> bool {
+    // Fast index pre-check followed by exact byte-for-byte verification against collisions
+    if a.index_hash != b.index_hash {
+        return false
+    }
+    a.rule_scope == b.rule_scope && a.input_canonical == b.input_canonical
+}

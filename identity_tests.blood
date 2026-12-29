@@ -1,0 +1,68 @@
+namespace axiom
+
+test "e027_permuted_object_keys_yield_same_identity_while_array_order_differs" {
+    let rs = RuleScope { scope: "descuentos", domain: "cents-1", policy: PROFILE_VALUE }
+    let v1 = parse_strict_json("{\"percent\":10,\"cents\":[5,6]}")?
+    let v2 = parse_strict_json("{\"cents\":[5,6],\"percent\":10}")?
+    let v3 = parse_strict_json("{\"cents\":[6,5],\"percent\":10}")?
+
+    let id1 = compute_case_identity(rs, v1)
+    let id2 = compute_case_identity(rs, v2)
+    let id3 = compute_case_identity(rs, v3)
+
+    assert id1.index_hash == id2.index_hash
+    assert id1.input_canonical == id2.input_canonical
+    assert case_identity_matches(id1, id2)
+
+    // ADR-006: array order changes identity
+    assert !case_identity_matches(id1, id3)
+}
+
+test "e028_different_profile_or_scope_with_same_input_never_matches" {
+    let same_input = parse_strict_json("{\"amount\":10}")?
+    let rs_inv = RuleScope { scope: "inventario", domain: "inventory-1", policy: PROFILE_VALUE }
+    let rs_desc = RuleScope { scope: "descuentos", domain: "cents-1", policy: PROFILE_VALUE }
+    let rs_other_policy = RuleScope { scope: "inventario", domain: "inventory-1", policy: "strict-int-v2" }
+
+    let id_inv = compute_case_identity(rs_inv, same_input)
+    let id_desc = compute_case_identity(rs_desc, same_input)
+    let id_pol = compute_case_identity(rs_other_policy, same_input)
+
+    assert !case_identity_matches(id_inv, id_desc)
+    assert !case_identity_matches(id_inv, id_pol)
+
+    // Simulated index hash collision: byte comparison must still reject mismatch!
+    let forged_collision = CaseIdentity {
+        rule_scope: rs_desc.clone()
+        input_canonical: id_inv.input_canonical.clone()
+        index_hash: id_inv.index_hash
+    }
+    assert !case_identity_matches(id_inv, forged_collision)
+}
+
+test "e028_descuentos_and_inventario_rules_isolated_end_to_end" {
+    provide { std.sys.Host } {
+        let desc_raw = std.sys.Fs.read_text("tests/fixtures/descuentos.json")?
+        let desc_rec = parse_recording(desc_raw)?
+
+        // Rule registered under inventario with identical input {"cents":[5,5],"percent":10}
+        let inp = parse_strict_json("{\"cents\":[5,5],\"percent\":10}")?
+        let exp = parse_strict_json("{\"total\":9}")?
+        let wrong_scope = RuleScope { scope: "inventario", domain: "cents-1", policy: PROFILE_VALUE }
+        let rule_wrong = expectation_rule_new("dec_wrong_scope", wrong_scope, inp, exp)
+        let table = ExpectationTable { rules: [move rule_wrong] }
+
+        // Must NOT apply to descuentos (stays needs_decision exit 1, not violation exit 2)
+        let res = evaluate_recording_with_expectations(desc_rec, table)
+        assert res.comparison.exit_code == EXIT_NEEDS_DECISION
+        assert res.details[1].applied_rule_id.is_none()
+
+        // Same input under descuentos scope DOES apply -> line=8 violates expected 9 -> exit 2
+        let right_scope = RuleScope { scope: "descuentos", domain: "cents-1", policy: PROFILE_VALUE }
+        let rule_right = expectation_rule_new("dec_desc_two", right_scope, inp, exp)
+        let table2 = ExpectationTable { rules: [move rule_right] }
+        let res2 = evaluate_recording_with_expectations(desc_rec, table2)
+        assert res2.comparison.exit_code == EXIT_VIOLATION
+        assert res2.details[1].applied_rule_id == .Some("dec_desc_two")
+    }
+}
