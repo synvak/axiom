@@ -4,6 +4,8 @@ All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
 ## [0.2.0] - 2026-12-29
+### Fixed (Round 10 self blind reviews)
+- **Non-blocking, no-follow artifact open:** the runner and identity pinner now open the resolved artifact with `ReadNonBlockNoFollow` before validating regular-file kind on the fd, so a catalog entry pointing at a FIFO/device cannot hang the campaign in a blocking open and a symlink swapped in after resolution is not followed; FIFO and `/dev/null` rejection added to the runner regression test.
 ### Fixed (Round 9 self blind reviews)
 - **Per-embedded-value node cap:** envelope framing (`recording/1`, `verification/1`, `proposal/1`, `decision_log/1`, approval proofs) is bounded by its 16 MiB document cap, while the 65,536-node `strict-int-v1` limit is enforced per embedded value (`value_nodes_ok`), so a valid envelope may aggregate many large-but-valid cases or events without being rejected.
 - **Fixture/production trust-zone isolation:** fixture-demo writes are rejected when a store already contains production evidence (and production writes when it contains fixture evidence), preventing `compare`, `verify` and `confirm-fixture` from contaminating an existing store with mixed-origin data; `resolve --store` enforces the same physical fixture-store isolation as `replay --store`.

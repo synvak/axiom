@@ -190,7 +190,10 @@ priv fn compute_binary_identity_until(path: str, deadline_ns: u64) -> (Option<st
         .Ok(p) => p
         .Err(_) => return (.None, false)
     }
-    let fd = match try std.sys.Fs.open(resolved, .Read) {
+    // R10: open non-blocking and without following a freshly swapped symlink, then
+    // validate regular-file kind on the fd. Opening a FIFO/device path with blocking
+    // open could hang before the kind check; O_NONBLOCK makes it fail closed fast.
+    let fd = match try std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) {
         .Ok(f) => f
         .Err(_) => return (.None, false)
     }
@@ -309,7 +312,9 @@ priv fn observe_subject_process_until(
     // R9: open the resolved artifact once, stat and hash that same fd, then execute
     // the verified inode (ELF via /proc/self/fd/<raw>, scripts via a private verified
     // copy). Replacing the path after the identity check can no longer swap the binary.
-    let bin_fd = match try std.sys.Fs.open(resolved_bin, .Read) {
+    // R10: non-blocking, no-follow open prevents FIFO hangs and swapped-symlink races
+    // before the regular-file kind check on the opened fd.
+    let bin_fd = match try std.sys.Fs.open(resolved_bin, .ReadNonBlockNoFollow) {
         .Ok(f) => f
         .Err(_) => return Attempt.Err(.SpawnError)
     }

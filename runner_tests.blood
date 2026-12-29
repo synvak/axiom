@@ -460,5 +460,23 @@ test "r9_runner_fd_bound_identity_script_fallback_and_path_swap" {
         std.sys.arg(mut cmd, "verified")
         let out = std.sys.Process.run_status(cmd)?
         assert out.stdout == "verified\n"
+
+        // R10: non-regular catalog artifacts (FIFO/device) are rejected before a
+        // blocking open can hang the campaign; ReadNonBlockNoFollow makes this fail fast.
+        let fifo = "target/r9_fifo_artifact"
+        let _ = try std.sys.Fs.remove(fifo)
+        let mk = std.sys.command("mkfifo")
+        std.sys.arg(mut mk, fifo)
+        let mk_out = std.sys.Process.run_status(mk)?
+        assert mk_out.status == std.sys.Exit.Code { code: 0u8 }
+        assert compute_binary_identity(fifo).is_none()
+        let fifo_cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "fifo", binary_path: fifo.clone() }]
+        }
+        let fifo_budget = budget_new(2, 2000)
+        let fifo_res = observe_subject_process(fifo_cat, "fifo", parse_strict_json("{}")?, mut fifo_budget)
+        assert fifo_res == Attempt.Err(.SpawnError)
+        let _ = try std.sys.Fs.remove(fifo)
+        assert compute_binary_identity("/dev/null").is_none()
     }
 }
