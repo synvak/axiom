@@ -3,6 +3,11 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.0.6] - 2026-12-29
+### Added
+- `axiom compare --recorded <path> [--format text|json]` CLI mode with strict flag validation (rejecting generation flags in recorded mode).
+- `report/1` JSON serializer (`cli/report.blood`) validated against `contratos/report.schema.json` and neutral human-readable text output (E011, E012).
+
 ## [0.0.5] - 2026-12-29
 ### Added
 - `recording/1` strict parser, stability checker, and multi-subject canonical partitioning engine in `domain/observation.blood`.

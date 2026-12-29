@@ -1,0 +1,58 @@
+namespace axiom
+
+priv fn render_report_json(res: ComparisonResult, source: str) -> str {
+    let run_id = "run_${res.scope}"
+    let ev_id = "ev_${res.scope}"
+
+    let counts_entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "planned", value: Value.Int(res.counts.planned.to_i64()) }
+        ObjectEntry { key: "ok", value: Value.Int(res.counts.ok.to_i64()) }
+        ObjectEntry { key: "needs_decision", value: Value.Int(res.counts.needs_decision.to_i64()) }
+        ObjectEntry { key: "violation", value: Value.Int(res.counts.violation.to_i64()) }
+        ObjectEntry { key: "inconclusive", value: Value.Int(res.counts.inconclusive.to_i64()) }
+        ObjectEntry { key: "skipped", value: Value.Int(res.counts.skipped.to_i64()) }
+    ]
+
+    let root_entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_REPORT) }
+        ObjectEntry { key: "run_id", value: Value.Str(move run_id) }
+        ObjectEntry { key: "mode", value: Value.Str("compare") }
+        ObjectEntry { key: "source", value: Value.Str(source.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(res.policy.clone()) }
+        ObjectEntry { key: "counts", value: Value.Object(move counts_entries) }
+        ObjectEntry { key: "exit", value: Value.Int(res.exit_code.to_i64()) }
+        ObjectEntry { key: "status", value: Value.Str(res.status.clone()) }
+        ObjectEntry { key: "evidence_id", value: Value.Str(move ev_id) }
+        ObjectEntry { key: "attempts", value: Value.Int(res.attempts.to_i64()) }
+    ]
+
+    let json = canonical_json(Value.Object(move root_entries))
+    "$json\n"
+}
+
+priv fn render_report_text(res: ComparisonResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("AXIOM compare · scope=${res.scope} · status=${res.status} · exit=${res.exit_code}\n")
+    out.push_str("counts: planned=${res.counts.planned} ok=${res.counts.ok} needs_decision=${res.counts.needs_decision} violation=${res.counts.violation} inconclusive=${res.counts.inconclusive} skipped=${res.counts.skipped} attempts=${res.attempts}\n")
+    for c in res.cases {
+        match c.category {
+            .NeedsDecision => {
+                out.push_str("case '${c.case_id}': needs_decision (no winner selected)\n")
+                out.push_str("  input: ${canonical_json(c.input)}\n")
+                for p in c.partitions {
+                    let subjs = std.text.join(p.subjects, ", ")
+                    out.push_str("  partition [${subjs}] => ${p.canonical}\n")
+                }
+            }
+            .Inconclusive => {
+                out.push_str("case '${c.case_id}': inconclusive\n")
+            }
+            .Violation => {
+                out.push_str("case '${c.case_id}': violation\n")
+            }
+            .ObservedOk => {}
+            .Skipped => {}
+        }
+    }
+    out.to_str() ?? ""
+}

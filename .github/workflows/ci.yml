@@ -55,3 +55,10 @@ jobs:
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --help >/dev/null)
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --version)
           rm -rf "${empty_dir}"
+          set +e
+          ./target/axiom compare --recorded tests/fixtures/inventario.json --format json > /tmp/ci-inv.json
+          rc=$?
+          set -e
+          test "${rc}" -eq 1
+          grep -q '"format":"report/1"' /tmp/ci-inv.json
+          grep -q '"planned":2' /tmp/ci-inv.json

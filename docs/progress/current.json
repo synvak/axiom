@@ -1,8 +1,8 @@
 {
   "format": "progress/1",
-  "active": "0.0.6",
+  "active": "0.0.7",
   "status": "active",
-  "last_verified": "0.0.5",
+  "last_verified": "0.0.6",
   "revision": "pending-commit",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
@@ -10,11 +10,12 @@
     "0.0.2: E003, E004 verified",
     "0.0.3: E005, E006 verified",
     "0.0.4: E007, E008 verified",
-    "0.0.5: blood check, blood lint (0 findings), blood test (10/10), E009 & E010 verified (7 vs 4)"
+    "0.0.5: E009, E010 verified (7 vs 4)",
+    "0.0.6: blood check, blood lint (0 findings), blood test (12/12), E011 & E012 verified, report/1 schema valid"
   ],
   "open_questions": [],
   "external_gates": [
     "Publicación externa y git push requieren autorización explícita del usuario"
   ],
-  "next_action": "Implementar 0.0.6 · Primera CLI de datos (axiom compare --recorded <path> [--format text|json], report/1, E011, E012)."
+  "next_action": "Implementar 0.0.7 · Sujetos sintéticos (binarios Blood de inventario, runner con tuberías/timeout/limpieza, catálogo de confianza, E013, E014)."
 }

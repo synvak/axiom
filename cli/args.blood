@@ -7,7 +7,7 @@ pub const EXIT_INCONCLUSIVE: u8 = 3
 pub const EXIT_REJECTED: u8 = 4
 pub const EXIT_INTERNAL: u8 = 70
 
-pub const AXIOM_VERSION: str = "0.0.5"
+pub const AXIOM_VERSION: str = "0.0.6"
 pub const PROFILE_VALUE: str = "strict-int-v1"
 pub const PROFILE_CANON: str = "ax-json-1"
 pub const PROFILE_DOMAIN: str = "ax-domain-1"
@@ -28,7 +28,81 @@ pub fn version_text() -> str {
     "axiom $AXIOM_VERSION (value=$PROFILE_VALUE, canon=$PROFILE_CANON, domain=$PROFILE_DOMAIN, report=$PROFILE_REPORT, recording=$PROFILE_RECORDING)\n"
 }
 
-pub fn dispatch_cli(args: [str]) -> CliOutcome {
+priv fn rejected(msg: str) -> CliOutcome {
+    CliOutcome {
+        exit_code: EXIT_REJECTED
+        stdout: ""
+        stderr: "axiom: rejected: $msg"
+    }
+}
+
+priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    let recorded_path: Option<str> = .None
+    let format_opt: Option<str> = .None
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--recorded" {
+            if recorded_path.is_some() {
+                return rejected("duplicate option '--recorded'")
+            }
+            if i + 1 >= args.len() {
+                return rejected("option '--recorded' requires a path")
+            }
+            recorded_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--format" {
+            if format_opt.is_some() {
+                return rejected("duplicate option '--format'")
+            }
+            if i + 1 >= args.len() {
+                return rejected("option '--format' requires 'text' or 'json'")
+            }
+            let fv = args[i + 1]
+            if fv != "text" && fv != "json" {
+                return rejected("unsupported format '$fv' (expected 'text' or 'json')")
+            }
+            format_opt = .Some(fv.clone())
+            i += 2
+        } else if flag == "--seed" || flag == "--cases" || flag == "--schema" || flag == "--old" || flag == "--new" {
+            return rejected("option '$flag' is not allowed with '--recorded' mode")
+        } else if flag.starts_with("-") {
+            return rejected("unknown option '$flag'")
+        } else {
+            return rejected("unexpected positional argument '$flag'")
+        }
+    }
+
+    let .Some(path) = recorded_path else {
+        return rejected("compare requires '--recorded <path>'")
+    }
+
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return rejected("cannot read recording file")
+        std.Malformed { .. } => return rejected("recording file is not valid UTF-8")
+    }
+
+    let rec = try { parse_recording(raw)? } catch {
+        RecordingError { message } => return rejected("invalid recording: $message")
+    }
+
+    let res = evaluate_recording(rec)
+    let fmt = format_opt ?? "text"
+    let out_str = if fmt == "json" {
+        render_report_json(res, "imported")
+    } else {
+        render_report_text(res)
+    }
+
+    CliOutcome {
+        exit_code: res.exit_code
+        stdout: move out_str
+        stderr: ""
+    }
+}
+
+pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     if args.len() == 0 {
         return CliOutcome {
             exit_code: EXIT_OK
@@ -41,11 +115,7 @@ pub fn dispatch_cli(args: [str]) -> CliOutcome {
     if first == "help" || first == "--help" || first == "-h" {
         if args.len() > 1 {
             let extra = args[1]
-            return CliOutcome {
-                exit_code: EXIT_REJECTED
-                stdout: ""
-                stderr: "axiom: rejected: unexpected argument '$extra' after '$first'"
-            }
+            return rejected("unexpected argument '$extra' after '$first'")
         }
         return CliOutcome {
             exit_code: EXIT_OK
@@ -57,11 +127,7 @@ pub fn dispatch_cli(args: [str]) -> CliOutcome {
     if first == "--version" || first == "-V" {
         if args.len() > 1 {
             let extra = args[1]
-            return CliOutcome {
-                exit_code: EXIT_REJECTED
-                stdout: ""
-                stderr: "axiom: rejected: unexpected argument '$extra' after '$first'"
-            }
+            return rejected("unexpected argument '$extra' after '$first'")
         }
         return CliOutcome {
             exit_code: EXIT_OK
@@ -70,17 +136,13 @@ pub fn dispatch_cli(args: [str]) -> CliOutcome {
         }
     }
 
-    if first.starts_with("-") {
-        return CliOutcome {
-            exit_code: EXIT_REJECTED
-            stdout: ""
-            stderr: "axiom: rejected: unknown option '$first'"
-        }
+    if first == "compare" {
+        return handle_compare(args)
     }
 
-    CliOutcome {
-        exit_code: EXIT_REJECTED
-        stdout: ""
-        stderr: "axiom: rejected: unknown or unimplemented command '$first'"
+    if first.starts_with("-") {
+        return rejected("unknown option '$first'")
     }
+
+    rejected("unknown or unimplemented command '$first'")
 }
