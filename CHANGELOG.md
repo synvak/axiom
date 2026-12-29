@@ -3,6 +3,10 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.2] - 2026-12-29
+### Added
+- Zero-process data replay engine (`app/replay.blood`) and `axiom replay` CLI command (`--recorded <path>` or `--store <dir> --run <id>`) statically free of `std.sys.Process`, recomputing case classification, counterexample signatures, and missing-attempt counts (`E023`, `E024`).
+
 ## [0.1.1] - 2026-12-29
 ### Added
 - Atomic private evidence store (`adapters/evidence_store.blood`) using Blood's `std.sys.Fs.write_atomic`, strict identifier validation, byte-identical idempotency, conflict detection (`E021`), and atomic write-failure safety (`E022`).

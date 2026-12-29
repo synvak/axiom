@@ -1,0 +1,84 @@
+namespace axiom
+
+@derive(Eq)
+pub struct ReplayCaseSummary {
+    pub case_id: str
+    pub category: CaseCategory
+    pub signature: Option<CounterexampleSignature>
+    pub missing_attempts: u64
+}
+
+@derive(Eq)
+pub struct ReplayResult {
+    pub run_id: str
+    pub comparison: ComparisonResult
+    pub case_summaries: Vec<ReplayCaseSummary>
+    pub processes_spawned: u64
+}
+
+priv fn count_missing_attempts(c: RecordedCase) -> u64 {
+    let missing: u64 = 0
+    for ser in c.series {
+        for att in ser.attempts {
+            match att {
+                .Err(ek) => {
+                    if ek == .Missing {
+                        missing += 1
+                    }
+                }
+                .Val(_) => {}
+            }
+        }
+    }
+    missing
+}
+
+priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { RecordingError } {
+    if !is_valid_id(run_id) {
+        fail rec_err("invalid run_id '$run_id'")
+    }
+    let rec = parse_recording(raw_json)?
+    let outcomes: Vec<CaseOutcome> = []
+    let summaries: Vec<ReplayCaseSummary> = []
+
+    for c in rec.cases {
+        let missing = count_missing_attempts(c)
+        let out = evaluate_case(c)
+        let sig = compute_signature(out, rec.policy)
+        summaries.push(ReplayCaseSummary {
+            case_id: out.case_id.clone()
+            category: out.category
+            signature: move sig
+            missing_attempts: missing
+        })
+        outcomes.push(move out)
+    }
+
+    let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, 0)
+    ReplayResult {
+        run_id: run_id.clone()
+        comparison: move comparison
+        case_summaries: move summaries
+        processes_spawned: 0
+    }
+}
+
+priv fn replay_from_store(root: str, run_id: str) -> ReplayResult needs { std.sys.Fs } fails { StoreError, RecordingError } {
+    let raw = store_get_evidence(root, run_id)?
+    replay_from_raw(run_id, raw)?
+}
+
+priv fn render_replay_text(rep: ReplayResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("AXIOM replay · run=${rep.run_id} · scope=${rep.comparison.scope} · status=${rep.comparison.status} · exit=${rep.comparison.exit_code} · processes_spawned=${rep.processes_spawned}\n")
+    out.push_str(render_report_text(rep.comparison))
+    for s in rep.case_summaries {
+        if s.missing_attempts > 0 {
+            out.push_str("  case '${s.case_id}': missing_attempts=${s.missing_attempts}\n")
+        }
+        if s.signature is .Some(sig) {
+            out.push_str("  case '${s.case_id}': signature path=${sig.first_diff_path} groups=${sig.partition_groups.len()}\n")
+        }
+    }
+    out.to_str() ?? ""
+}

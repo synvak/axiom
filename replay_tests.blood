@@ -1,0 +1,63 @@
+namespace axiom
+
+test "e023_replay_from_store_without_process_capability_or_binaries" {
+    provide { std.sys.MemFs } {
+        let root = "/private_replay_store"
+        let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\",\"subj_c\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10,\"events\":[{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3},{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3}]},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_c\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]}]}]}"
+
+        store_put_evidence(root, "run_inv_replay", inv_recording)?
+
+        // Notice: this test does NOT provide std.sys.Process and no binaries exist.
+        let rep = replay_from_store(root, "run_inv_replay")?
+        assert rep.processes_spawned == 0
+        assert rep.comparison.exit_code == EXIT_NEEDS_DECISION
+        assert rep.comparison.counts.planned == 1
+        assert rep.comparison.counts.needs_decision == 1
+        assert rep.case_summaries.len() == 1
+        assert rep.case_summaries[0].category == .NeedsDecision
+        assert rep.case_summaries[0].missing_attempts == 0
+        assert rep.case_summaries[0].signature.is_some()
+        if rep.case_summaries[0].signature is .Some(sig) {
+            assert sig.first_diff_path == "/stock"
+            assert sig.first_diff_kind == .Some(.ValueMismatch)
+            assert sig.partition_groups.len() == 2
+        }
+    }
+}
+
+test "e024_replay_missing_attempt_inconclusive_and_truncated_series_rejected" {
+    // Stage 1: Attempt explicitly marked 'missing' -> evaluated as Inconclusive (exit 3)
+    let missing_attempt_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"missing\"},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+
+    let rep = replay_from_raw("run_missing_1", missing_attempt_json)?
+    assert rep.processes_spawned == 0
+    assert rep.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert rep.comparison.counts.inconclusive == 1
+    assert rep.case_summaries[0].category == .Inconclusive
+    assert rep.case_summaries[0].missing_attempts == 1
+    assert rep.case_summaries[0].signature.is_none()
+
+    // Stage 2: Structurally missing attempt (only 2 attempts instead of 3) -> RecordingError rejection
+    let truncated_series_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+
+    let bad = try replay_from_raw("run_trunc_1", truncated_series_json)
+    assert bad.is_err()
+}
+
+test "e023_cli_replay_from_store_reports_zero_processes" {
+    provide { std.sys.MemFs } {
+        let root = "/cli_replay_store"
+        let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        store_put_evidence(root, "run_cli_1", inv_recording)?
+
+        let out = handle_replay(["replay", "--store", root.clone(), "--run", "run_cli_1", "--format", "text"])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        assert out.stdout.contains("processes_spawned=0")
+        assert out.stderr.is_empty()
+
+        // Negative control: unknown run_id -> exit 4
+        let missing = handle_replay(["replay", "--store", root, "--run", "nonexistent"])
+        assert missing.exit_code == EXIT_REJECTED
+        assert missing.stdout.is_empty()
+    }
+}

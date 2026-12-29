@@ -7,7 +7,7 @@ pub const EXIT_INCONCLUSIVE: u8 = 3
 pub const EXIT_REJECTED: u8 = 4
 pub const EXIT_INTERNAL: u8 = 70
 
-pub const AXIOM_VERSION: str = "0.1.1"
+pub const AXIOM_VERSION: str = "0.1.2"
 pub const PROFILE_VALUE: str = "strict-int-v1"
 pub const PROFILE_CANON: str = "ax-json-1"
 pub const PROFILE_DOMAIN: str = "ax-domain-1"
@@ -178,6 +178,77 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
 }
 
+priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    let recorded_path: Option<str> = .None
+    let store_root: Option<str> = .None
+    let run_id_opt: Option<str> = .None
+    let format_opt: Option<str> = .None
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--recorded" {
+            if recorded_path.is_some() { return rejected("duplicate option '--recorded'") }
+            if i + 1 >= args.len() { return rejected("option '--recorded' requires a path") }
+            recorded_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--store" {
+            if store_root.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_root = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--run" {
+            if run_id_opt.is_some() { return rejected("duplicate option '--run'") }
+            if i + 1 >= args.len() { return rejected("option '--run' requires a run identifier") }
+            run_id_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--format" {
+            if format_opt.is_some() { return rejected("duplicate option '--format'") }
+            if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
+            let fv = args[i + 1]
+            if fv != "text" && fv != "json" {
+                return rejected("unsupported format '$fv' (expected 'text' or 'json')")
+            }
+            format_opt = .Some(fv.clone())
+            i += 2
+        } else if flag.starts_with("-") {
+            return rejected("unknown option '$flag'")
+        } else {
+            return rejected("unexpected positional argument '$flag'")
+        }
+    }
+
+    let fmt = format_opt ?? "text"
+
+    if recorded_path is .Some(path) {
+        if store_root.is_some() || run_id_opt.is_some() {
+            return rejected("'--recorded' cannot be combined with '--store' or '--run'")
+        }
+        let raw = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return rejected("cannot read recording file")
+            std.Malformed { .. } => return rejected("recording file is not valid UTF-8")
+        }
+        let rep = try { replay_from_raw("replay_file", raw)? } catch {
+            RecordingError { message } => return rejected("invalid recording: $message")
+        }
+        let out_str = if fmt == "json" { render_report_json(rep.comparison, "imported") } else { render_replay_text(rep) }
+        return CliOutcome { exit_code: rep.comparison.exit_code, stdout: move out_str, stderr: "" }
+    }
+
+    let .Some(root) = store_root else {
+        return rejected("replay requires '--recorded <path>' or '--store <dir> --run <id>'")
+    }
+    let .Some(rid) = run_id_opt else {
+        return rejected("replay with '--store' requires '--run <id>'")
+    }
+    let rep = try { replay_from_store(root, rid)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+        RecordingError { message } => return rejected("invalid stored recording: $message")
+    }
+    let out_str = if fmt == "json" { render_report_json(rep.comparison, "imported") } else { render_replay_text(rep) }
+    CliOutcome { exit_code: rep.comparison.exit_code, stdout: move out_str, stderr: "" }
+}
+
 pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process } {
     if args.len() == 0 {
         return CliOutcome {
@@ -214,6 +285,10 @@ pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Proce
 
     if first == "compare" {
         return handle_compare(args)
+    }
+
+    if first == "replay" {
+        return handle_replay(args)
     }
 
     if first.starts_with("-") {
