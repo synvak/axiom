@@ -1,9 +1,9 @@
 # AXIOM — Documento de Handoff y Continuación
 
 **Fecha:** 2026-12-29  
-**Rama activa:** `feat/dogfood-differential` (base `main` tras fusión PR #1, `35af454`)  
-**Base limpia (`main` / `origin/main`):** `35af454` (PR #1 fusionado con CI verde)  
-**Último hito de código:** `feat/dogfood-differential` (Ronda 18 — dogfooding harness: corpus dorado + auditoría diferencial `ax-json-1`; 162/162 tests)  
+**Rama activa:** `main` tras fusión del PR #2 (`46e2d10`)  
+**Base limpia (`main` / `origin/main`):** `46e2d10` (PR #2 de dogfooding fusionado con CI verde)  
+**Último hito de código:** `feat/dogfood-differential` (Rondas 18–19 — dogfooding harness: corpus dorado + auditoría diferencial `ax-json-1` + revisión externa APTO; 162/162 tests)  
 **Compilador obligatorio:** Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`)
 
 ---
@@ -36,10 +36,11 @@
   - `blood lint` → `ok: 0 lint findings`
   - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=162 executed=162 passed=162 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
-  - CI GitHub Actions PR #1 (head `d3caf83`) → **verde** y PR #1 fusionado en `main` (`35af454`)
-- **Pendiente antes de fusionar a `main`:**
-  1. Push de `d8f378d` en `feat/dogfood-differential`, CI verde del PR #2 y fusión.
-  2. Mantener 0.2.0 en revisión; `REV5-B01` queda anotado como mejora futura no bloqueante.
+  - CI GitHub Actions PR #2 (head `e881688`, incluye `908c631` y `d8f378d`) → **verde** (check, lint, test 162/162, smoke); PR #2 fusionado en `main` (`46e2d10`).
+  - Revisión externa final: **APTO** en `908c631` (0C / 0A / 0M / 1B no bloqueante `REV7-B01`, corregido en `d8f378d`).
+- **Pendiente:**
+  1. Mantener 0.2.0 en revisión; `REV5-B01` queda anotado como mejora futura no bloqueante.
+  2. Decidir cierre de 0.2.0 / arranque de F03 (`0.2.1`) según `docs/HANDOFF.md` y `docs/progress/current.json`.
 
 ---
 

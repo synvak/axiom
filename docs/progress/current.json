@@ -3,7 +3,7 @@
   "active": "0.2.0",
   "status": "in_review",
   "last_verified": "0.1.9",
-  "revision": "feat/dogfood-differential",
+  "revision": "main@46e2d10",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -31,7 +31,8 @@
   "external_gates": [
     "External blind adversarial review on 3e72c80: APTO (0C/0H/0M/0L)",
     "External blind adversarial review on d3caf83: APTO (0C/0H/0M/1L REV5-B01 non-blocking)",
-    "PR #1 CI green and merged into main as 35af454"
+    "PR #1 CI green and merged into main as 35af454",
+    "PR #2 dogfooding CI green and merged into main as 46e2d10 (external re-review APTO on 908c631; REV7-B01 fixed in d8f378d)"
   ],
-  "next_action": "Cerrar/revisar PR de dogfooding (feat/dogfood-differential) con CI verde; mantener 0.2.0 en revisión y REV5-B01 como mejora futura no bloqueante. Leer docs/HANDOFF.md."
+  "next_action": "Dogfooding PR #2 fusionado en main (46e2d10) con CI verde y revisión externa APTO; 0.2.0 sigue en revisión. Próximo paso: decidir cierre de 0.2.0 / arranque de F03 (0.2.1) y mantener REV5-B01 como mejora futura no bloqueante. Leer docs/HANDOFF.md."
 }
