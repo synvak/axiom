@@ -1,16 +1,20 @@
 {
   "format": "progress/1",
-  "active": "0.2.1",
-  "status": "active",
-  "last_verified": "0.2.0",
-  "revision": "f02-complete-pr-review",
+  "active": "0.2.0",
+  "status": "in_review",
+  "last_verified": "0.1.9",
+  "revision": "feat/f02-intent-memory@60a68e8",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
-    "F02 (0.1.1-0.2.0) COMPLETE on feat/f02-intent-memory + hotfix (shrink real partitions & --store evidence)",
-    "0.2.0: blood check, blood lint (0 findings), blood test (48/48), E039 & E040 verified"
+    "Round 1 blind adversarial review (gpt-6.3-astra medium on 6eca1e5): 5C, 14A, 14M, 5B -> ALL 5C + P0/P1/P2 fixed in 60a68e8 (57/57 tests, 0 lint)",
+    "Round 2 blind adversarial review (gpt-6.3-astra medium on 60a68e8): 0C, 8A, 10M, 3B -> REQUEST CHANGES (blocked from merge to main)"
   ],
   "open_questions": [],
-  "external_gates": [],
-  "next_action": "Ejecutar revisión adversarial ciega sobre feat/f02-intent-memory, corregir hallazgos, abrir PR y fusionar a main."
+  "external_gates": [
+    "Cerrar 8 ALTOS (A01-A08) y 10 MEDIOS (M01-M10) de Ronda 2 en feat/f02-intent-memory",
+    "Iterar auto-revisión adversarial ciega hasta 0C/0A/0M",
+    "Revisión adversarial ciega externa (Ronda 3, modelo indicado por el usuario) y PR verde antes de fusionar a main"
+  ],
+  "next_action": "Leer docs/HANDOFF.md y corregir A01-A08 + M01-M10 + B01-B03 en feat/f02-intent-memory iterando con auto-revisión adversarial ciega hasta 0 fallos."
 }
