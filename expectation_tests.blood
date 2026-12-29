@@ -62,3 +62,38 @@ test "e025_mixed_subjects_preserves_per_subject_verdicts_and_error_priority" {
     }
     assert saw_matched && saw_violated && saw_errored
 }
+
+test "a10_cli_compare_with_store_catches_unanimous_wrong_agreement_against_active_rule" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let store_dir = "/a10_store"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let prop = Proposal {
+            proposal_id: "p_a10"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let proof = issue_fixture_approval(prop, "demo_a10")?
+        let _ = confirm_proposal_to_store(store_dir, prop, "e_a10", "demo_a10", ApprovalSource { proofs: [move proof] }, .FixtureDemo)?
+
+        // Both subjects unanimously return {"stock":4} — without expectation this would be exit 0,
+        // WITH --store --fixture-demo it MUST be exit 2 (Violation)!
+        std.sys.write_text(
+            "/a10_rec.json",
+            "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}",
+        )?
+        let out = dispatch_cli([
+            "compare",
+            "--recorded", "/a10_rec.json",
+            "--store", store_dir,
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_VIOLATION
+        assert out.stdout.contains("\"status\":\"violation\"")
+    }
+}

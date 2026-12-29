@@ -46,6 +46,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let seed_opt: Option<u64> = .None
     let format_opt: Option<str> = .None
     let store_opt: Option<str> = .None
+    let fixture_demo = false
 
     let i: u64 = 1
     while i < args.len() {
@@ -113,6 +114,10 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
             store_opt = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
         } else if flag.starts_with("-") {
             return rejected("unknown option '$flag'")
         } else {
@@ -133,7 +138,16 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         let rec = try { parse_recording(raw)? } catch {
             RecordingError { message } => return rejected("invalid recording: $message")
         }
-        let res = evaluate_recording(rec)
+        let res = if store_opt is .Some(sdir) {
+            let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+            let dlog = try { decision_store_load_verified(sdir, env, .None)? } catch {
+                StoreError { message, .. } => return rejected("decision store error: $message")
+            }
+            let table = event_log_fold_active(dlog)
+            evaluate_recording_with_expectations(rec, table).comparison
+        } else {
+            evaluate_recording(rec)
+        }
         let ev_id = if store_opt is .Some(sdir) {
             let id = "ev_${res.scope}"
             try {
@@ -197,16 +211,27 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let num_cases = cases_opt ?? 100
     let seed = seed_opt ?? 42
     let live = run_live_campaign_with_evidence(spec, cat, [old_id, new_id], num_cases, seed)
+    let final_comp = if store_opt is .Some(sdir) {
+        let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+        let dlog = try { decision_store_load_verified(sdir, env, .None)? } catch {
+            StoreError { message, .. } => return rejected("decision store error: $message")
+        }
+        let table = event_log_fold_active(dlog)
+        apply_expectations_to_comparison(live.comparison, table)
+    } else {
+        live.comparison
+    }
     let ev_id = if store_opt is .Some(sdir) {
         let id = "ev_live_s${seed}_n${num_cases}"
         try {
             store_put_evidence(sdir, id, live.recording_json)?
         } catch {
-            StoreError { message, .. } => {
+            StoreError { kind, message } => {
+                let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
                 return CliOutcome {
-                    exit_code: EXIT_INTERNAL
+                    exit_code: code
                     stdout: ""
-                    stderr: "axiom: internal_error: failed to persist evidence: $message"
+                    stderr: "axiom: evidence_error: failed to persist evidence: $message"
                 }
             }
         }
@@ -214,8 +239,8 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     } else {
         "none"
     }
-    let out_str = if fmt == "json" { render_report_json(live.comparison, "trusted_run", ev_id) } else { render_report_text(live.comparison) }
-    CliOutcome { exit_code: live.comparison.exit_code, stdout: move out_str, stderr: "" }
+    let out_str = if fmt == "json" { render_report_json(final_comp, "trusted_run", ev_id) } else { render_report_text(final_comp) }
+    CliOutcome { exit_code: final_comp.exit_code, stdout: move out_str, stderr: "" }
 }
 
 priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs } {

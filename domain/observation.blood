@@ -403,14 +403,82 @@ priv fn evaluate_case(c: RecordedCase) -> CaseOutcome {
     }
 }
 
+priv fn subject_partition_value(c: CaseOutcome, subj: str) -> Option<str> {
+    for p in c.partitions {
+        for s in p.subjects {
+            if s == subj {
+                return .Some(p.canonical.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn detect_cross_case_contradictions(mut cases: Vec<CaseOutcome>) -> Vec<CaseOutcome> {
+    // C05: If two cases have the exact same canonical input and any subject produced
+    // contradictory stable values across them, mark both cases Inconclusive (never false green!).
+    let n = cases.len()
+    let canons: Vec<str> = [canonical_json(c.input) for c in cases]
+    let contradicted: Vec<bool> = [false for _ in 0..n]
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if canons[i] != canons[j] {
+                continue
+            }
+            for p in cases[i].partitions {
+                for s in p.subjects {
+                    if subject_partition_value(cases[j], s) is .Some(other_val) {
+                        if other_val != p.canonical {
+                            contradicted[i] = true
+                            contradicted[j] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Vec<CaseOutcome> = []
+    for i in 0..n {
+        if contradicted[i] {
+            let c = cases[i].clone()
+            let unstable = c.unstable_subjects.clone()
+            for p in c.partitions {
+                for s in p.subjects {
+                    let already = for u in unstable {
+                        if u == s { break true }
+                    } else { false }
+                    if !already {
+                        unstable.push(s.clone())
+                    }
+                }
+            }
+            out.push(CaseOutcome {
+                case_id: c.case_id
+                input: c.input
+                category: CaseCategory.Inconclusive
+                partitions: c.partitions
+                unstable_subjects: move unstable
+                error_subjects: c.error_subjects
+                attempts_count: c.attempts_count
+            })
+        } else {
+            out.push(cases[i].clone())
+        }
+    }
+    out
+}
+
 priv fn finalize_comparison(scope: str, domain: str, policy: str, move cases: Vec<CaseOutcome>, skipped: u64) -> ComparisonResult {
+    let checked_cases = detect_cross_case_contradictions(mut cases)
     let ok: u64 = 0
     let needs_decision: u64 = 0
     let violation: u64 = 0
     let inconclusive: u64 = 0
     let attempts: u64 = 0
 
-    for c in cases {
+    for c in checked_cases {
         attempts += c.attempts_count
         match c.category {
             .ObservedOk => ok += 1
@@ -454,7 +522,7 @@ priv fn finalize_comparison(scope: str, domain: str, policy: str, move cases: Ve
         exit_code
         status
         attempts
-        cases: move cases
+        cases: move checked_cases
     }
 }
 

@@ -53,3 +53,13 @@ test "errores_fixture_errors_never_equal_values" {
         assert res.status == "inconclusive"
     }
 }
+
+test "c05_contradictory_results_for_identical_input_across_cases_never_return_green" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"descuentos\",\"domain\":\"cents-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"line\",\"cart\"],\"cases\":[{\"id\":\"one\",\"input\":{\"cents\":[10],\"percent\":10},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]}]},{\"id\":\"two\",\"input\":{\"percent\":10,\"cents\":[10]},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]}]}]}"
+    let rec = parse_recording(rec_json)?
+    let res = evaluate_recording(rec)
+    assert res.exit_code == EXIT_INCONCLUSIVE
+    assert res.status == "inconclusive"
+    assert res.counts.ok == 0
+    assert res.counts.inconclusive == 2
+}

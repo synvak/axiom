@@ -172,3 +172,45 @@ priv fn evaluate_recording_with_expectations(rec: Recording, table: ExpectationT
         details: move details
     }
 }
+
+priv fn apply_expectations_to_comparison(comp: ComparisonResult, table: ExpectationTable) -> ComparisonResult {
+    if table.rules.is_empty() {
+        return comp.clone()
+    }
+    let rs = RuleScope {
+        scope: comp.scope.clone()
+        domain: comp.domain.clone()
+        policy: comp.policy.clone()
+    }
+    let updated_cases: Vec<CaseOutcome> = []
+    for c in comp.cases {
+        let target_id = compute_case_identity(rs, c.input)
+        let .Some(rule) = lookup_expectation(table, target_id) else {
+            updated_cases.push(c.clone())
+            continue
+        }
+        let any_violated = false
+        for p in c.partitions {
+            if p.canonical != rule.expected_canonical {
+                any_violated = true
+            }
+        }
+        let new_cat = if !c.unstable_subjects.is_empty() || !c.error_subjects.is_empty() || c.partitions.is_empty() {
+            CaseCategory.Inconclusive
+        } else if any_violated {
+            CaseCategory.Violation
+        } else {
+            CaseCategory.ObservedOk
+        }
+        updated_cases.push(CaseOutcome {
+            case_id: c.case_id.clone()
+            input: c.input.clone()
+            category: new_cat
+            partitions: c.partitions.clone()
+            unstable_subjects: c.unstable_subjects.clone()
+            error_subjects: c.error_subjects.clone()
+            attempts_count: c.attempts_count
+        })
+    }
+    finalize_comparison(comp.scope, comp.domain, comp.policy, move updated_cases, comp.counts.skipped)
+}
