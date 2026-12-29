@@ -3,6 +3,10 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.1] - 2026-12-29
+### Added
+- Atomic private evidence store (`adapters/evidence_store.blood`) using Blood's `std.sys.Fs.write_atomic`, strict identifier validation, byte-identical idempotency, conflict detection (`E021`), and atomic write-failure safety (`E022`).
+
 ## [0.1.0] - 2026-12-29
 ### Added
 - **Phase F01 Milestone (First Deliverable Cut):** Full end-to-end live differential comparison engine (`app/compare.blood`) wired to `axiom compare --old <id> --new <id> --schema <path> --catalog <path> [--cases N] [--seed N] [--format text|json]`.

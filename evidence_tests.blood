@@ -1,0 +1,46 @@
+namespace axiom
+
+test "e021_evidence_store_roundtrip_and_conflict_on_different_content" {
+    provide { std.sys.MemFs } {
+        let root = "/private_store"
+        let doc1 = "{\"format\":\"recording/1\",\"scope\":\"inventario\"}"
+        let doc2 = "{\"format\":\"recording/1\",\"scope\":\"tampered\"}"
+
+        store_put_evidence(root, "run_inv_01", doc1)?
+        let loaded = store_get_evidence(root, "run_inv_01")?
+        assert loaded == doc1
+
+        // Idempotent put with identical bytes succeeds
+        store_put_evidence(root, "run_inv_01", doc1)?
+
+        // E021: Same ID with different content -> Conflict, original preserved
+        let conflict = try store_put_evidence(root, "run_inv_01", doc2)
+        match conflict {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Conflict
+        }
+        assert store_get_evidence(root, "run_inv_01")? == doc1
+
+        // Path traversal / invalid ID rejected
+        let bad_id = try store_put_evidence(root, "../escape", doc1)
+        match bad_id {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .InvalidId
+        }
+    }
+}
+
+test "e022_evidence_store_write_failure_leaves_no_valid_record" {
+    provide { std.sys.MemFs } {
+        // Place a regular file where the store directory would be created to force IO failure
+        std.sys.write_text("/blocked_vol", "full")?
+        let res = try store_put_evidence("/blocked_vol", "run_fail_01", "{\"ok\":true}")
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+        // Record must not exist
+        let got = try store_get_evidence("/blocked_vol", "run_fail_01")
+        assert got.is_err()
+    }
+}

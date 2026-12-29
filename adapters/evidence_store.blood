@@ -1,0 +1,81 @@
+namespace axiom
+
+@derive(Copy, Eq, Show)
+pub enum StoreErrorKind {
+    InvalidId
+    Conflict
+    NotFound
+    IoFailure
+    Corrupted
+}
+
+@derive(Eq, Show)
+pub struct StoreError {
+    pub kind: StoreErrorKind
+    pub message: str
+}
+
+priv fn store_err(kind: StoreErrorKind, message: str) -> StoreError {
+    StoreError { kind, message: message.clone() }
+}
+
+priv fn evidence_file_path(root: str, run_id: str) -> str {
+    let dir = std.path.join(root, "evidence")
+    std.path.join(dir, "$run_id.json")
+}
+
+priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { std.sys.Fs } fails { StoreError } {
+    if !is_valid_id(run_id) {
+        fail store_err(.InvalidId, "invalid run_id '$run_id'")
+    }
+    if payload_json.len() > MAX_JSON_BYTES {
+        fail store_err(.Corrupted, "evidence payload exceeds 1 MiB limit")
+    }
+    let dir = std.path.join(root, "evidence")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create evidence directory")
+    }
+
+    let path = evidence_file_path(root, run_id)
+    let already_exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check existing evidence record")
+    }
+
+    if already_exists {
+        let existing = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to read existing evidence record")
+            std.Malformed { .. } => fail store_err(.Corrupted, "existing evidence record is not valid UTF-8")
+        }
+        if existing == payload_json {
+            return ()
+        }
+        fail store_err(.Conflict, "evidence id '$run_id' already exists with different bytes")
+    }
+
+    let raw_bytes = std.bytes.of_str(payload_json)
+    try {
+        std.sys.Fs.write_atomic(path, raw_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to write evidence atomically")
+    }
+}
+
+priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    if !is_valid_id(run_id) {
+        fail store_err(.InvalidId, "invalid run_id '$run_id'")
+    }
+    let path = evidence_file_path(root, run_id)
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence record")
+    }
+    if !present {
+        fail store_err(.NotFound, "evidence '$run_id' not found")
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to read evidence record")
+        std.Malformed { .. } => fail store_err(.Corrupted, "evidence record is not valid UTF-8")
+    }
+    text
+}

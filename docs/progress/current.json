@@ -1,22 +1,15 @@
 {
   "format": "progress/1",
-  "active": "0.1.1",
-  "status": "pending",
-  "last_verified": "0.1.0",
-  "revision": "f01-complete",
+  "active": "0.1.2",
+  "status": "active",
+  "last_verified": "0.1.1",
+  "revision": "f02-in-progress",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
-    "F01 (0.0.1-0.1.0) COMPLETE: E001-E020 all verified",
-    "blood check: ok",
-    "blood lint: 0 findings",
-    "blood test: 21/21 passed",
-    "E020 live demo from /tmp: exit 1 (7 vs 4), report/1 schema valid",
-    "E019 identical failure control: exit 3 (inconclusive)",
-    "Positive control (equivalent subjects): exit 0 (observed_ok)"
+    "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
+    "0.1.1: blood check, blood lint (0 findings), blood test (23/23), E021 & E022 verified"
   ],
   "open_questions": [],
-  "external_gates": [
-    "Publicación externa, tags y git push requieren autorización explícita del usuario"
-  ],
-  "next_action": "Iniciar Fase F02 con 0.1.1 · Almacén privado de evidencia (ADR-022, ADR-023, E021, E022)."
+  "external_gates": [],
+  "next_action": "Implementar 0.1.2 · Reproducción desde datos (inspect/replay sin procesos, E023, E024)."
 }
