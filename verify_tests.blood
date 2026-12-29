@@ -121,3 +121,52 @@ test "e038_live_verify_against_compiled_subjects_red_and_green_paths" {
         assert verify_subject_live(suite6, cat, "inv_apply_all")?.exit_code == EXIT_VIOLATION
     }
 }
+
+
+test "r3_verification_format_is_closed_and_serializer_rejects_invalid_cases" {
+    let spec = VerificationEvidenceSpec { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE, subject: "s1" }
+    let case1 = RecordedCase {
+        id: "c1"
+        input: parse_strict_json("{\"initial\":10}")?
+        series: [SubjectSeries { subject: "s1", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }]
+    }
+    let raw = serialize_verification_evidence(spec, [case1])?
+    assert parse_verification_recording(raw).is_some()
+
+    // Unknown field at root rejected (closed format).
+    let extra = raw.replace("\"format\":", "\"extra\":1,\"format\":")
+    assert parse_verification_recording(extra).is_none()
+
+    // Unknown field inside a case rejected.
+    let extra_case = raw.replace("\"id\":\"c1\",", "\"id\":\"c1\",\"extra\":1,")
+    assert parse_verification_recording(extra_case).is_none()
+
+    // Serializer refuses a case without exactly one subject series.
+    let bad_case = RecordedCase { id: "c1", input: Value.Null, series: [] }
+    let bad_res = try serialize_verification_evidence(
+        VerificationEvidenceSpec { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE, subject: "s1" },
+        [bad_case],
+    )
+    match bad_res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("one subject")
+    }
+
+    // Deep output value: wrapping it in verification/1 exceeds strict depth on readback.
+    let deep_src: str = "1"
+    for _ in 0..28 {
+        deep_src = "[${deep_src}]"
+    }
+    let deep_val = parse_strict_json(deep_src)?
+    let deep_case = RecordedCase {
+        id: "c_deep"
+        input: Value.Null
+        series: [SubjectSeries { subject: "s1", attempts: [Attempt.Val(deep_val.clone()), Attempt.Val(deep_val.clone()), Attempt.Val(deep_val)] }]
+    }
+    let deep_raw = serialize_verification_evidence(
+        VerificationEvidenceSpec { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE, subject: "s1" },
+        [deep_case],
+    )?
+    // The CLI now rejects this before persisting/announcing it (R3-A01).
+    assert parse_verification_recording(deep_raw).is_none()
+}

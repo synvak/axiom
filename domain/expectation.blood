@@ -182,45 +182,15 @@ priv fn evaluate_case_with_expectations(
 }
 
 priv fn evaluate_recording_with_expectations(rec: Recording, table: ExpectationTable) -> EvaluatedComparison {
-    let rs = RuleScope {
-        scope: rec.scope.clone()
-        domain: rec.domain.clone()
-        policy: rec.policy.clone()
-    }
-    let details: Vec<EvaluatedCase> = []
-    let outcomes: Vec<CaseOutcome> = []
-    for c in rec.cases {
-        let ev = evaluate_case_with_expectations(rs, c, table)
-        outcomes.push(ev.outcome.clone())
-        details.push(move ev)
-    }
-    let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, 0)
-    // M09: details must never contradict the definitive aggregate result
-    let aligned: Vec<EvaluatedCase> = []
-    for d in details {
-        let base = find_case_outcome(comparison.cases, d.outcome.case_id) ?? d.outcome.clone()
-        if base.category == .Inconclusive && d.outcome.category != .Inconclusive {
-            aligned.push(EvaluatedCase {
-                outcome: CaseOutcome {
-                    case_id: d.outcome.case_id.clone()
-                    input: d.outcome.input.clone()
-                    category: .Inconclusive
-                    partitions: d.outcome.partitions.clone()
-                    unstable_subjects: d.outcome.unstable_subjects.clone()
-                    error_subjects: d.outcome.error_subjects.clone()
-                    attempts_count: d.outcome.attempts_count
-                }
-                applied_rule_id: d.applied_rule_id.clone()
-                expected_canonical: d.expected_canonical.clone()
-                subject_verdicts: d.subject_verdicts.clone()
-            })
-        } else {
-            aligned.push(d.clone())
-        }
-    }
+    // R3-M04/M10: single projection path for compare, verify and replay. Contradictions are
+    // detected first (base finalized comparison), then expectations are applied over the
+    // definitive outcomes so details and subject_verdicts match replay exactly.
+    let cases_for_judge = rec.cases.clone()
+    let base = evaluate_recording(rec)
+    let judged = judge_evaluated_comparison(base, cases_for_judge, table)
     EvaluatedComparison {
-        comparison: move comparison
-        details: move aligned
+        comparison: judged.comparison
+        details: judged.details
     }
 }
 
@@ -334,6 +304,12 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
     }
     match root {
         .Object(entries) => {
+            // B03/R3: the metadata format is closed: reject unknown keys and invalid identifiers.
+            for e in entries {
+                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" {
+                    return .None
+                }
+            }
             let fmt = match obj_field(entries, "format") {
                 .Some(.Str(s)) => s
                 _ => return .None
@@ -349,24 +325,43 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
             let .Some(.Array(rule_vals)) = obj_field(entries, "active_rules") else {
                 return .None
             }
+            if rule_vals.len() > 100000 {
+                return .None
+            }
             let rules: Vec<ExpectationRule> = []
+            let seen_rules: Set<str> = Set.new()
+            let seen_identities: Set<str> = Set.new()
             for rv in rule_vals {
                 match rv {
                     .Object(re) => {
+                        if re.len() != 6 {
+                            return .None
+                        }
+                        for e in re {
+                            if e.key != "rule_id"
+                                && e.key != "scope"
+                                && e.key != "domain"
+                                && e.key != "policy"
+                                && e.key != "input"
+                                && e.key != "expected"
+                            {
+                                return .None
+                            }
+                        }
                         let rid = match obj_field(re, "rule_id") {
-                            .Some(.Str(s)) => s
+                            .Some(.Str(s)) if is_valid_id(s) && s != "genesis" => s
                             _ => return .None
                         }
                         let sc = match obj_field(re, "scope") {
-                            .Some(.Str(s)) => s
+                            .Some(.Str(s)) if is_valid_id(s) => s
                             _ => return .None
                         }
                         let dm = match obj_field(re, "domain") {
-                            .Some(.Str(s)) => s
+                            .Some(.Str(s)) if is_valid_id(s) => s
                             _ => return .None
                         }
                         let pol = match obj_field(re, "policy") {
-                            .Some(.Str(s)) => s
+                            .Some(.Str(s)) if s == PROFILE_VALUE => s
                             _ => return .None
                         }
                         let .Some(inp) = obj_field(re, "input") else {
@@ -375,7 +370,15 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
                         let .Some(exp) = obj_field(re, "expected") else {
                             return .None
                         }
+                        if !seen_rules.insert(rid.clone()) {
+                            return .None
+                        }
                         let rs = RuleScope { scope: move sc, domain: move dm, policy: move pol }
+                        let identity = compute_case_identity(rs, inp)
+                        let identity_key = "${rs.scope}|${rs.domain}|${rs.policy}|${identity.input_canonical}"
+                        if !seen_identities.insert(identity_key) {
+                            return .None
+                        }
                         rules.push(expectation_rule_new(rid, rs, inp, exp))
                     }
                     _ => return .None

@@ -54,9 +54,14 @@ test "domain_inventory_schema_reproducible_generation" {
 }
 
 test "a04_nested_array_explosion_exceeding_max_nodes_rejected_at_parse" {
-    // 300 x 300 = 90,000+ nodes > MAX_JSON_NODES (65,536) -> MUST fail at parse_domain_spec before generation!
-    let huge = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":300,\"items\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":300,\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}}}"
-    assert (try parse_domain_spec(huge)).is_err()
+    // 64 x 64 x 64 = 266,305 nodes > MAX_JSON_NODES (65,536), while every maxItems
+    // is within the allowed 0..64 range -> MUST fail specifically on the node bound.
+    let huge = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}}}}"
+    let res = try parse_domain_spec(huge)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("MAX_JSON_NODES")
+    }
 }
 
 test "a07_array_of_long_strings_within_node_limit_is_rejected_by_byte_bound" {
@@ -84,15 +89,14 @@ test "a07_array_of_long_strings_within_node_limit_is_rejected_by_byte_bound" {
 }
 
 test "a07_generated_case_value_bounded_never_exceeds_json_byte_limit" {
-    // Domain with maxItems below the worst-case limit but where max_items=64 of
-    // 30 KB strings would exceed bytes for bias=1; bounded generator falls back to
-    // min_items (bias 0) and always stays under the limit.
+    // 64 x 20 KB strings exceed 1 MiB for bias=1; bounded generator MUST enter the
+    // fallback and reduce to min_items=1, which stays under the limit.
     let s1: str = "z"
-    for _ in 0..10000 {
+    for _ in 0..20000 {
         s1.push("z")
     }
     let s2: str = "k"
-    for _ in 0..10000 {
+    for _ in 0..20000 {
         s2.push("k")
     }
     let spec = DomainSpec.Array {
@@ -102,11 +106,23 @@ test "a07_generated_case_value_bounded_never_exceeds_json_byte_limit" {
     }
     assert max_nodes_for_spec(spec) <= MAX_JSON_NODES
     assert max_bytes_for_spec(spec) > MAX_JSON_BYTES
-    // bias 1 requests max_items=64 (would be > 1 MiB) -> bounded generator reduces to min
     let b = generate_case_value_bounded(spec, 42, 1)
     assert b.is_some()
     if b is .Some(v) {
+        // fallback to the structural minimum (1 element), not 64
+        match v {
+            .Array(elems) => assert elems.len() == 1
+            _ => assert false
+        }
         assert canonical_json(v).len() <= MAX_JSON_BYTES
         assert validate_against_domain(spec, v)
     }
+
+    // Even the structural minimum exceeds the limit -> MUST return None (caller aborts).
+    let too_big = DomainSpec.Array {
+        item: Box.new(DomainSpec.StrEnum { values: [s1, s2] })
+        min_items: 64
+        max_items: 64
+    }
+    assert generate_case_value_bounded(too_big, 42, 0).is_none()
 }

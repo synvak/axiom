@@ -38,6 +38,10 @@ pub struct ReducedWitness {
     pub reduced_input: Value
     pub outcome: CaseOutcome
     pub recorded: RecordedCase
+    pub steps_tried: u64
+    pub accepted_steps: u64
+    pub rejected_steps: u64
+    pub degree: ShrinkDegree
 }
 
 priv fn opt_value_kind_tag(v: Option<Value>) -> str {
@@ -151,6 +155,23 @@ priv fn event_count_of(v: Value) -> u64 {
     }
 }
 
+priv fn recorded_has_budget_cancel(rec: Option<RecordedCase>) -> bool {
+    match rec {
+        .Some(r) => {
+            for ser in r.series {
+                for att in ser.attempts {
+                    match att {
+                        .Err(.Cancelled) => return true
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
 priv fn shrink_with_eval(
     spec: DomainSpec,
     original: Value,
@@ -185,10 +206,13 @@ priv fn shrink_with_eval(
             }
             steps_tried += 1
             let (out, rec) = eval_fn(cand.clone())
-            // M07: If runner budget was exhausted (Inconclusive/errored), stop immediately as Partial
+            // B-03: only a runner budget cancellation means exhaustion/Partial. A real
+            // subject error is just a rejected candidate, so try the remaining candidates.
             if out.category == .Inconclusive && !out.error_subjects.is_empty() {
-                budget_exhausted = true
-                break
+                if recorded_has_budget_cancel(rec.clone()) {
+                    budget_exhausted = true
+                    break
+                }
             }
             let sig = compute_signature(out, target_sig.policy)
             if sig == .Some(target_sig.clone()) {

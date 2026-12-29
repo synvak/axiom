@@ -238,6 +238,9 @@ priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError }
                 fail rec_err("unsupported decision format '$fmt'")
             }
             let event_id = expect_id_field(entries, "event_id")?
+            if event_id == "genesis" {
+                fail rec_err("'genesis' is reserved and cannot be a real event_id")
+            }
             let scope = expect_id_field(entries, "scope")?
             let domain = expect_id_field(entries, "domain")?
             let policy = expect_str_field(entries, "policy")?

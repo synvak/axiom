@@ -17,6 +17,7 @@ pub struct ReplayResult {
     pub processes_spawned: u64
     pub judgments_applied: u64
     pub observation_only: bool
+    pub fixture_origin: bool
 }
 
 priv fn count_missing_attempts(c: RecordedCase) -> u64 {
@@ -106,15 +107,17 @@ priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { Reco
         processes_spawned: 0
         judgments_applied: 0
         observation_only: true
+        fixture_origin: false
     }
 }
 
 // Intent-aware replay: applies the active rules captured with the stored recording over
 // the definitive (post contradiction detection) classification of each case.
-priv fn replay_from_raw_with_table(
+priv fn replay_from_raw_with_table_env(
     run_id: str,
     raw_json: str,
     table: ExpectationTable,
+    fixture_origin: bool,
 ) -> ReplayResult fails { RecordingError } {
     if !is_valid_id(run_id) {
         fail rec_err("invalid run_id '$run_id'")
@@ -139,33 +142,71 @@ priv fn replay_from_raw_with_table(
         processes_spawned: 0
         judgments_applied: applied
         observation_only: false
+        fixture_origin
     }
 }
 
-// Replay from store: loads the optional judgment metadata written next to the evidence.
-// If the recording was judged with active intent rules, replay applies the same rules
-// so a violation can never become a green result.
-priv fn replay_from_store(root: str, run_id: str) -> ReplayResult needs { std.sys.Fs } fails { StoreError, RecordingError } {
-    let raw = store_get_evidence(root, run_id)?
-    match store_get_evidence_side(root, run_id, EVIDENCE_META_SUFFIX) {
-        .Some(meta_raw) => {
-            // A01: if judgment metadata exists but cannot be parsed, refuse rather than
-            // silently falling back to observation-only (which could turn violation green).
-            let .Some(meta) = parse_recording_meta(meta_raw) else {
-                fail store_err(.Corrupted, "stored evidence judgment metadata is corrupted")
-            }
-            let table = ExpectationTable { rules: meta.active_rules }
-            replay_from_raw_with_table(run_id, raw, table)?
-        }
-        .None => replay_from_raw(run_id, raw)?
+priv fn replay_from_raw_with_table(
+    run_id: str,
+    raw_json: str,
+    table: ExpectationTable,
+) -> ReplayResult fails { RecordingError } {
+    replay_from_raw_with_table_env(run_id, raw_json, table, false)?
+}
+
+priv fn replay_from_raw_with_meta(
+    run_id: str,
+    raw_json: str,
+    meta: RecordingMeta,
+) -> ReplayResult fails { RecordingError } {
+    let fixture_origin = match meta.store_env {
+        .FixtureDemo => true
+        .Production => false
     }
+    replay_from_raw_with_table_env(run_id, raw_json, ExpectationTable { rules: meta.active_rules.clone() }, fixture_origin)?
+}
+
+// R3-C01: shared strict loader for any stored evidence item. The primary bytes must pass
+// their digest and the companion judgment metadata must exist, parse with the closed schema,
+// and match the immutable evidence id (which binds primary bytes + metadata bytes).
+priv fn load_store_evidence_bundle(
+    root: str,
+    run_id: str,
+) -> (str, RecordingMeta) needs { std.sys.Fs } fails { StoreError } {
+    let raw = store_get_evidence(root, run_id)?
+    let meta_opt = store_get_evidence_side_checked(root, run_id, EVIDENCE_META_SUFFIX)?
+    let .Some(meta_raw) = meta_opt else {
+        fail store_err(.Corrupted, "stored evidence is missing its judgment metadata")
+    }
+    let .Some(meta) = parse_recording_meta(meta_raw) else {
+        fail store_err(.Corrupted, "stored evidence judgment metadata is corrupted")
+    }
+    let witness_opt = store_get_evidence_side_checked(root, run_id, EVIDENCE_WITNESS_SUFFIX)?
+    let witness_tag = match witness_opt {
+        .Some(w) => w
+        .None => ""
+    }
+    let expected_id = make_bounded_id("ev", "$raw|$meta_raw|$witness_tag")
+    if expected_id != run_id {
+        fail store_err(.Corrupted, "stored evidence judgment metadata does not match its evidence id")
+    }
+    (raw, meta)
+}
+
+// Replay from store: every AXIOM-produced evidence item has companion judgment metadata whose
+// bytes are bound into the evidence_id. Missing, unreadable, malformed, or mismatched metadata
+// fails closed instead of silently downgrading to an observation-only result.
+priv fn replay_from_store(root: str, run_id: str) -> ReplayResult needs { std.sys.Fs } fails { StoreError, RecordingError } {
+    let (raw, meta) = load_store_evidence_bundle(root, run_id)?
+    replay_from_raw_with_meta(run_id, raw, meta)?
 }
 
 priv fn render_replay_text(rep: ReplayResult) -> str {
     let out = std.bytes.Bytes.new()
     // B02: single coherent header for replay (no duplicated 'AXIOM compare' header)
     let judgment_note = if rep.observation_only { "observation_only" } else { "judgments_applied=${rep.judgments_applied}" }
-    out.push_str("AXIOM replay · run=${rep.run_id} · scope=${rep.comparison.scope} · status=${rep.comparison.status} · exit=${rep.comparison.exit_code} · processes_spawned=${rep.processes_spawned} · $judgment_note\n")
+    let source_note = if rep.fixture_origin { " · source=fixture" } else { "" }
+    out.push_str("AXIOM replay · run=${rep.run_id} · scope=${rep.comparison.scope} · status=${rep.comparison.status} · exit=${rep.comparison.exit_code} · processes_spawned=${rep.processes_spawned} · $judgment_note$source_note\n")
     out.push_str(render_report_counts_line(rep.comparison))
     for c in rep.comparison.cases {
         match c.category {
@@ -192,7 +233,8 @@ priv fn render_replay_text(rep: ReplayResult) -> str {
             out.push_str("  case '${s.case_id}': missing_attempts=${s.missing_attempts}\n")
         }
         if s.applied_rule_id is .Some(rid) {
-            out.push_str("  case '${s.case_id}': applied_rule=$rid\n")
+            let safe_rule = sanitize_diagnostic(rid)
+            out.push_str("  case '${s.case_id}': applied_rule=$safe_rule\n")
         }
         if s.signature is .Some(sig) {
             let safe_path = sanitize_diagnostic(sig.first_diff_path)

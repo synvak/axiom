@@ -139,3 +139,42 @@ test "a12_signature_distinguishes_value_types_at_first_diff_path" {
     assert sig_str.is_some()
     assert sig_int != sig_str
 }
+
+test "r3_shrink_real_subject_error_is_rejected_candidate_not_budget_exhaustion" {
+    let schema_json = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"initial_stock\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":10},\"events\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"order_id\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"quantity\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}},\"required\":[\"order_id\",\"quantity\"]},\"minItems\":1,\"maxItems\":4}},\"required\":[\"initial_stock\",\"events\"]}"
+    let spec = parse_domain_spec(schema_json)?
+    let original = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":99,\"quantity\":0},{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+    let orig_out = eval_inventory_in_memory(original)
+    let .Some(sig) = compute_signature(orig_out, PROFILE_VALUE) else {
+        assert false
+        return ()
+    }
+    let target_two = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+    let target_canon = canonical_json(target_two)
+    // Simulate a real subject error (timeout, NOT a budget Cancelled) on the first candidate.
+    let res = shrink_with_eval(spec, original, sig, 20) { cand =>
+        if canonical_json(cand) == target_canon {
+            let err_out = CaseOutcome {
+                case_id: "probe"
+                input: cand.clone()
+                category: .Inconclusive
+                partitions: []
+                unstable_subjects: []
+                error_subjects: ["a"]
+                attempts_count: 3
+            }
+            let err_rec = RecordedCase {
+                id: "probe"
+                input: cand.clone()
+                series: [SubjectSeries { subject: "a", attempts: [Attempt.Err(.Timeout), Attempt.Err(.Timeout), Attempt.Err(.Timeout)] }]
+            }
+            (err_out, .Some(err_rec))
+        } else {
+            (eval_inventory_in_memory(cand), .None)
+        }
+    }
+    // Must NOT declare Partial budget exhaustion; the real error candidate is simply rejected.
+    assert res.degree == .None
+    assert res.accepted_steps == 0
+    assert res.rejected_steps >= 1
+}

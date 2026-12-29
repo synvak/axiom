@@ -69,6 +69,43 @@ priv fn render_report_counts_line(res: ComparisonResult) -> str {
     "counts: planned=${res.counts.planned} ok=${res.counts.ok} needs_decision=${res.counts.needs_decision} violation=${res.counts.violation} inconclusive=${res.counts.inconclusive} skipped=${res.counts.skipped} attempts=${res.attempts}\n"
 }
 
+priv const MAX_REPORT_TEXT_BYTES: u64 = 262144
+
+priv fn bound_report_text(text: str) -> str {
+    if text.len() <= MAX_REPORT_TEXT_BYTES {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(MAX_REPORT_TEXT_BYTES - 32)
+    "${text[0..cut]}\n[truncated]\n"
+}
+
+priv fn render_report_text_mode_with_identity(res: ComparisonResult, mode: str, source: str, evidence_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("AXIOM $mode · scope=${res.scope} · status=${res.status} · exit=${res.exit_code} · source=$source · evidence_id=$evidence_id\n")
+    out.push_str(render_report_counts_line(res))
+    for c in res.cases {
+        match c.category {
+            .NeedsDecision => {
+                out.push_str("case '${c.case_id}': needs_decision (no winner selected)\n")
+                out.push_str("  input: ${canonical_json(c.input)}\n")
+                for p in c.partitions {
+                    let subjs = std.text.join(p.subjects, ", ")
+                    out.push_str("  partition [${subjs}] => ${p.canonical}\n")
+                }
+            }
+            .Inconclusive => {
+                out.push_str("case '${c.case_id}': inconclusive\n")
+            }
+            .Violation => {
+                out.push_str("case '${c.case_id}': violation\n")
+            }
+            .ObservedOk => {}
+            .Skipped => {}
+        }
+    }
+    bound_report_text(out.to_str() ?? "")
+}
+
 priv fn render_report_text_mode(res: ComparisonResult, mode: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("AXIOM $mode · scope=${res.scope} · status=${res.status} · exit=${res.exit_code}\n")
@@ -93,7 +130,7 @@ priv fn render_report_text_mode(res: ComparisonResult, mode: str) -> str {
             .Skipped => {}
         }
     }
-    out.to_str() ?? ""
+    bound_report_text(out.to_str() ?? "")
 }
 
 priv fn render_report_text(res: ComparisonResult) -> str {

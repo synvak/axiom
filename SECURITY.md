@@ -13,6 +13,15 @@ AXIOM treats all external inputs — recorded JSON files, domain schemas, subjec
 - **Path traversal prevention:** Evidence and run identifiers are strictly validated (`^[a-zA-Z0-9_-]{1,64}$`) before constructing filesystem paths.
 - **Human authority separation:** Proposals, imported recordings, and agent outputs cannot grant execution, approval, or publication authority.
 - **Offline by default:** AXIOM makes zero outbound network calls during normal execution.
+- **Fixture/production approval isolation:** Fixture stores are physically marked (`.fixture-demo`) and cannot be loaded in production mode. The CLI only provides `confirm-fixture` behind `--fixture-demo`; production confirmation requires an external approver-supplied `ApprovalSource` through `confirm_proposal_to_store` (package-internal port) with event-bound proofs.
+
+## Cryptographic Scope (Non-Cryptographic Digests)
+
+AXIOM uses **64-bit FNV-1a** for deterministic case identities, evidence digests, approval binding digests, and binary content pins. These values are consistency and corruption detectors, not cryptographic hash functions or digital signatures. An attacker who can write to the local store, evidence directory, catalog binaries, or config can also rewrite the corresponding digests. Operators must protect these paths with OS permissions and trusted backups.
+
+## Local Threat Model
+
+AXIOM is designed for a single operator on a local machine. It defends against untrusted input data, malformed JSON, stale or partial writes, inconsistent judge metadata, accidental rule overwrites, and an agent/CLI attempting to confirm business decisions on its own. It does **not** defend against a malicious local user with filesystem write access, process-memory inspection, binary replacement before pinning, or a compromised OS; those require OS-level isolation and external signing/attestation infrastructure.
 
 ## Reporting a Vulnerability
 

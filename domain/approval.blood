@@ -31,17 +31,17 @@ pub struct ApprovalError {
 
 @derive(Eq, Show)
 pub struct ApprovalProof {
-    pub approval_ref: str
-    pub origin: ApprovalOrigin
-    pub bound_action: DecisionAction
-    pub bound_proposal_id: str
-    pub bound_case_id: str
-    pub bound_scope: RuleScope
-    pub bound_base_head: str
-    pub bound_previous: Option<str>
-    pub bound_input_canonical: str
-    pub bound_expected_canonical: Option<str>
-    pub bound_digest: u64
+    priv approval_ref: str
+    priv origin: ApprovalOrigin
+    priv bound_action: DecisionAction
+    priv bound_proposal_id: str
+    priv bound_case_id: str
+    priv bound_scope: RuleScope
+    priv bound_base_head: str
+    priv bound_previous: Option<str>
+    priv bound_input_canonical: str
+    priv bound_expected_canonical: Option<str>
+    priv bound_digest: u64
 }
 
 @derive(Eq)
@@ -242,6 +242,9 @@ priv fn authorize_decision_event(
     if proof.bound_previous != ev.previous {
         fail appr_err(.ContentTampered, "approval previous does not match decision event")
     }
+    if proof.bound_proposal_id != ev.event_id {
+        fail appr_err(.ContentTampered, "approval proof is bound to a different event_id")
+    }
     if proof.bound_case_id != ev.case_id {
         fail appr_err(.ContentTampered, "case_id modified after approval")
     }
@@ -250,7 +253,20 @@ priv fn authorize_decision_event(
         .Some(v) => .Some(canonical_json(v))
         .None => .None
     }
-    if proof.bound_input_canonical != current_input || proof.bound_expected_canonical != current_expected {
+    let current_digest = binding_digest(
+        ev.action,
+        ev.event_id,
+        ev.case_id,
+        ev.rule_scope,
+        ev.base_head,
+        ev.previous,
+        current_input,
+        current_expected,
+    )
+    if proof.bound_digest != current_digest
+        || proof.bound_input_canonical != current_input
+        || proof.bound_expected_canonical != current_expected
+    {
         fail appr_err(.ContentTampered, "decision event content modified after approval")
     }
     proof

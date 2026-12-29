@@ -3,19 +3,19 @@
   "active": "0.2.0",
   "status": "in_review",
   "last_verified": "0.1.9",
-  "revision": "feat/f02-intent-memory@60a68e8+round2-fixes-uncommitted",
+  "revision": "feat/f02-intent-memory@667b292+round3-fixes (commit siguiente en la rama)",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
-    "Round 1 blind adversarial review (gpt-6.3-astra medium on 6eca1e5): 5C, 14A, 14M, 5B -> ALL 5C + P0/P1/P2 fixed in 60a68e8 (57/57 tests, 0 lint)",
-    "Round 2 blind adversarial review (gpt-6.3-astra medium on 60a68e8): 0C, 8A, 10M, 3B -> REQUEST CHANGES (blocked from merge to main)",
-    "Round 2 fixes implemented in working tree (uncommitted): A01-A08, M01-M10, B01-B03 fixed with regression tests -> blood check ok, blood lint 0 findings, blood test 77/77 passed, blood build ok"
+    "Round 1 blind adversarial review (gpt-6.3-astra medium on 6eca1e5): 5C, 14A, 14M, 5B -> ALL 5C + P0/P1/P2 fixed in 60a68e8",
+    "Round 2 blind adversarial review (gpt-6.3-astra medium on 60a68e8): 0C, 8A, 10M, 3B -> ALL fixed in 667b292 with regression tests",
+    "Round 3 self blind reviews (full product audit + Round 2 diff review): C/A/M/B findings -> all fixed in working tree with regression tests; blood check ok, blood lint 0 findings, blood test 95/95 passed (cold cache), blood build ok"
   ],
   "open_questions": [],
   "external_gates": [
-    "Self blind adversarial review of the uncommitted Round 2 fixes (subagent launched then stopped by user)",
+    "Commit Round 3 fixes and relaunch fresh blind self-review until 0C/0A/0M",
     "External blind adversarial review (Round 3, model indicated by user) on the next HEAD",
-    "Commit changes, update PR to main and merge only after CI green and Round 3 clean"
+    "Update PR to main and merge only after CI green and external review clean"
   ],
-  "next_action": "Continuar en nueva sesion: revisar/commitear los cambios de Ronda 2 en feat/f02-intent-memory, ejecutar auto-revision adversarial ciega, luego pedir Ronda 3 externa y abrir/actualizar PR a main. Leer docs/HANDOFF.md."
+  "next_action": "Continuar en nueva sesion: commitear los fixes de Ronda 3 en feat/f02-intent-memory, relanzar auto-revision adversarial ciega, luego pedir Ronda 3 externa y abrir/actualizar PR a main. Leer docs/HANDOFF.md."
 }

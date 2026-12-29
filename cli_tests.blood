@@ -154,6 +154,8 @@ test "b01_b02_b03_version_sanitize_utf8_and_single_replay_header" {
         assert v.stdout.contains("proposal=proposal/1")
         assert v.stdout.contains("decision=decision/1")
         assert v.stdout.contains("suite=suite/1")
+        assert v.stdout.contains("verification=verification/1")
+        assert v.stdout.contains("recording_meta=recording_meta/1")
 
         // B01: multibyte UTF-8 character straddling the truncation boundary is never cut
         // 'é' is 2 bytes; 300 'é' = 600 bytes. Truncation at 256 must yield valid UTF-8.
@@ -172,5 +174,63 @@ test "b01_b02_b03_version_sanitize_utf8_and_single_replay_header" {
         assert txt.starts_with("AXIOM replay")
         assert !txt.contains("AXIOM compare")
         assert txt.contains("counts: planned=1")
+    }
+}
+
+
+test "r3_sanitize_caps_final_bytes_and_escapes_c1_controls" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let long: str = ""
+        for _ in 0..300 {
+            long.push("\t")
+        }
+        let san = sanitize_diagnostic(long)
+        assert san.len() <= 256
+        assert san.ends_with("...")
+        assert !san.contains("\t")
+
+        // U+0085 (UTF-8 C2 85) is a C1 control and must be neutralized.
+        let c1 = "\u{85}"
+        assert sanitize_diagnostic(c1) == "?"
+
+        // Report text is globally bounded and declares truncation.
+        let big: str = "a"
+        for _ in 0..20 {
+            big = "${big}${big}"
+        }
+        let bounded = bound_report_text(big)
+        assert bounded.len() <= MAX_REPORT_TEXT_BYTES
+        assert bounded.ends_with("[truncated]\n")
+    }
+}
+
+test "r3_resolve_multiple_questions_requires_explicit_question_and_rejects_orphan_flags" {
+    provide { std.sys.Host } {
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]},{\"id\":\"c2\",\"input\":{\"initial\":20},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":8}},{\"kind\":\"value\",\"value\":{\"stock\":8}},{\"kind\":\"value\",\"value\":{\"stock\":8}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("target/r3_multi_q.json", rec)?
+        let ambiguous = dispatch_cli([
+            "resolve", "--recorded", "target/r3_multi_q.json", "--option", "1",
+        ])
+        assert ambiguous.exit_code == EXIT_REJECTED
+        assert ambiguous.stderr.contains("multiple open questions")
+
+        let chosen = dispatch_cli([
+            "resolve", "--recorded", "target/r3_multi_q.json",
+            "--question", "q_2", "--option", "1", "--proposal-id", "p_q2",
+        ])
+        assert chosen.exit_code == EXIT_OK
+        let prop = parse_proposal(chosen.stdout)?
+        assert prop.case_id == "c2"
+
+        // --fixture-demo without --store has no effect and is rejected.
+        let orphan = dispatch_cli([
+            "resolve", "--recorded", "target/r3_multi_q.json", "--fixture-demo",
+        ])
+        assert orphan.exit_code == EXIT_REJECTED
+        assert orphan.stderr.contains("requires '--store")
+        let orphan_cmp = dispatch_cli([
+            "compare", "--recorded", "target/r3_multi_q.json", "--fixture-demo",
+        ])
+        assert orphan_cmp.exit_code == EXIT_REJECTED
     }
 }

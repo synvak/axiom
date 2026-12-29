@@ -219,3 +219,78 @@ test "m10_constants_live_in_domain_and_shared_engine_agrees_between_compare_and_
     assert judged.details[0].outcome.category == .Violation
     assert judged.details[0].applied_rule_id == .Some("e_shared")
 }
+
+test "r3_recording_meta_parser_is_closed_and_rejects_invalid_ids" {
+    let base_rule = "{\"rule_id\":\"e1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7}}"
+    let good = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[${base_rule}]}"
+    assert parse_recording_meta(good).is_some()
+
+    // Unknown root field
+    let extra_root = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"extra\":1}"
+    assert parse_recording_meta(extra_root).is_none()
+
+    // Unknown rule field
+    let extra_rule = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[{\"rule_id\":\"e1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7},\"extra\":1}]}"
+    assert parse_recording_meta(extra_rule).is_none()
+
+    // Control characters / newlines in rule_id are invalid identifiers (no terminal injection)
+    let injected = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[{\"rule_id\":\"e1\\nFAKE\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7}}]}"
+    assert parse_recording_meta(injected).is_none()
+
+    // Wrong policy, reserved genesis id, duplicate identity
+    let wrong_policy = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[{\"rule_id\":\"e1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"other-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7}}]}"
+    assert parse_recording_meta(wrong_policy).is_none()
+    let genesis = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[{\"rule_id\":\"genesis\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7}}]}"
+    assert parse_recording_meta(genesis).is_none()
+    let dup = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[${base_rule},{\"rule_id\":\"e2\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":4}}]}"
+    assert parse_recording_meta(dup).is_none()
+    let bad_env = "{\"format\":\"recording_meta/1\",\"store_env\":\"other\",\"active_rules\":[]}"
+    assert parse_recording_meta(bad_env).is_none()
+}
+
+test "r3_replay_recorded_applies_sibling_meta_and_never_false_greens" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let rule = expectation_rule_new("e_sibling", rs, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [rule] })
+        std.sys.write_text("/sibling_ev.json", rec)?
+        std.sys.write_text("/sibling_ev.meta.json", meta)?
+
+        let out = handle_replay(["replay", "--recorded", "/sibling_ev.json", "--format", "json"])
+        assert out.exit_code == EXIT_VIOLATION
+        assert out.stdout.contains("\"status\":\"violation\"")
+        assert out.stderr.is_empty()
+
+        // Corrupt sibling metadata must fail closed, not degrade to observation-only.
+        std.sys.write_text("/sibling_ev.meta.json", "{\"format\":\"recording_meta/1\"}")?
+        let bad = handle_replay(["replay", "--recorded", "/sibling_ev.json", "--format", "json"])
+        assert bad.exit_code == EXIT_REJECTED
+        assert bad.stdout.is_empty()
+        assert bad.stderr.contains("metadata")
+    }
+}
+
+test "r3_compare_and_replay_details_agree_on_contradiction_with_rule" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"descuentos\",\"domain\":\"cents-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"line\",\"cart\"],\"cases\":[{\"id\":\"one\",\"input\":{\"cents\":[10],\"percent\":10},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]}]},{\"id\":\"two\",\"input\":{\"percent\":10,\"cents\":[10]},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]}]}]}"
+    let rec = parse_recording(rec_json)?
+    let rs = RuleScope { scope: "descuentos", domain: "cents-1", policy: PROFILE_VALUE }
+    let rule = expectation_rule_new("e_m09", rs, parse_strict_json("{\"cents\":[10],\"percent\":10}")?, parse_strict_json("{\"total\":9}")?)
+    let table = ExpectationTable { rules: [move rule] }
+    let ev = evaluate_recording_with_expectations(rec, table)
+    let dir = judge_evaluated_comparison(evaluate_recording(rec), rec.cases.clone(), table)
+    assert ev.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert ev.details.len() == 2
+    assert ev.details == dir.details
+    // Contradiction verdicts must include Unstable for every subject, never a bare Violated.
+    for d in ev.details {
+        assert d.outcome.category == .Inconclusive
+        let unstable_count: u64 = 0
+        for v in d.subject_verdicts {
+            if v.kind == .Unstable {
+                unstable_count += 1
+            }
+        }
+        assert unstable_count == 2
+    }
+}

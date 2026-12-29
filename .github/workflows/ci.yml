@@ -44,20 +44,20 @@ jobs:
       - name: Lint (zero warnings policy)
         run: blood lint
 
-      - name: Build synthetic Blood subjects for runner tests
+      - name: Build synthetic Blood subjects and CLI binary for tests
         run: |
           mkdir -p target/subjects
-          for s in inv_dedup inv_apply_all bad_trailing bad_hang; do
+          for s in inv_dedup inv_apply_all bad_trailing bad_hang noisy; do
             (cd "subjects/${s}" && blood build -o "${GITHUB_WORKSPACE}/target/subjects/${s}")
           done
+          # E2E tests exercise the real binary from a clean checkout, so it must exist before blood test.
+          blood build -o target/axiom
 
       - name: Run full test suite
         run: blood test
 
-      - name: Build CLI binary & smoke-test from empty directory
+      - name: Smoke-test CLI binary from empty directory
         run: |
-          mkdir -p target
-          blood build -o target/axiom
           empty_dir="$(mktemp -d)"
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --help >/dev/null)
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --version)

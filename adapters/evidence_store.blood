@@ -250,43 +250,18 @@ priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } f
     text
 }
 
-// Optional companion records of an evidence item (active intent rules at judgment time
-// and reduced witnesses). Stored apart from the recording so recording/1 stays intact.
-@derive(Eq)
-priv struct EvidenceSideSpec {
-    pub root: str
-    pub run_id: str
-    pub suffix: str
-}
-
-priv fn store_put_evidence_side(
-    side: EvidenceSideSpec,
-    payload_json: str,
-) -> bool needs { std.sys.Fs } {
-    if !is_valid_id(side.run_id) {
-        return false
-    }
-    if payload_json.len() > MAX_JSON_BYTES {
-        return false
-    }
-    let dir = std.path.join(side.root, "evidence")
-    let path = std.path.join(dir, "${side.run_id}${side.suffix}.json")
-    try {
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(payload_json))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
 // Companion record reader (e.g. judgment metadata or reduction witnesses) stored apart
 // from the recording so recording/1 stays intact.
+priv fn evidence_side_path(root: str, run_id: str, suffix: str) -> str {
+    let dir = std.path.join(root, "evidence")
+    std.path.join(dir, "${run_id}${suffix}.json")
+}
+
 priv fn store_get_evidence_side(root: str, run_id: str, suffix: str) -> Option<str> needs { std.sys.Fs } {
     if !is_valid_id(run_id) {
         return .None
     }
-    let dir = std.path.join(root, "evidence")
-    let path = std.path.join(dir, "$run_id$suffix.json")
+    let path = evidence_side_path(root, run_id, suffix)
     let present = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => false
     }
@@ -297,4 +272,228 @@ priv fn store_get_evidence_side(root: str, run_id: str, suffix: str) -> Option<s
         .Ok(t) => .Some(move t)
         .Err(_) => .None
     }
+}
+
+// R3: strict reader used by replay/resolve. Missing companion is .None, while any
+// I/O error, size excess or invalid UTF-8 is a hard failure (never silently downgraded).
+priv fn store_get_evidence_side_checked(
+
+    root: str,
+    run_id: str,
+    suffix: str,
+) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    if !is_valid_id(run_id) {
+        fail store_err(.InvalidId, "invalid run_id")
+    }
+    let path = evidence_side_path(root, run_id, suffix)
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence companion record")
+    }
+    if !present {
+        return .None
+    }
+    let text = read_text_bounded(path, MAX_JSON_BYTES)?
+    .Some(move text)
+}
+
+// R3-C01/M01: publish the primary evidence together with its judgment metadata and optional
+// witness sidecar as one locked operation. Existing records are verified byte-for-byte and
+// never silently overwritten; any failure while creating a new record removes every file
+// written during this transaction.
+pub struct EvidenceBundleInput {
+    pub payload_json: str
+    pub meta_json: str
+    pub witness_opt: Option<str>
+}
+
+priv fn store_put_evidence_bundle(
+    root: str,
+    run_id: str,
+    bundle: EvidenceBundleInput,
+) needs { std.sys.Fs } fails { StoreError } {
+    let payload_json = bundle.payload_json
+    let meta_json = bundle.meta_json
+    let witness_opt = bundle.witness_opt
+    if !is_valid_id(run_id) {
+        fail store_err(.InvalidId, "invalid run_id")
+    }
+    if payload_json.len() > MAX_JSON_BYTES {
+        fail store_err(.Corrupted, "evidence payload exceeds 1 MiB limit")
+    }
+    if meta_json.len() > MAX_JSON_BYTES {
+        fail store_err(.Corrupted, "evidence metadata exceeds 1 MiB limit")
+    }
+    match witness_opt {
+        .Some(wj) => {
+            if wj.len() > MAX_JSON_BYTES {
+                fail store_err(.Corrupted, "evidence witness exceeds 1 MiB limit")
+            }
+        }
+        .None => {}
+    }
+
+    let dir = std.path.join(root, "evidence")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create evidence directory")
+    }
+    let lock_fd = try { std.sys.Fs.open(evidence_lock_path(root), .ReadWriteCreate)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "failed to acquire exclusive evidence lock")
+    }
+
+    let path = evidence_file_path(root, run_id)
+    let dpath = evidence_digest_path(root, run_id)
+    let mpath = evidence_side_path(root, run_id, EVIDENCE_META_SUFFIX)
+    let wpath = evidence_side_path(root, run_id, EVIDENCE_WITNESS_SUFFIX)
+
+    let exists_main = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check existing evidence record")
+        }
+    }
+
+    if exists_main {
+        let existing = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing != payload_json {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, "evidence id already exists with different bytes")
+        }
+        let digest_present = try { std.sys.Fs.exists(dpath)? } catch {
+            std.sys.IoError { .. } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to check existing evidence digest")
+            }
+        }
+        if !digest_present {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record is missing its integrity digest")
+        }
+        let existing_digest = try { read_text_bounded(dpath, 256)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing_digest != compute_bytes_digest_str(existing) {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record does not match its integrity digest")
+        }
+        let meta_present = try { std.sys.Fs.exists(mpath)? } catch {
+            std.sys.IoError { .. } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to check existing evidence metadata")
+            }
+        }
+        if !meta_present {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record is missing its judgment metadata")
+        }
+        let existing_meta = try { read_text_bounded(mpath, MAX_JSON_BYTES)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing_meta != meta_json {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, "evidence id already exists with different judgment metadata")
+        }
+        match witness_opt {
+            .Some(wj) => {
+                let witness_present = try { std.sys.Fs.exists(wpath)? } catch {
+                    std.sys.IoError { .. } => {
+                        unlock_and_close_fd(move lock_fd)
+                        fail store_err(.IoFailure, "failed to check existing evidence witnesses")
+                    }
+                }
+                if !witness_present {
+                    unlock_and_close_fd(move lock_fd)
+                    fail store_err(.Corrupted, "existing evidence record is missing its reduction witnesses")
+                }
+                let existing_w = try { read_text_bounded(wpath, MAX_JSON_BYTES)? } catch {
+                    StoreError { kind, message } => {
+                        unlock_and_close_fd(move lock_fd)
+                        fail store_err(kind, message)
+                    }
+                }
+                if existing_w != wj {
+                    unlock_and_close_fd(move lock_fd)
+                    fail store_err(.Conflict, "evidence id already exists with different reduction witnesses")
+                }
+            }
+            .None => {}
+        }
+        let _ = unlock_and_close_fd(move lock_fd)
+        return
+    }
+
+    // New record: write companions first, then digest, and publish the primary payload last
+    // so a partial write is never visible as valid evidence.
+    let wrote_meta = false
+    let wrote_witness = false
+    let wrote_digest = false
+
+    match witness_opt {
+        .Some(wj) => {
+            let ok = try { std.sys.Fs.write_atomic(wpath, std.bytes.of_str(wj))?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !ok {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to write evidence reduction witnesses")
+            }
+            wrote_witness = true
+        }
+        .None => {}
+    }
+    let ok_meta = try { std.sys.Fs.write_atomic(mpath, std.bytes.of_str(meta_json))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok_meta {
+        if wrote_witness { let _ = remove_quiet(wpath) }
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence judgment metadata")
+    }
+    wrote_meta = true
+
+    let digest_str = compute_bytes_digest_str(payload_json)
+    let ok_digest = try { std.sys.Fs.write_atomic(dpath, std.bytes.of_str(digest_str))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok_digest {
+        if wrote_meta { let _ = remove_quiet(mpath) }
+        if wrote_witness { let _ = remove_quiet(wpath) }
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence integrity digest")
+    }
+    wrote_digest = true
+
+    let ok_data = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(payload_json))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok_data {
+        if wrote_digest { let _ = remove_quiet(dpath) }
+        if wrote_meta { let _ = remove_quiet(mpath) }
+        if wrote_witness { let _ = remove_quiet(wpath) }
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence atomically")
+    }
+    let _ = unlock_and_close_fd(move lock_fd)
 }

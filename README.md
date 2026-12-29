@@ -67,10 +67,16 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 ### Build & verify from source
 
 ```sh
+# Build subjects + CLI first when running the full suite from a clean checkout
+mkdir -p target/subjects
+for s in inv_dedup inv_apply_all bad_trailing bad_hang noisy; do
+  (cd "subjects/${s}" && blood build -o "../../target/subjects/${s}")
+done
+blood build -o target/axiom
+
 blood check
 blood lint
 blood test
-blood build -o target/axiom
 ./target/axiom --version
 ```
 
@@ -142,7 +148,7 @@ flowchart TD
 | Phase | Versions | Goal | Status |
 |---|---|---|---|
 | **F01** | `0.0.1` – `0.1.0` | Viability, strict JSON, canonical diff, supervised runner, shrinking & live CLI | Verified (`v0.1.0`) |
-| **F02** | `0.1.1` – `0.2.0` | Intent Memory: private evidence store, data replay, proposals, human authority & `verify` | In progress (`0.1.1`) |
+| **F02** | `0.1.1` – `0.2.0` | Intent Memory: private evidence store, data replay, proposals, human authority & `verify` | In review (`0.2.0` PR) |
 | **F03** | `0.2.1` – `0.3.0` | Bounded local stdio MCP server reusing the exact same engine | Planned |
 | **F04** | `0.3.1` – `0.4.0` | PR summary, strict CI profile & protected rule provenance | Planned |
 | **F05–F06** | `0.4.1` – `0.6.0` | Boundary generation, stateful sequences, block/tree shrinking & question grouping | Planned |
@@ -158,6 +164,12 @@ flowchart TD
 ## Security
 
 See [SECURITY.md](SECURITY.md) for our threat model, trust boundaries, and vulnerability reporting process.
+
+**Important scope notes:**
+
+- **Non-cryptographic digests:** AXIOM uses 64-bit FNV-1a digests for deterministic IDs, integrity checks, and content pins. They detect accidental corruption and consistency mismatches; they are **not** cryptographic signatures and do not defend against an adversary who can write to the local store or binaries.
+- **Local threat model:** The private evidence/decision stores protect against accidental overwrites, partial writes, inconsistent metadata, and agent/CLI misuse on a single operator machine. Protect the store directory with OS permissions and backups; AXIOM does not replace filesystem access control.
+- **Production approval boundary:** The CLI exposes only `axiom confirm-fixture` and requires `--fixture-demo`; it can never confirm a production decision. Production confirmation requires an external approver supplying an `ApprovalSource` through the internal approval port (`confirm_proposal_to_store`), with proofs bound to the exact proposal/event. No agent command auto-approves business rules.
 
 ## Contributing
 

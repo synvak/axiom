@@ -90,3 +90,43 @@ test "e034_tampered_digit_after_review_invalidates_approval_proof" {
         .Err(e) => assert e.kind == .ContentTampered
     }
 }
+
+test "r3_event_approval_proof_is_bound_to_exact_event_id" {
+    let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+    let inp = parse_strict_json("{\"initial_stock\":10}")?
+    let ev1 = DecisionEvent {
+        event_id: "e_bound_1"
+        rule_scope: rs.clone()
+        base_head: "genesis"
+        case_id: "duplicate"
+        input: inp.clone()
+        approval_ref: "demo_bound"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(parse_strict_json("{\"stock\":7}")?)
+    }
+    let proof = issue_event_approval_proof(ev1, .Fixture)?
+    let source = ApprovalSource { proofs: [proof] }
+    let ok = authorize_decision_event(ev1, source, .FixtureDemo)?
+    assert ok.bound_proposal_id == "e_bound_1"
+
+    // Same content and approval_ref, different event_id: previous proof cannot be reused.
+    let ev2 = DecisionEvent {
+        event_id: "e_bound_2"
+        rule_scope: rs
+        base_head: "genesis"
+        case_id: "duplicate"
+        input: inp
+        approval_ref: "demo_bound"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(parse_strict_json("{\"stock\":7}")?)
+    }
+    let reused = try authorize_decision_event(ev2, source, .FixtureDemo)
+    match reused {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .ContentTampered
+    }
+}

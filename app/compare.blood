@@ -116,7 +116,25 @@ pub fn serialize_recording_json(
     canonical_json(root)
 }
 
-priv fn serialize_witnesses_json(witnesses: [ReducedWitness]) -> Option<str> {
+priv fn category_tag(cat: CaseCategory) -> str {
+    match cat {
+        .ObservedOk => "observed_ok"
+        .NeedsDecision => "needs_decision"
+        .Violation => "violation"
+        .Inconclusive => "inconclusive"
+        .Skipped => "skipped"
+    }
+}
+
+priv fn shrink_degree_tag(d: ShrinkDegree) -> str {
+    match d {
+        .None => "none"
+        .Partial => "partial"
+        .OneMinimal => "one_minimal"
+    }
+}
+
+priv fn serialize_witnesses_json(witnesses: [ReducedWitness], secondary_attempts: u64) -> Option<str> fails { VerifyError } {
     if witnesses.is_empty() {
         return .None
     }
@@ -135,19 +153,25 @@ priv fn serialize_witnesses_json(witnesses: [ReducedWitness]) -> Option<str> {
             ObjectEntry { key: "original_case_id", value: Value.Str(w.original_case_id.clone()) }
             ObjectEntry { key: "id", value: Value.Str(w.recorded.id.clone()) }
             ObjectEntry { key: "input", value: w.recorded.input.clone() }
+            ObjectEntry { key: "outcome_category", value: Value.Str(category_tag(w.outcome.category)) }
+            ObjectEntry { key: "steps_tried", value: Value.Int(w.steps_tried.to_i64()) }
+            ObjectEntry { key: "accepted_steps", value: Value.Int(w.accepted_steps.to_i64()) }
+            ObjectEntry { key: "rejected_steps", value: Value.Int(w.rejected_steps.to_i64()) }
+            ObjectEntry { key: "degree", value: Value.Str(shrink_degree_tag(w.degree)) }
             ObjectEntry { key: "series", value: Value.Array(move ser_vals) }
         ]))
     }
     let root = Value.Object([
         ObjectEntry { key: "format", value: Value.Str("reduction_witnesses/1") }
+        ObjectEntry { key: "secondary_attempts", value: Value.Int(secondary_attempts.to_i64()) }
         ObjectEntry { key: "witnesses", value: Value.Array(move items) }
     ])
     let json = canonical_json(root)
     if json.len() > MAX_JSON_BYTES {
-        .None
-    } else {
-        .Some(move json)
+        // R3-M03: never drop witnesses silently; fail the campaign evidence step.
+        fail VerifyError { message: "reduction witnesses exceed strict byte limit" }
     }
+    .Some(move json)
 }
 
 priv fn observe_case_live_recorded(
@@ -193,9 +217,16 @@ priv fn run_live_campaign_with_evidence(
     subject_ids: [str],
     num_cases: u64,
     seed: u64,
-) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process } {
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process } fails { VerifyError } {
+    let per_case = subject_ids.len() * 3
+    let essential_cap = num_cases * per_case
+    if essential_cap > MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS {
+        fail VerifyError { message: "campaign exceeds global essential attempt budget" }
+    }
+    if essential_cap == 0 {
+        fail VerifyError { message: "campaign requires at least one subject and one case" }
+    }
     let pinned_cat = pin_catalog_identities(cat)
-    let essential_cap = num_cases * subject_ids.len() * 3
     let essential_budget = budget_new(essential_cap, 2000)
     let shrink_budget = budget_new(36, 2000)
     let outcomes: Vec<CaseOutcome> = []
@@ -204,7 +235,11 @@ priv fn run_live_campaign_with_evidence(
 
     for idx in 0..num_cases {
         let cid = "case_$idx"
-        let input = generate_case_value_bounded(spec, seed, idx) ?? Value.Null
+        // R3-M01/B-02: bounded generation failure must abort the campaign, never inject null.
+        let input = match generate_case_value_bounded(spec, seed, idx) {
+            .Some(v) => v
+            .None => fail VerifyError { message: "generated case $cid has no value within strict byte limits" }
+        }
         let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget)
         let outcome = obs.outcome
         let rec_case = obs.recorded
@@ -227,6 +262,10 @@ priv fn run_live_campaign_with_evidence(
                             reduced_input: shrunk.reduced.clone()
                             outcome: move witness_outcome
                             recorded: move red_rec
+                            steps_tried: shrunk.steps_tried
+                            accepted_steps: shrunk.accepted_steps
+                            rejected_steps: shrunk.rejected_steps
+                            degree: shrunk.degree
                         })
                     }
                 }
@@ -238,7 +277,7 @@ priv fn run_live_campaign_with_evidence(
 
     let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, 0)
     let recording_json = serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases)
-    let witnesses_json = serialize_witnesses_json(witnesses)
+    let witnesses_json = serialize_witnesses_json(witnesses, shrink_budget.used_attempts)?
     LiveCampaignOutput {
         comparison: move comparison
         recording_json: move recording_json
@@ -253,6 +292,6 @@ priv fn run_live_campaign(
     subject_ids: [str],
     num_cases: u64,
     seed: u64,
-) -> ComparisonResult needs { std.sys.Fs, std.sys.Process } {
-    run_live_campaign_with_evidence(spec, cat, subject_ids, num_cases, seed).comparison
+) -> ComparisonResult needs { std.sys.Fs, std.sys.Process } fails { VerifyError } {
+    run_live_campaign_with_evidence(spec, cat, subject_ids, num_cases, seed)?.comparison
 }

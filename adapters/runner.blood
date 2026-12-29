@@ -62,12 +62,32 @@ priv fn catalog_lookup(cat: TrustedCatalog, subject_id: str) -> Option<str> {
     }
 }
 
+@overflow(wrap)
+priv fn content_digest_hex(bytes: Vec<u8>) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        h = (h ^ b) * 1099511628211u64
+    }
+    h
+}
+
+// R3-A04: identity pins the artifact content (not only stat metadata) and fails closed
+// when the path cannot be read/stat'ed. The resolved path is rechecked before spawn.
 priv fn compute_binary_identity(path: str) -> Option<str> needs { std.sys.Fs } {
     let st = match try std.sys.Fs.stat(path) {
         .Ok(s) => s
         .Err(_) => return .None
     }
-    .Some("stat:${st.len}:${st.inode}:${st.modified.ns}")
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    if bytes.len() != st.len {
+        return .None
+    }
+    let h = content_digest_hex(bytes)
+    .Some("content:${st.len}:$h")
 }
 
 priv fn pin_catalog_identities(cat: TrustedCatalog) -> TrustedCatalog needs { std.sys.Fs } {
@@ -75,7 +95,11 @@ priv fn pin_catalog_identities(cat: TrustedCatalog) -> TrustedCatalog needs { st
     for s in cat.subjects {
         let dig: Option<str> = match s.expected_digest {
             .Some(d) => .Some(d.clone())
-            .None => compute_binary_identity(s.binary_path)
+            // Fail closed sentinel if the artifact cannot be pinned now.
+            .None => match compute_binary_identity(s.binary_path) {
+                .Some(d) => .Some(d)
+                .None => .Some("content:unresolvable")
+            }
         }
         pinned.push(TrustedSubject {
             id: s.id.clone()
@@ -99,27 +123,27 @@ priv fn observe_subject_process(
         return Attempt.Err(.SpawnError)
     }
 
-    // A01: Verify binary identity before spawning so a modified artifact is never executed
+    // A01/R3-A04: fail closed on missing identity and verify content identity before spawn.
+    let actual_id = match compute_binary_identity(subj.binary_path) {
+        .Some(a) => a
+        .None => return Attempt.Err(.SpawnError)
+    }
     if subj.expected_digest is .Some(expected_id) {
-        let actual_id = compute_binary_identity(subj.binary_path)
-        if actual_id != .Some(expected_id) {
+        if actual_id != expected_id {
             return Attempt.Err(.SpawnError)
         }
     }
 
     let resolved_bin = match try std.sys.Fs.resolve(subj.binary_path) {
         .Ok(p) => p
-        .Err(_) => subj.binary_path.clone()
+        .Err(_) => return Attempt.Err(.SpawnError)
     }
-
-    // A02: Isolate each attempt in a clean temporary working directory
-    let (seed_pid, seed_seq) = std.sys.Fs.temp_seed(subject_id)
-    let work_dir = "/tmp/axiom_attempt_${seed_pid}_${seed_seq}_${budget.used_attempts}"
-    let has_work_dir = try {
-        std.sys.Fs.make_dir_all(work_dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
+    let resolved_id = match compute_binary_identity(resolved_bin) {
+        .Some(a) => a
+        .None => return Attempt.Err(.SpawnError)
+    }
+    if resolved_id != actual_id {
+        return Attempt.Err(.SpawnError)
     }
 
     let payload = "${canonical_json(input)}\n"
@@ -129,18 +153,31 @@ priv fn observe_subject_process(
     }
     let payload_bytes = std.bytes.of_str(payload)
 
+    // A02/R3-A05: isolate each attempt in a fresh temporary working directory; if the
+    // directory cannot be created, never fall back to running in AXIOM's cwd.
+    let (seed_pid, seed_seq) = std.sys.Fs.temp_seed(subject_id)
+    let work_dir = "/tmp/axiom_attempt_${seed_pid}_${seed_seq}_${budget.used_attempts}_${subject_id}"
+    let made_dir = try {
+        std.sys.Fs.make_dir_all(work_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !made_dir {
+        return Attempt.Err(.SpawnError)
+    }
+    let stderr_path = "${work_dir}/.stderr"
+
     let cmd = std.sys.command(resolved_bin)
     cmd.env = .Some([])
-    if has_work_dir {
-        cmd.cwd = work_dir.clone()
-    }
+    cmd.cwd = work_dir.clone()
     std.sys.timeout(mut cmd, budget.attempt_timeout_ms * 1000000)
 
-    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .File { path: stderr_path.clone() }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
         std.sys.IoError { kind, .. } => {
-            if has_work_dir {
-                let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
-            }
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
             if kind == .TimedOut {
                 return Attempt.Err(.Timeout)
             }
@@ -154,23 +191,52 @@ priv fn observe_subject_process(
     } catch {
         std.sys.IoError { kind, .. } => .Some(kind)
     }
-
     if write_err is .Some(kind) {
-        std.sys.PipeChild.abort(move child)
-        if has_work_dir {
-            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.IoChild.abort(move child)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        if kind == .TimedOut {
+            return Attempt.Err(.Timeout)
         }
+        return Attempt.Err(.SpawnError)
+    }
+    child.close_stdin()
+
+    // R3-A05: bounded streaming capture. Stop reading and abort as soon as stdout exceeds
+    // 1 MiB; stderr is written directly to a file in the attempt directory and size-checked.
+    let out_buf = std.bytes.Bytes.new()
+    let read_err: Option<std.sys.IoKind> = .None
+    let over_limit = false
+    let eof = false
+    while !eof && !over_limit && read_err.is_none() {
+        let n = try { child.read_stdout_some(mut out_buf)? } catch {
+            std.sys.IoError { kind, .. } => {
+                read_err = .Some(kind)
+                0
+            }
+        }
+        if out_buf.len() > MAX_JSON_BYTES {
+            over_limit = true
+        } else if n == 0 && read_err.is_none() {
+            eof = true
+        }
+    }
+    if over_limit {
+        std.sys.IoChild.abort(move child)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Attempt.Err(.OutputLimit)
+    }
+    if read_err is .Some(kind) {
+        std.sys.IoChild.abort(move child)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
         if kind == .TimedOut {
             return Attempt.Err(.Timeout)
         }
         return Attempt.Err(.SpawnError)
     }
 
-    let out = try { std.sys.PipeChild.close(move child)? } catch {
+    let final_out = try { std.sys.IoChild.close(move child)? } catch {
         std.sys.IoError { kind, .. } => {
-            if has_work_dir {
-                let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
-            }
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
             if kind == .TimedOut {
                 return Attempt.Err(.Timeout)
             }
@@ -178,15 +244,19 @@ priv fn observe_subject_process(
         }
     }
 
-    if has_work_dir {
-        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let stderr_len = try {
+        let st = std.sys.Fs.stat(stderr_path)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0u64
     }
+    let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
 
-    if out.timed_out {
+    if final_out.timed_out {
         return Attempt.Err(.Timeout)
     }
 
-    match out.status {
+    match final_out.status {
         .Code { code } => {
             if code != 0u8 {
                 return Attempt.Err(.Nonzero)
@@ -196,12 +266,15 @@ priv fn observe_subject_process(
         .Unknown => return Attempt.Err(.Nonzero)
     }
 
-    // A03: Enforce both 1 MiB stdout cap and 64 KiB stderr cap
-    if out.stdout.len() > MAX_JSON_BYTES || out.stderr.len() > MAX_STDERR_BYTES {
+    if out_buf.len() > MAX_JSON_BYTES || stderr_len > MAX_STDERR_BYTES {
         return Attempt.Err(.OutputLimit)
     }
 
-    match try parse_strict_json(out.stdout) {
+    let stdout_str = match try out_buf.to_str() {
+        .Ok(s) => s
+        .Err(_) => return Attempt.Err(.InvalidJson)
+    }
+    match try parse_strict_json(stdout_str) {
         .Ok(val) => Attempt.Val(move val)
         .Err(_) => Attempt.Err(.InvalidJson)
     }

@@ -13,6 +13,7 @@ blood lint                     # reglas de solidez, estilo y código muerto
 blood test                     # suite completa de tests
 blood test -k <filtro>         # test selectivo
 blood build -o target/axiom    # compilar binario CLI local
+# Orden limpio: compilar subjects + target/axiom ANTES de blood test (el test E2E usa el binario)
 ```
 
 ## Invariantes (I01–I12)

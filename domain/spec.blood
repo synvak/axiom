@@ -330,7 +330,9 @@ priv fn parse_domain_spec(raw: str) -> DomainSpec fails { DomainError } {
     if max_nodes_for_spec(spec) > MAX_JSON_NODES {
         fail dom_err("", "domain worst-case generated node count exceeds MAX_JSON_NODES (65536)")
     }
-    if max_bytes_for_spec(spec) > MAX_JSON_BYTES {
+    // R3-M05: reserve one byte for the LF appended to the stdin payload, so an accepted
+    // domain can never produce a payload of MAX_JSON_BYTES + 1.
+    if max_bytes_for_spec(spec) >= MAX_JSON_BYTES {
         fail dom_err("", "domain worst-case generated input size exceeds MAX_JSON_BYTES (1 MiB)")
     }
     spec

@@ -244,10 +244,109 @@ test "m03_backup_generation_failure_aborts_without_publishing" {
         // M03: the operation must abort rather than publish without a recovery copy
         match res {
             .Ok(_) => assert false
-            .Err(e) => assert e.message.contains("preserve")
+            .Err(e) => assert e.message.contains("previous") || e.message.contains("preserve")
         }
         // The previous generation must be untouched
         let after = std.sys.Fs.read_text(log_path)?
         assert after == before
+    }
+}
+
+test "r3_decision_log_missing_empty_or_duplicated_fails_closed" {
+    provide { std.sys.Host } {
+        let root = "target/test_r3_log_integrity"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10}")?
+        let prop = Proposal {
+            proposal_id: "p_r3"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(root, prop, "e_r3", "demo_r3", .FixtureDemo)?
+        let log_path = decision_log_path(root)
+        let log_json = std.sys.Fs.read_text(log_path)?
+
+        // Missing events.json with lock/marker present must be corruption, not empty.
+        std.sys.Fs.remove(log_path)?
+        let missing = try decision_store_load_verified(root, .FixtureDemo, .None)
+        match missing {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+
+        // Replacing events.json with an empty log while the store has a lock is corruption.
+        std.sys.write_text(log_path, "{\"format\":\"decision_log/1\",\"events\":[]}")?
+        let emptied = try decision_store_load_verified(root, .FixtureDemo, .None)
+        match emptied {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+
+        // Duplicate identical physical event in events.json is corruption (not silent dedupe).
+        let ev = DecisionEvent {
+            event_id: "e_dup"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp
+            approval_ref: "demo_dup"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":7}")?)
+        }
+        let ej = render_decision_event_json(ev)
+        std.sys.write_text(log_path, "{\"format\":\"decision_log/1\",\"events\":[${ej},${ej}]}")?
+        let duplicated = try decision_store_load_verified(root, .FixtureDemo, .None)
+        match duplicated {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+        // Sanity: the original single-event generation is still valid bytes.
+        assert log_json.contains("\"e_r3\"")
+    }
+}
+
+test "r3_decision_previous_generation_must_be_prefix_of_current" {
+    provide { std.sys.Host } {
+        let root = "target/test_r3_prev_prefix"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10}")?
+        let inp2 = parse_strict_json("{\"initial_stock\":20}")?
+        let e1_prop = Proposal { proposal_id: "p1", rule_scope: rs.clone(), base_head: "genesis", case_id: "c1", input: inp1.clone(), expected: parse_strict_json("{\"stock\":7}")?, status: "proposed" }
+        let _ = confirm_fixture_proposal(root, e1_prop, "e1", "demo_prev_1", .FixtureDemo)?
+        let e2_prop = Proposal { proposal_id: "p2", rule_scope: rs.clone(), base_head: "e1", case_id: "c2", input: inp2.clone(), expected: parse_strict_json("{\"stock\":17}")?, status: "proposed" }
+        let _ = confirm_fixture_proposal(root, e2_prop, "e2", "demo_prev_2", .FixtureDemo)?
+
+        // Valid state loads with previous generation as prefix.
+        let ok = decision_store_load_verified(root, .FixtureDemo, .None)?
+        assert ok.events.len() == 2
+
+        // Tamper previous generation so it is no longer a prefix of current.
+        let e2 = DecisionEvent {
+            event_id: "e2"
+            rule_scope: rs
+            base_head: "e1"
+            case_id: "c2"
+            input: inp2
+            approval_ref: "demo_prev_2"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":17}")?)
+        }
+        let ej2 = render_decision_event_json(e2)
+        std.sys.write_text(decision_prev_log_path(root), "{\"format\":\"decision_log/1\",\"events\":[${ej2}]}")?
+        let tampered = try decision_store_load_verified(root, .FixtureDemo, .None)
+        match tampered {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
     }
 }

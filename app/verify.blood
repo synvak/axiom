@@ -124,6 +124,9 @@ priv fn verify_subject_live_recorded(
     let table = ExpectationTable { rules: move rules }
 
     let cap = suite.cases.len() * 3
+    if cap > MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS {
+        fail VerifyError { message: "regression suite exceeds global essential attempt budget" }
+    }
     let budget = budget_new(cap, 2000)
     let outcomes: Vec<CaseOutcome> = []
     let details: Vec<EvaluatedCase> = []
@@ -154,7 +157,7 @@ priv fn verify_subject_live_recorded(
             subject: subject_id.clone()
         },
         recorded_cases,
-    )
+    )?
     VerifyOutput {
         comparison: move comparison
         details: move details
@@ -178,14 +181,18 @@ pub struct VerificationEvidenceSpec {
 pub fn serialize_verification_evidence(
     spec: VerificationEvidenceSpec,
     cases: [RecordedCase],
-) -> str {
+) -> str fails { VerifyError } {
     let case_vals: Vec<Value> = []
     for c in cases {
+        if c.series.len() != 1 {
+            fail VerifyError { message: "verification evidence requires exactly one subject series per case" }
+        }
+        if c.series[0].attempts.len() != 3 {
+            fail VerifyError { message: "verification evidence requires exactly 3 attempts per case" }
+        }
         let att_vals: Vec<Value> = []
-        if c.series.len() == 1 {
-            for a in c.series[0].attempts {
-                att_vals.push(attempt_to_value(a))
-            }
+        for a in c.series[0].attempts {
+            att_vals.push(attempt_to_value(a))
         }
         case_vals.push(Value.Object([
             ObjectEntry { key: "id", value: Value.Str(c.id.clone()) }
@@ -211,6 +218,18 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
     }
     let .Object(entries) = root else {
         return .None
+    }
+    // B03/R3-M06: verification/1 is a closed format.
+    for e in entries {
+        if e.key != "format"
+            && e.key != "scope"
+            && e.key != "domain"
+            && e.key != "policy"
+            && e.key != "subject"
+            && e.key != "cases"
+        {
+            return .None
+        }
     }
     let fmt = match obj_field(entries, "format") {
         .Some(.Str(s)) => s
@@ -246,6 +265,14 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
     for cv in case_items {
         match cv {
             .Object(ce) => {
+                if ce.len() != 3 {
+                    return .None
+                }
+                for e in ce {
+                    if e.key != "id" && e.key != "input" && e.key != "attempts" {
+                        return .None
+                    }
+                }
                 let cid = match obj_field(ce, "id") {
                     .Some(.Str(s)) if is_valid_id(s) => s
                     _ => return .None

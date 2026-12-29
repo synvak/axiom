@@ -5,10 +5,16 @@ test "e023_replay_from_store_without_process_capability_or_binaries" {
         let root = "/private_replay_store"
         let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\",\"subj_c\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10,\"events\":[{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3},{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3}]},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_c\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]}]}]}"
 
-        store_put_evidence(root, "run_inv_replay", inv_recording)?
+        let meta_json = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let ev_id = make_bounded_id("ev", "${inv_recording}|$meta_json|")
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: inv_recording.clone()
+            meta_json: meta_json.clone()
+            witness_opt: .None
+        })?
 
         // Notice: this test does NOT provide std.sys.Process and no binaries exist.
-        let rep = replay_from_store(root, "run_inv_replay")?
+        let rep = replay_from_store(root, ev_id)?
         assert rep.processes_spawned == 0
         assert rep.comparison.exit_code == EXIT_NEEDS_DECISION
         assert rep.comparison.counts.planned == 1
@@ -48,9 +54,15 @@ test "e023_cli_replay_from_store_reports_zero_processes" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let root = "/cli_replay_store"
         let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
-        store_put_evidence(root, "run_cli_1", inv_recording)?
+        let meta_json = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let ev_id = make_bounded_id("ev", "${inv_recording}|$meta_json|")
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: inv_recording.clone()
+            meta_json: meta_json.clone()
+            witness_opt: .None
+        })?
 
-        let out = handle_replay(["replay", "--store", root.clone(), "--run", "run_cli_1", "--format", "text"])
+        let out = handle_replay(["replay", "--store", root.clone(), "--run", ev_id.clone(), "--format", "text"])
         assert out.exit_code == EXIT_NEEDS_DECISION
         assert out.stdout.contains("processes_spawned=0")
         assert out.stderr.is_empty()
@@ -64,16 +76,23 @@ test "e023_cli_replay_from_store_reports_zero_processes" {
 
 test "a01_cli_replay_text_of_observation_only_evidence_declares_observation_only" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let root = "/obs_only_store"
-        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
-        store_put_evidence(root, "run_obs_only", rec)?
-        let out = handle_replay(["replay", "--store", root.clone(), "--run", "run_obs_only", "--format", "text"])
-        assert out.exit_code == EXIT_NEEDS_DECISION
-        // A01: a bare stored recording has no judgment metadata -> replay explicitly says
-        // it is observation-only rather than pretending to reproduce a judged report
+        // A full-agreement recording with no companion judgment metadata: raw evaluation
+        // would be exit 0, but replay MUST NOT present that as a judged green result.
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("/obs_only_rec.json", rec)?
+        let out = handle_replay(["replay", "--recorded", "/obs_only_rec.json", "--format", "text"])
+        assert out.exit_code == EXIT_INCONCLUSIVE
         assert out.stdout.contains("observation_only")
-        let json_out = handle_replay(["replay", "--store", root, "--run", "run_obs_only", "--format", "json"])
-        assert json_out.exit_code == EXIT_NEEDS_DECISION
-        assert json_out.stdout.contains("\"format\":\"report/1\"")
+        assert out.stderr.contains("observation_only")
+        let json_out = handle_replay(["replay", "--recorded", "/obs_only_rec.json", "--format", "json"])
+        assert json_out.exit_code == EXIT_INCONCLUSIVE
+        assert json_out.stdout.contains("\"status\":\"inconclusive\"")
+        assert json_out.stderr.contains("observation_only")
+        // A bare stored recording (missing metadata) must fail closed, never replay green.
+        store_put_evidence("/obs_only_store", "run_obs_only", rec)?
+        let stored_out = handle_replay(["replay", "--store", "/obs_only_store", "--run", "run_obs_only"])
+        assert stored_out.exit_code == EXIT_REJECTED
+        assert stored_out.stderr.contains("metadata")
     }
 }
+

@@ -82,3 +82,60 @@ test "a01_and_a05_binary_digest_mismatch_blocked_and_global_budget_cap_enforced"
         assert capped.max_attempts == MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS
     }
 }
+
+
+test "r3_runner_fails_closed_on_missing_artifact_and_bounds_noisy_stdout" {
+    provide { std.sys.Host } {
+        // Missing artifact during planning/observation is refused, never skipped or executed.
+        let missing_cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "missing_bin", binary_path: "target/r3_no_such_binary" }]
+        }
+        let budget = budget_new(5, 1000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let missing = observe_subject_process(missing_cat, "missing_bin", inp, mut budget)
+        assert missing == Attempt.Err(.SpawnError)
+
+        // A pinned catalog for a missing artifact also fails closed (sentinel identity).
+        let pinned_missing = pin_catalog_identities(TrustedCatalog {
+            subjects: [TrustedSubject { id: "missing_bin", binary_path: "target/r3_no_such_binary" }]
+        })
+        let missing2 = observe_subject_process(pinned_missing, "missing_bin", inp, mut budget)
+        assert missing2 == Attempt.Err(.SpawnError)
+
+        // Subject emitting >1 MiB stdout is cancelled and reported as OutputLimit.
+        let noisy_cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "noisy", binary_path: "target/subjects/noisy" }]
+        }
+        let noisy = observe_subject_process(noisy_cat, "noisy", parse_strict_json("{}")?, mut budget)
+        assert noisy == Attempt.Err(.OutputLimit)
+    }
+}
+
+test "r3_content_digest_pin_detects_binary_bytes_changed_after_pin" {
+    provide { std.sys.Host } {
+        let path = "target/r3_pinned_bin"
+        // Copy preserving the executable bit (Fs.write creates non-executable files).
+        let cp = std.sys.command("cp")
+        std.sys.arg(mut cp, "-p")
+        std.sys.arg(mut cp, "target/subjects/inv_dedup")
+        std.sys.arg(mut cp, path)
+        let _ = std.sys.Process.run_status(cp)?
+        let cat = pin_catalog_identities(TrustedCatalog {
+            subjects: [TrustedSubject { id: "pinned", binary_path: path.clone() }]
+        })
+        let budget = budget_new(5, 1000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let before = observe_subject_process(cat, "pinned", inp, mut budget)
+        assert before != Attempt.Err(.SpawnError)
+
+        // Replace bytes after pinning (same path) -> content digest mismatch blocks execution.
+        let original_len = std.sys.Fs.stat(path)?.len
+        let zeros = std.bytes.Bytes.new()
+        for _ in 0..original_len {
+            zeros.push_byte(0u8)
+        }
+        std.sys.Fs.write(path, zeros.into_vec())?
+        let after = observe_subject_process(cat, "pinned", inp, mut budget)
+        assert after == Attempt.Err(.SpawnError)
+    }
+}

@@ -18,6 +18,14 @@ Until `1.0.0`, version numbers represent internal verified milestones; external 
 - **M09/M10:** summaries/details derived from the definitive post-contradiction classification; shared expectation engine and domain-level profile/exit constants.
 - **B01/B02/B03:** UTF-8 safe diagnostic truncation, single `AXIOM replay` header, and `--version` lists proposal/decision/suite profiles.
 
+### Fixed (Round 3 self blind reviews)
+- **Evidence/replay:** atomic evidence bundles bind payload + digest + judgment metadata + optional reduction witnesses (`evidence_id = f(payload, meta, witness)`), with sidecar rollback and fail-closed strict loading; `recording_meta/1` parser is closed; `replay` applies sibling metadata or explicitly reports `observation_only`; compare/replay/verify share one judgment projection.
+- **Verify/resolve:** closed `verification/1` format (one subject, three attempts, bounded budget), round-trip validation before persistence, store pre-validation before spawning subjects, and `resolve --store` uses the real event-log head, supports both `recording/1` and `verification/1`, prioritizes violations, and requires `--question` when multiple questions exist.
+- **Decision store/authority:** missing/empty/duplicated logs fail closed; `events.prev.json` must be an exact prefix of the current generation; fixture stores carry `.fixture-demo` isolation markers; production confirmation uses an external `ApprovalSource` port (`confirm_proposal_to_store`) with proofs bound to exact `event_id` and recomputed digest; CLI only exposes fixture-confirm under `--fixture-demo`.
+- **Runner/limits:** content-based binary identity pins and rechecks the resolved binary before spawn; missing artifacts fail closed; stdout is streamed and capped at 1 MiB while stderr goes to a bounded workdir file; inputs over 1 MiB are rejected before creating a workdir; `max_bytes_for_spec` reserves the LF byte; diagnostics escape C1 controls and cap final output at 256 bytes.
+- **Docs/security:** documented that FNV-1a 64-bit digests are non-cryptographic consistency checks (not signatures), the local threat model, and that production approval is not exposed to the CLI/agent.
+- **CI/tests:** compile `subjects/noisy` and `target/axiom` before running tests; full suite now 95 tests.
+
 ### Added
 - **Phase F02 Milestone (Operational Intent Memory):** Atomic persistent decision log store (`adapters/decision_store.blood`) with full event-chain revalidation on load, `confirm_proposal_to_store`, and `axiom verify` CLI (`--store`, `--scope`, `--domain`, `--subject`, `--catalog`, `--fixture-demo`, `--format text|json`).
 - End-to-end restart survival (`E039`), production isolation blocking `fixture` rules without `--fixture-demo`, and empty-suite rejection after revocation (`E040`).

@@ -1,0 +1,13 @@
+namespace noisy
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    // Deliberately emit far more than the 1 MiB stdout cap.
+    let chunk: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+    for _ in 0..30000 {
+        try { std.sys.Stdio.write_out(chunk)? } catch {
+            std.sys.IoError { .. } => return 2
+        }
+    }
+    "{\"ok\":true}\n"
+    0
+}

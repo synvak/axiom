@@ -15,6 +15,11 @@ priv fn decision_lock_path(root: str) -> str {
     std.path.join(dir, "store.lock")
 }
 
+priv fn decision_fixture_marker_path(root: str) -> str {
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, ".fixture-demo")
+}
+
 priv fn decision_event_to_value(ev: DecisionEvent) -> Value {
     let origin_str = match ev.origin {
         .Fixture => "fixture"
@@ -57,24 +62,17 @@ priv fn serialize_event_log_json(log: EventLog) -> str {
     canonical_json(root)
 }
 
-priv fn decision_store_load_verified(
-    root: str,
-    env: StoreEnvironment,
-    approval_source: Option<ApprovalSource>,
-) -> EventLog needs { std.sys.Fs } fails { StoreError } {
-    let path = decision_log_path(root)
-    let present = try { std.sys.Fs.exists(path)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
-    }
-    if !present {
-        return event_log_new()
-    }
-    let raw = read_text_bounded(path, MAX_JSON_BYTES)?
+priv fn parse_decision_log_events(raw: str) -> Vec<DecisionEvent> fails { StoreError } {
     let root_val = try { parse_strict_json(raw)? } catch {
         ParseError { message, .. } => fail store_err(.Corrupted, "invalid decision log JSON: $message")
     }
     match root_val {
         .Object(entries) => {
+            for e in entries {
+                if e.key != "format" && e.key != "events" {
+                    fail store_err(.Corrupted, "unexpected field in decision log")
+                }
+            }
             let fmt = match obj_field(entries, "format") {
                 .Some(.Str(s)) => s
                 _ => fail store_err(.Corrupted, "decision log missing 'format'")
@@ -85,49 +83,138 @@ priv fn decision_store_load_verified(
             let .Some(.Array(ev_vals)) = obj_field(entries, "events") else {
                 fail store_err(.Corrupted, "decision log missing 'events' array")
             }
-            let log = event_log_new()
+            if ev_vals.len() > 100000 {
+                fail store_err(.Corrupted, "decision log exceeds maximum event count")
+            }
+            let out: Vec<DecisionEvent> = []
             for v in ev_vals {
                 let ev_json = canonical_json(v)
                 let ev = try { parse_decision_event(ev_json)? } catch {
                     RecordingError { message } => fail store_err(.Corrupted, "invalid decision event in log: $message")
                 }
-
-                // C01: In Production, EVERY event MUST be independently authorized by ApprovalSource!
-                // Self-declared "origin": "reviewed" in JSON NEVER grants authority on its own.
-                match env {
-                    .Production => {
-                        let .Some(src) = approval_source else {
-                            fail store_err(.Unauthorized, "production decision load requires an independent ApprovalSource")
-                        }
-                        try {
-                            let _ = authorize_decision_event(ev, src, .Production)?
-                        } catch {
-                            ApprovalError { message, .. } => fail store_err(.Unauthorized, "unauthorized decision event in log: $message")
-                        }
-                    }
-                    .FixtureDemo => {
-                        if approval_source is .Some(src) {
-                            try {
-                                let _ = authorize_decision_event(ev, src, .FixtureDemo)?
-                            } catch {
-                                ApprovalError { message, .. } => fail store_err(.Unauthorized, "unauthorized fixture event in log: $message")
-                            }
-                        } else if ev.origin != .Fixture {
-                            fail store_err(.Unauthorized, "reviewed event requires independent ApprovalSource even in fixture mode")
-                        }
-                    }
-                }
-
-                try {
-                    event_log_append(mut log, ev, env)?
-                } catch {
-                    EventLogError { message, .. } => fail store_err(.Corrupted, "event log integrity violation: $message")
-                }
+                out.push(move ev)
             }
-            log
+            out
         }
         _ => fail store_err(.Corrupted, "decision log root must be an object")
     }
+}
+
+priv fn decision_store_load_inner(
+    root: str,
+    env: StoreEnvironment,
+    approval_source: Option<ApprovalSource>,
+    allow_missing_log: bool,
+) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    let path = decision_log_path(root)
+    let prev_path = decision_prev_log_path(root)
+    let lock_path = decision_lock_path(root)
+    let marker_path = decision_fixture_marker_path(root)
+
+    // R3-A03: physical isolation marker. Fixture stores are marked and can never be
+    // loaded in Production mode, even if they contain no events yet.
+    let marker_present = try { std.sys.Fs.exists(marker_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check fixture store marker")
+    }
+    if env == .Production && marker_present {
+        fail store_err(.Unauthorized, "fixture-demo store cannot be loaded in production mode")
+    }
+
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
+    }
+    if !present {
+        if allow_missing_log {
+            return event_log_new()
+        }
+        let prev_present = try { std.sys.Fs.exists(prev_path)? } catch {
+            std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check previous decision log generation")
+        }
+        let lock_present = try { std.sys.Fs.exists(lock_path)? } catch {
+            std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision store lock")
+        }
+        // R3-A02: absence of events.json is never treated as an empty log once the store
+        // has signs of an existing history.
+        if prev_present || lock_present {
+            fail store_err(.Corrupted, "decision log is missing while previous generation or lock exists")
+        }
+        return event_log_new()
+    }
+
+    let raw = read_text_bounded(path, MAX_JSON_BYTES)?
+    let events = parse_decision_log_events(raw)?
+    let lock_present_empty_check = try { std.sys.Fs.exists(lock_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision store lock")
+    }
+    if events.len() == 0 && lock_present_empty_check {
+        fail store_err(.Corrupted, "decision log is empty while store lock exists")
+    }
+    let log = event_log_new()
+    for ev in events {
+        // C01: In Production, EVERY event MUST be independently authorized by ApprovalSource!
+        // Self-declared "origin": "reviewed" in JSON NEVER grants authority on its own.
+        match env {
+            .Production => {
+                let .Some(src) = approval_source else {
+                    fail store_err(.Unauthorized, "production decision load requires an independent ApprovalSource")
+                }
+                try {
+                    let _ = authorize_decision_event(ev, src, .Production)?
+                } catch {
+                    ApprovalError { message, .. } => fail store_err(.Unauthorized, "unauthorized decision event in log: $message")
+                }
+            }
+            .FixtureDemo => {
+                if approval_source is .Some(src) {
+                    try {
+                        let _ = authorize_decision_event(ev, src, .FixtureDemo)?
+                    } catch {
+                        ApprovalError { message, .. } => fail store_err(.Unauthorized, "unauthorized fixture event in log: $message")
+                    }
+                } else if ev.origin != .Fixture {
+                    fail store_err(.Unauthorized, "reviewed event requires independent ApprovalSource even in fixture mode")
+                }
+            }
+        }
+        let changed = try {
+            event_log_append_status(mut log, ev, env)?
+        } catch {
+            EventLogError { message, .. } => fail store_err(.Corrupted, "event log integrity violation: $message")
+        }
+        // B-02: duplicate identical physical events are corruption, not silently deduped.
+        if !changed {
+            fail store_err(.Corrupted, "duplicate event_id found in stored decision log")
+        }
+    }
+
+    // R3-A02: when a previous generation exists it must be an exact prefix of the
+    // current generation; otherwise the log was truncated/replaced and must fail closed.
+    let prev_present = try { std.sys.Fs.exists(prev_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check previous decision log generation")
+    }
+    if prev_present {
+        let prev_raw = try { read_text_bounded(prev_path, MAX_JSON_BYTES)? } catch {
+            StoreError { message, .. } => fail store_err(.Corrupted, "invalid previous decision log generation: $message")
+        }
+        let prev_events = parse_decision_log_events(prev_raw)?
+        if prev_events.len() > log.events.len() {
+            fail store_err(.Corrupted, "previous decision generation is longer than current log")
+        }
+        for i in 0..prev_events.len() {
+            if render_decision_event_json(prev_events[i]) != render_decision_event_json(log.events[i]) {
+                fail store_err(.Corrupted, "previous decision generation is not a prefix of current log")
+            }
+        }
+    }
+    log
+}
+
+priv fn decision_store_load_verified(
+    root: str,
+    env: StoreEnvironment,
+    approval_source: Option<ApprovalSource>,
+) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    decision_store_load_inner(root, env, approval_source, false)?
 }
 
 priv fn decision_store_append_authorized(
@@ -146,6 +233,15 @@ priv fn decision_store_append_authorized(
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create decisions directory")
     }
 
+    let log_path_pre = decision_log_path(root)
+    let had_existing_log = try { std.sys.Fs.exists(log_path_pre)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
+    }
+    let prev_path_pre = decision_prev_log_path(root)
+    let had_prev = try { std.sys.Fs.exists(prev_path_pre)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check previous decision generation")
+    }
+
     // C02: Exclusive lock prevents lost updates across concurrent writers
     let lock_fd = try { std.sys.Fs.open(decision_lock_path(root), .ReadWriteCreate)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open decision store lock")
@@ -161,12 +257,29 @@ priv fn decision_store_append_authorized(
         fail store_err(.IoFailure, "failed to acquire exclusive decision store lock")
     }
 
-    // Load current log inside lock
+    // A-03: FixtureDemo stores are physically marked; mark before publishing the first event.
+    if env == .FixtureDemo {
+        let marker = decision_fixture_marker_path(root)
+        let marked = try {
+            std.sys.Fs.write_atomic(marker, std.bytes.of_str("fixture-demo\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !marked {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to write fixture-demo store marker")
+        }
+    }
+
+    // Load current log inside lock. A brand-new store has no log yet, but if a log or
+    // previous generation existed before this append it MUST still be readable.
     let load_src: Option<ApprovalSource> = match env {
         .Production => .Some(source.clone())
         .FixtureDemo => .None
     }
-    let log = try { decision_store_load_verified(root, env, load_src)? } catch {
+    let allow_missing = !had_existing_log && !had_prev
+    let log = try { decision_store_load_inner(root, env, load_src, allow_missing)? } catch {
         StoreError { kind, message } => {
             unlock_and_close_fd(move lock_fd)
             fail store_err(kind, message)
@@ -266,22 +379,27 @@ priv fn confirm_fixture_proposal(
             message: "fixture confirmation is only allowed in fixture-demo mode"
         }
     }
-    let proof = issue_fixture_approval(prop, approval_ref)?
+    let prop_proof = issue_fixture_approval(prop, approval_ref)?
     let ev = DecisionEvent {
         event_id: event_id.clone()
         rule_scope: prop.rule_scope.clone()
         base_head: prop.base_head.clone()
         case_id: prop.case_id.clone()
         input: prop.input.clone()
-        approval_ref: proof.approval_ref.clone()
-        origin: proof.origin
+        approval_ref: prop_proof.approval_ref.clone()
+        origin: prop_proof.origin
         action: .Confirm
         previous: .None
         expected: .Some(prop.expected.clone())
     }
-    decision_store_append_authorized(root, ev, ApprovalSource { proofs: [move proof] }, env)?
+    // M-05: the persisted event carries an approval proof bound to its exact event_id.
+    let event_proof = issue_event_approval_proof(ev, .Fixture)?
+    decision_store_append_authorized(root, ev, ApprovalSource { proofs: [move event_proof] }, env)?
 }
 
+// R3-A03: real production approval port. The external approver supplies an ApprovalSource
+// whose proofs cover the proposal and every historical event; the agent/CLI never calls
+// this path (confirm-fixture is the only CLI confirmation and is fixture-only).
 priv fn confirm_proposal_to_store(
     root: str,
     prop: Proposal,
@@ -303,5 +421,15 @@ priv fn confirm_proposal_to_store(
         previous: .None
         expected: .Some(prop.expected.clone())
     }
-    decision_store_append_authorized(root, ev, source, env)?
+    let event_proof = issue_event_approval_proof(ev, proof.origin)?
+    // Replace the proposal-scoped proof for this ref with the event-bound proof, keeping
+    // any historical proofs supplied by the external authority source.
+    let merged: Vec<ApprovalProof> = []
+    for p in source.proofs {
+        if p.approval_ref != ev.approval_ref {
+            merged.push(p.clone())
+        }
+    }
+    merged.push(event_proof)
+    decision_store_append_authorized(root, ev, ApprovalSource { proofs: move merged }, env)?
 }

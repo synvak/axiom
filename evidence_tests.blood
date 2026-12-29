@@ -116,3 +116,101 @@ test "a06_failed_publish_cleans_digest_inside_lock_and_leaves_no_record" {
         assert got.is_err()
     }
 }
+
+test "r3_evidence_bundle_binds_metadata_and_fails_closed" {
+    provide { std.sys.MemFs } {
+        let root = "/r3_bundle_store"
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let rule = expectation_rule_new("e_bundle", rs, inp, parse_strict_json("{\"stock\":7}")?)
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .FixtureDemo, active_rules: [rule] })
+        let ev_id = make_bounded_id("ev", "${rec}|$meta|")
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta.clone()
+            witness_opt: .None
+        })?
+        // Idempotent retry with identical bytes succeeds.
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta.clone()
+            witness_opt: .None
+        })?
+        let rep = replay_from_store(root, ev_id)?
+        assert rep.comparison.exit_code == EXIT_VIOLATION
+        assert rep.fixture_origin
+
+        // Same id with different metadata is a conflict, never a silent overwrite.
+        let meta2 = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let conflict = try store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta2.clone()
+            witness_opt: .None
+        })
+        match conflict {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Conflict
+        }
+        let still = replay_from_store(root, ev_id)?
+        assert still.comparison.exit_code == EXIT_VIOLATION
+
+        // Replacing metadata with valid JSON that changes the judgment is detected by the id binding.
+        let meta_path = evidence_side_path(root, ev_id, EVIDENCE_META_SUFFIX)
+        std.sys.write_text(meta_path, meta2)?
+        let swapped = try { let _ = replay_from_store(root, ev_id)?; "ok" } catch {
+            StoreError { kind, .. } => if kind == .Corrupted { "corrupted" } else { "other" }
+            RecordingError { .. } => "recording"
+        }
+        assert swapped == "corrupted"
+
+        // Missing metadata fails closed (never observation-only / false green).
+        std.sys.Fs.remove(evidence_side_path(root, ev_id, EVIDENCE_META_SUFFIX))?
+        let missing = try { let _ = replay_from_store(root, ev_id)?; "ok" } catch {
+            StoreError { kind, .. } => if kind == .Corrupted { "corrupted" } else { "other" }
+            RecordingError { .. } => "recording"
+        }
+        assert missing == "corrupted"
+    }
+}
+
+test "r3_evidence_bundle_rolls_back_partial_writes_and_binds_witnesses" {
+    provide { std.sys.MemFs } {
+        let root = "/r3_rollback_store"
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let witness = "{\"format\":\"reduction_witnesses/1\",\"secondary_attempts\":0,\"witnesses\":[]}"
+        let id = "ev_rollback"
+        // Block the metadata sidecar path with a directory so the bundle fails after witness write.
+        std.sys.Fs.make_dir_all("/r3_rollback_store/evidence/ev_rollback.meta.json")?
+        let res = try store_put_evidence_bundle(root, id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta.clone()
+            witness_opt: .Some(witness.clone())
+        })
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+        assert store_get_evidence_side(root, id, EVIDENCE_WITNESS_SUFFIX).is_none()
+        let got = try store_get_evidence(root, id)
+        assert got.is_err()
+
+        // Witness bytes are bound into the id; deleting the witness fails closed on load.
+        let root2 = "/r3_witness_bind"
+        let ev_id = make_bounded_id("ev", "${rec}|$meta|$witness")
+        store_put_evidence_bundle(root2, ev_id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta.clone()
+            witness_opt: .Some(witness)
+        })?
+        let ok = replay_from_store(root2, ev_id)?
+        assert ok.comparison.counts.planned == 1
+        std.sys.Fs.remove(evidence_side_path(root2, ev_id, EVIDENCE_WITNESS_SUFFIX))?
+        let broken = try { let _ = replay_from_store(root2, ev_id)?; "ok" } catch {
+            StoreError { kind, .. } => if kind == .Corrupted { "corrupted" } else { "other" }
+            RecordingError { .. } => "recording"
+        }
+        assert broken == "corrupted"
+    }
+}

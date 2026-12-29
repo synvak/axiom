@@ -172,6 +172,17 @@ test "a02_a03_a04_reduction_witness_is_secondary_and_counts_match_replay" {
             assert wr.contains("\"format\":\"reduction_witnesses/1\"")
             assert wr.contains("\"original_case_id\":\"case_1\"")
             assert wr.contains("\"id\":\"case_1_witness\"")
+            // R3-M02/M03: reduction budget, steps and degree are declared, never silent.
+            assert wr.contains("\"secondary_attempts\":")
+            assert wr.contains("\"steps_tried\":")
+            assert wr.contains("\"accepted_steps\":")
+            assert wr.contains("\"rejected_steps\":")
+            assert wr.contains("\"degree\":")
+            assert wr.contains("\"outcome_category\":\"needs_decision\"")
+            // R3-A02: primary case keeps its original input; reduced witness differs.
+            let primary_input = canonical_json(stored_rec.cases[1].input)
+            assert wr.contains("\"input\":")
+            assert !wr.contains(primary_input)
         } else {
             assert false
         }
@@ -216,5 +227,76 @@ test "m01_deep_schema_recording_is_not_announced_when_it_fails_its_own_parser" {
         assert out.exit_code == EXIT_INCONCLUSIVE
         assert out.stderr.contains("round-trip")
         assert out.stdout.is_empty()
+    }
+}
+
+
+test "r3_compare_live_validates_store_before_spawning_subjects" {
+    provide { std.sys.Host } {
+        let store_dir = "target/test_r3_prevalidate_store"
+        let _ = try std.sys.Fs.remove_tree(store_dir)
+        std.sys.Fs.make_dir_all("${store_dir}/decisions")?
+        std.sys.write_text(
+            "${store_dir}/decisions/events.json",
+            "{\"format\":\"decision_log/1\",\"events\":[{\"action\":\"confirm\",\"approval_ref\":\"forged_ref\",\"base_head\":\"genesis\",\"case_id\":\"dup\",\"domain\":\"ax-domain-1\",\"event_id\":\"e_forged\",\"expected\":{\"stock\":4},\"format\":\"decision/1\",\"input\":{\"initial_stock\":10},\"origin\":\"reviewed\",\"policy\":\"strict-int-v1\",\"scope\":\"live\"}]}",
+        )?
+        std.sys.write_text(
+            "target/r3_prevalidate_catalog.json",
+            "{\"subjects\":[{\"id\":\"missing_a\",\"path\":\"target/r3_does_not_exist_a\"},{\"id\":\"missing_b\",\"path\":\"target/r3_does_not_exist_b\"}]}",
+        )?
+        let out = dispatch_cli([
+            "compare",
+            "--old", "missing_a",
+            "--new", "missing_b",
+            "--schema", "tests/fixtures/input.json",
+            "--catalog", "target/r3_prevalidate_catalog.json",
+            "--cases", "1",
+            "--seed", "42",
+            "--store", store_dir,
+            "--format", "json",
+        ])
+        // Store/auth validation happens BEFORE any subject observation attempt.
+        assert out.exit_code == EXIT_REJECTED
+        assert out.stdout.is_empty()
+        assert out.stderr.contains("decision store error")
+    }
+}
+
+test "r3_witness_overflow_fails_evidence_step_instead_of_silent_drop" {
+    let big: str = "x"
+    for _ in 0..21 {
+        big = "${big}${big}"
+    }
+    let rec_case = RecordedCase {
+        id: "case_0_witness"
+        input: Value.Str(big)
+        series: [
+            SubjectSeries { subject: "a", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }
+            SubjectSeries { subject: "b", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }
+        ]
+    }
+    let outcome = CaseOutcome {
+        case_id: "case_0_witness"
+        input: Value.Null
+        category: .NeedsDecision
+        partitions: []
+        unstable_subjects: []
+        error_subjects: []
+        attempts_count: 6
+    }
+    let w = ReducedWitness {
+        original_case_id: "case_0"
+        reduced_input: Value.Null
+        outcome: outcome
+        recorded: rec_case
+        steps_tried: 1
+        accepted_steps: 1
+        rejected_steps: 0
+        degree: .OneMinimal
+    }
+    let res = try serialize_witnesses_json([w], 1)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("witnesses exceed")
     }
 }
