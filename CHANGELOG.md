@@ -3,6 +3,10 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.7] - 2026-12-29
+### Added
+- Approval authority port (`domain/approval.blood`) binding `ApprovalProof` to exact canonical proposal content, scope, and `base_head`, rejecting self-asserted `human_confirmed` claims (`E033`), blocking `fixture` proofs in production, and invalidating proofs on any post-review edit (`E034`).
+
 ## [0.1.6] - 2026-12-29
 ### Added
 - Draft resolution and `proposal/1` codec (`domain/proposal.blood`) supporting observed options, custom `strict-int-v1` values (`E032`), deferral, context requests, and strict refusal on missing TTY or EOF (`E031`) without activating any rule.

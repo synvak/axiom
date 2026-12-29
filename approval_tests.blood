@@ -1,0 +1,76 @@
+namespace axiom
+
+priv fn sample_proposal_7() -> Proposal {
+    Proposal {
+        proposal_id: "p1"
+        rule_scope: RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        base_head: "genesis"
+        case_id: "duplicate"
+        input: Value.Object([ObjectEntry { key: "initial_stock", value: Value.Int(10) }])
+        expected: Value.Object([ObjectEntry { key: "stock", value: Value.Int(7) }])
+        status: "proposed"
+    }
+}
+
+test "e033_imported_human_confirmed_text_has_no_authority_and_fixture_blocked_in_prod" {
+    let prop = sample_proposal_7()
+    // Empty external ApprovalSource: an agent/import claiming "human_confirmed" has ZERO authority
+    let empty_source = ApprovalSource { proofs: [] }
+    let attempt = try authorize_proposal(prop, "human_confirmed", empty_source, .Production)
+    match attempt {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .UnverifiedClaim
+    }
+
+    // Fixture approval works ONLY in FixtureDemo, and is strictly rejected in Production
+    let fix_proof = issue_fixture_approval(prop, "demo_review_01")?
+    let fix_source = ApprovalSource { proofs: [fix_proof.clone()] }
+
+    let demo_ok = authorize_proposal(prop, "demo_review_01", fix_source, .FixtureDemo)?
+    assert demo_ok.origin == .Fixture
+
+    let prod_blocked = try authorize_proposal(prop, "demo_review_01", fix_source, .Production)
+    match prod_blocked {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .FixtureNotAllowedInProduction
+    }
+}
+
+test "e034_tampered_digit_after_review_invalidates_approval_proof" {
+    let original_prop = sample_proposal_7()
+    let proof = issue_fixture_approval(original_prop, "demo_review_02")?
+    let source = ApprovalSource { proofs: [move proof] }
+
+    // Tamper expected stock from 7 to 6 after review
+    let tampered_prop = Proposal {
+        proposal_id: original_prop.proposal_id.clone()
+        rule_scope: original_prop.rule_scope.clone()
+        base_head: original_prop.base_head.clone()
+        case_id: original_prop.case_id.clone()
+        input: original_prop.input.clone()
+        expected: Value.Object([ObjectEntry { key: "stock", value: Value.Int(6) }])
+        status: "proposed"
+    }
+
+    let res = try authorize_proposal(tampered_prop, "demo_review_02", source, .FixtureDemo)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .ContentTampered
+    }
+
+    // Also verify head mismatch is rejected
+    let moved_head_prop = Proposal {
+        proposal_id: original_prop.proposal_id.clone()
+        rule_scope: original_prop.rule_scope.clone()
+        base_head: "head_v2"
+        case_id: original_prop.case_id.clone()
+        input: original_prop.input.clone()
+        expected: original_prop.expected.clone()
+        status: "proposed"
+    }
+    let res_head = try authorize_proposal(moved_head_prop, "demo_review_02", source, .FixtureDemo)
+    match res_head {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .HeadMismatch
+    }
+}

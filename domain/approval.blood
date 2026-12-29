@@ -1,0 +1,124 @@
+namespace axiom
+
+@derive(Copy, Eq, Show)
+pub enum StoreEnvironment {
+    Production
+    FixtureDemo
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalOrigin {
+    Reviewed
+    Fixture
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalErrorKind {
+    UnverifiedClaim
+    FixtureNotAllowedInProduction
+    ContentTampered
+    ScopeMismatch
+    HeadMismatch
+    InvalidRef
+}
+
+@derive(Eq, Show)
+pub struct ApprovalError {
+    pub kind: ApprovalErrorKind
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ApprovalProof {
+    pub approval_ref: str
+    pub origin: ApprovalOrigin
+    pub bound_scope: RuleScope
+    pub bound_base_head: str
+    pub bound_input_canonical: str
+    pub bound_expected_canonical: str
+    pub bound_digest: u64
+}
+
+@derive(Eq)
+pub struct ApprovalSource {
+    pub proofs: Vec<ApprovalProof>
+}
+
+priv fn appr_err(kind: ApprovalErrorKind, message: str) -> ApprovalError {
+    ApprovalError { kind, message: message.clone() }
+}
+
+priv fn proposal_binding_digest(prop: Proposal) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv1a_feed_bytes(mut h, prop.rule_scope.scope)
+    h = fnv1a_feed_bytes(mut h, prop.rule_scope.domain)
+    h = fnv1a_feed_bytes(mut h, prop.rule_scope.policy)
+    h = fnv1a_feed_bytes(mut h, prop.base_head)
+    h = fnv1a_feed_bytes(mut h, canonical_json(prop.input))
+    h = fnv1a_feed_bytes(mut h, canonical_json(prop.expected))
+    h
+}
+
+priv fn issue_approval_proof(prop: Proposal, approval_ref: str, origin: ApprovalOrigin) -> ApprovalProof fails { ApprovalError } {
+    if !is_valid_id(approval_ref) {
+        fail appr_err(.InvalidRef, "invalid approval_ref '$approval_ref'")
+    }
+    ApprovalProof {
+        approval_ref: approval_ref.clone()
+        origin
+        bound_scope: prop.rule_scope.clone()
+        bound_base_head: prop.base_head.clone()
+        bound_input_canonical: canonical_json(prop.input)
+        bound_expected_canonical: canonical_json(prop.expected)
+        bound_digest: proposal_binding_digest(prop)
+    }
+}
+
+priv fn issue_fixture_approval(prop: Proposal, approval_ref: str) -> ApprovalProof fails { ApprovalError } {
+    issue_approval_proof(prop, approval_ref, .Fixture)?
+}
+
+priv fn authorize_proposal(
+    prop: Proposal,
+    approval_ref: str,
+    source: ApprovalSource,
+    env: StoreEnvironment,
+) -> ApprovalProof fails { ApprovalError } {
+    if !is_valid_id(approval_ref) {
+        fail appr_err(.InvalidRef, "invalid approval_ref '$approval_ref'")
+    }
+
+    let found: Option<ApprovalProof> = for p in source.proofs {
+        if p.approval_ref == approval_ref {
+            break .Some(p.clone())
+        }
+    } else {
+        .None
+    }
+
+    let .Some(proof) = found else {
+        fail appr_err(.UnverifiedClaim, "approval_ref '$approval_ref' not backed by ApprovalSource")
+    }
+
+    if proof.origin == .Fixture && env == .Production {
+        fail appr_err(.FixtureNotAllowedInProduction, "fixture approval '$approval_ref' is forbidden in production store")
+    }
+    if proof.bound_scope != prop.rule_scope {
+        fail appr_err(.ScopeMismatch, "approval '$approval_ref' scope/domain/policy does not match proposal")
+    }
+    if proof.bound_base_head != prop.base_head {
+        fail appr_err(.HeadMismatch, "approval '$approval_ref' base_head does not match proposal")
+    }
+
+    let current_input = canonical_json(prop.input)
+    let current_expected = canonical_json(prop.expected)
+    let current_digest = proposal_binding_digest(prop)
+    if proof.bound_digest != current_digest
+        || proof.bound_input_canonical != current_input
+        || proof.bound_expected_canonical != current_expected
+    {
+        fail appr_err(.ContentTampered, "proposal content was modified after approval '$approval_ref'")
+    }
+
+    proof
+}
