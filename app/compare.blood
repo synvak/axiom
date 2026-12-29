@@ -10,6 +10,7 @@ pub struct LiveObservedCase {
 pub struct LiveCampaignOutput {
     pub comparison: ComparisonResult
     pub recording_json: str
+    pub witnesses_json: Option<str>
     pub secondary_attempts: u64
 }
 
@@ -80,7 +81,7 @@ priv fn attempt_to_value(att: Attempt) -> Value {
     }
 }
 
-priv fn serialize_recording_json(
+pub fn serialize_recording_json(
     scope: str,
     domain: str,
     policy: str,
@@ -113,6 +114,40 @@ priv fn serialize_recording_json(
         ObjectEntry { key: "cases", value: Value.Array(move case_vals) }
     ])
     canonical_json(root)
+}
+
+priv fn serialize_witnesses_json(witnesses: [ReducedWitness]) -> Option<str> {
+    if witnesses.is_empty() {
+        return .None
+    }
+    let items: Vec<Value> = []
+    for w in witnesses {
+        let ser_vals: Vec<Value> = []
+        for ser in w.recorded.series {
+            let att_vals: Vec<Value> = [attempt_to_value(a) for a in ser.attempts]
+            ser_vals.push(Value.Object([
+                ObjectEntry { key: "subject", value: Value.Str(ser.subject.clone()) }
+                ObjectEntry { key: "attempts", value: Value.Array(move att_vals) }
+            ]))
+        }
+        items.push(Value.Object([
+            ObjectEntry { key: "format", value: Value.Str("reduction_witness/1") }
+            ObjectEntry { key: "original_case_id", value: Value.Str(w.original_case_id.clone()) }
+            ObjectEntry { key: "id", value: Value.Str(w.recorded.id.clone()) }
+            ObjectEntry { key: "input", value: w.recorded.input.clone() }
+            ObjectEntry { key: "series", value: Value.Array(move ser_vals) }
+        ]))
+    }
+    let root = Value.Object([
+        ObjectEntry { key: "format", value: Value.Str("reduction_witnesses/1") }
+        ObjectEntry { key: "witnesses", value: Value.Array(move items) }
+    ])
+    let json = canonical_json(root)
+    if json.len() > MAX_JSON_BYTES {
+        .None
+    } else {
+        .Some(move json)
+    }
 }
 
 priv fn observe_case_live_recorded(
@@ -165,34 +200,34 @@ priv fn run_live_campaign_with_evidence(
     let shrink_budget = budget_new(36, 2000)
     let outcomes: Vec<CaseOutcome> = []
     let recorded_cases: Vec<RecordedCase> = []
+    let witnesses: Vec<ReducedWitness> = []
 
     for idx in 0..num_cases {
         let cid = "case_$idx"
-        let input = generate_case_value(spec, seed, idx)
+        let input = generate_case_value_bounded(spec, seed, idx) ?? Value.Null
         let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget)
         let outcome = obs.outcome
         let rec_case = obs.recorded
 
+        // A02/A03/A04: the reduction is purely diagnostic. The primary case keeps its
+        // original input, identity, category and attempts; the accepted witness comes from
+        // the exact evaluation that justified it (no re-execution) and is stored apart.
         if outcome.category == .NeedsDecision {
             if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
-                let shrunk = shrink_case_events(spec, outcome.input, sig, 6) { cand =>
-                    observe_case_live(pinned_cat, subject_ids, cid, cand, mut shrink_budget)
+                let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, 6) { cand =>
+                    let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget)
+                    let red_out = red_obs.outcome.clone()
+                    (move red_out, .Some(red_obs.recorded))
                 }
                 if shrunk.accepted_steps > 0 {
-                    if shrunk.reduced_outcome is .Some(red_out) {
-                        // A09: Record reduced witness observation alongside original so replay reproduces both
-                        let red_cid = "${cid}_reduced"
-                        let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, red_cid, shrunk.reduced, mut shrink_budget)
-                        recorded_cases.push(move red_obs.recorded)
-                        outcome = CaseOutcome {
-                            case_id: outcome.case_id.clone()
-                            input: shrunk.reduced.clone()
-                            category: red_out.category
-                            partitions: red_out.partitions.clone()
-                            unstable_subjects: red_out.unstable_subjects.clone()
-                            error_subjects: red_out.error_subjects.clone()
-                            attempts_count: outcome.attempts_count
-                        }
+                    if shrunk.reduced_recorded is .Some(red_rec) {
+                        let witness_outcome = evaluate_case(red_rec)
+                        witnesses.push(ReducedWitness {
+                            original_case_id: cid.clone()
+                            reduced_input: shrunk.reduced.clone()
+                            outcome: move witness_outcome
+                            recorded: move red_rec
+                        })
                     }
                 }
             }
@@ -201,11 +236,13 @@ priv fn run_live_campaign_with_evidence(
         outcomes.push(move outcome)
     }
 
-    let comparison = finalize_comparison("live", "ax-domain-1", PROFILE_VALUE, move outcomes, 0)
-    let recording_json = serialize_recording_json("live", "ax-domain-1", PROFILE_VALUE, subject_ids, recorded_cases)
+    let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, 0)
+    let recording_json = serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases)
+    let witnesses_json = serialize_witnesses_json(witnesses)
     LiveCampaignOutput {
         comparison: move comparison
         recording_json: move recording_json
+        witnesses_json: move witnesses_json
         secondary_attempts: shrink_budget.used_attempts
     }
 }

@@ -3,18 +3,19 @@
   "active": "0.2.0",
   "status": "in_review",
   "last_verified": "0.1.9",
-  "revision": "feat/f02-intent-memory@60a68e8",
+  "revision": "feat/f02-intent-memory@60a68e8+round2-fixes-uncommitted",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
     "Round 1 blind adversarial review (gpt-6.3-astra medium on 6eca1e5): 5C, 14A, 14M, 5B -> ALL 5C + P0/P1/P2 fixed in 60a68e8 (57/57 tests, 0 lint)",
-    "Round 2 blind adversarial review (gpt-6.3-astra medium on 60a68e8): 0C, 8A, 10M, 3B -> REQUEST CHANGES (blocked from merge to main)"
+    "Round 2 blind adversarial review (gpt-6.3-astra medium on 60a68e8): 0C, 8A, 10M, 3B -> REQUEST CHANGES (blocked from merge to main)",
+    "Round 2 fixes implemented in working tree (uncommitted): A01-A08, M01-M10, B01-B03 fixed with regression tests -> blood check ok, blood lint 0 findings, blood test 77/77 passed, blood build ok"
   ],
   "open_questions": [],
   "external_gates": [
-    "Cerrar 8 ALTOS (A01-A08) y 10 MEDIOS (M01-M10) de Ronda 2 en feat/f02-intent-memory",
-    "Iterar auto-revisión adversarial ciega hasta 0C/0A/0M",
-    "Revisión adversarial ciega externa (Ronda 3, modelo indicado por el usuario) y PR verde antes de fusionar a main"
+    "Self blind adversarial review of the uncommitted Round 2 fixes (subagent launched then stopped by user)",
+    "External blind adversarial review (Round 3, model indicated by user) on the next HEAD",
+    "Commit changes, update PR to main and merge only after CI green and Round 3 clean"
   ],
-  "next_action": "Leer docs/HANDOFF.md y corregir A01-A08 + M01-M10 + B01-B03 en feat/f02-intent-memory iterando con auto-revisión adversarial ciega hasta 0 fallos."
+  "next_action": "Continuar en nueva sesion: revisar/commitear los cambios de Ronda 2 en feat/f02-intent-memory, ejecutar auto-revision adversarial ciega, luego pedir Ronda 3 externa y abrir/actualizar PR a main. Leer docs/HANDOFF.md."
 }

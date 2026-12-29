@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e003_help_and_version_output" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let h = dispatch_cli(["--help"])
         assert h.exit_code == 0
         assert h.stdout.contains("axiom")
@@ -22,7 +22,7 @@ test "e003_help_and_version_output" {
 }
 
 test "e004_unknown_option_rejected_exit_4" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let bad = dispatch_cli(["--unknown-flag"])
         assert bad.exit_code == 4
         assert bad.stdout.is_empty()
@@ -31,7 +31,7 @@ test "e004_unknown_option_rejected_exit_4" {
 }
 
 test "e011_compare_recorded_empty_document_exit_4" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         std.sys.write_text("/empty.json", "")?
         let out = dispatch_cli(["compare", "--recorded", "/empty.json", "--format", "json"])
         assert out.exit_code == 4
@@ -114,5 +114,63 @@ test "a14_m01_m13_b02_resolve_cli_e2e_bounded_run_id_and_sanitized_stderr" {
         // B02: Duplicate --fixture-demo rejected with exit 4
         let dup_flag = dispatch_cli(["verify", "--fixture-demo", "--fixture-demo"])
         assert dup_flag.exit_code == EXIT_REJECTED
+    }
+}
+
+test "a08_run_id_is_unique_per_execution_independent_of_content" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        // Same recording evaluated twice -> identical content but distinct run_id references
+        let rec_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]}]}"
+        let rec1 = parse_recording(rec_json)?
+        let rec2 = parse_recording(rec_json)?
+        let rep1 = render_report_json(evaluate_recording(rec1), "imported", "none")
+        let rep2 = render_report_json(evaluate_recording(rec2), "imported", "none")
+        let r1 = match parse_strict_json(rep1)? {
+            .Object(entries) => match obj_field(entries, "run_id") {
+                .Some(.Str(r)) => r.clone()
+                _ => ""
+            }
+            _ => ""
+        }
+        let r2 = match parse_strict_json(rep2)? {
+            .Object(entries) => match obj_field(entries, "run_id") {
+                .Some(.Str(r)) => r.clone()
+                _ => ""
+            }
+            _ => ""
+        }
+        assert is_valid_id(r1)
+        assert is_valid_id(r2)
+        assert r1.len() <= 64
+        assert r1 != r2
+    }
+}
+
+test "b01_b02_b03_version_sanitize_utf8_and_single_replay_header" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        // B03: --version announces proposal, decision and suite profiles
+        let v = dispatch_cli(["--version"])
+        assert v.exit_code == EXIT_OK
+        assert v.stdout.contains("proposal=proposal/1")
+        assert v.stdout.contains("decision=decision/1")
+        assert v.stdout.contains("suite=suite/1")
+
+        // B01: multibyte UTF-8 character straddling the truncation boundary is never cut
+        // 'é' is 2 bytes; 300 'é' = 600 bytes. Truncation at 256 must yield valid UTF-8.
+        let long: str = ""
+        for _ in 0..300 {
+            long.push("é")
+        }
+        let san = sanitize_diagnostic(long)
+        assert san.ends_with("...")
+        assert !san.contains("\u{fffd}")
+
+        // B02: replay text has a single header line (no duplicated 'AXIOM compare')
+        let rec_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":2},{\"kind\":\"value\",\"value\":2},{\"kind\":\"value\",\"value\":2}]}]}]}"
+        let rep = replay_from_raw("run_b02", rec_json)?
+        let txt = render_replay_text(rep)
+        assert txt.starts_with("AXIOM replay")
+        assert !txt.contains("AXIOM compare")
+        assert txt.contains("counts: planned=1")
     }
 }

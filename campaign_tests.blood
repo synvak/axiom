@@ -121,3 +121,100 @@ test "regression_live_compare_with_store_persists_real_evidence_replayable_witho
         assert rep.comparison.counts.needs_decision == 1
     }
 }
+
+test "a02_a03_a04_reduction_witness_is_secondary_and_counts_match_replay" {
+    provide { std.sys.Host } {
+        // Schema permits a no-op event so the reductor can accept a reduction on case_1
+        std.sys.write_text(
+            "target/red_schema.json",
+            "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"initial_stock\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":10},\"events\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"order_id\":{\"type\":\"integer\",\"minimum\":42,\"maximum\":42},\"quantity\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":3}},\"required\":[\"order_id\",\"quantity\"]},\"minItems\":1,\"maxItems\":3}},\"required\":[\"initial_stock\",\"events\"]}",
+        )?
+        std.sys.write_text(
+            "target/red_catalog.json",
+            "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        let store_dir = "target/test_reduction_witness_store"
+        let _ = try { std.sys.Fs.remove_tree(store_dir)?; true } catch { std.sys.IoError { .. } => false }
+        let out = dispatch_cli([
+            "compare",
+            "--old", "old_inv",
+            "--new", "new_inv",
+            "--schema", "target/red_schema.json",
+            "--catalog", "target/red_catalog.json",
+            "--cases", "2",
+            "--seed", "42",
+            "--store", store_dir.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(out.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert ev_id.starts_with("ev_")
+
+        // A02/A03: stored recording contains exactly the 2 PRIMARY cases (original inputs),
+        // never mixed with the reduced witness.
+        let stored_raw = store_get_evidence(store_dir, ev_id)?
+        let stored_rec = parse_recording(stored_raw)?
+        assert stored_rec.cases.len() == 2
+        assert stored_rec.cases[0].id == "case_0"
+        assert stored_rec.cases[1].id == "case_1"
+
+        // A04: the reduced witness is stored separately and comes from the accepted evaluation
+        let witness_raw = store_get_evidence_side(store_dir, ev_id, EVIDENCE_WITNESS_SUFFIX)
+        assert witness_raw.is_some()
+        if witness_raw is .Some(wr) {
+            assert wr.contains("\"format\":\"reduction_witnesses/1\"")
+            assert wr.contains("\"original_case_id\":\"case_1\"")
+            assert wr.contains("\"id\":\"case_1_witness\"")
+        } else {
+            assert false
+        }
+
+        // A03: replay counts MUST match the compare report exactly
+        let rep = replay_from_store(store_dir, ev_id)?
+        assert rep.comparison.counts.planned == 2
+        assert rep.comparison.counts.ok == 1
+        assert rep.comparison.counts.needs_decision == 1
+        assert rep.comparison.attempts == 12
+        assert rep.comparison.exit_code == EXIT_NEEDS_DECISION
+    }
+}
+
+test "m01_deep_schema_recording_is_not_announced_when_it_fails_its_own_parser" {
+    provide { std.sys.Host } {
+        // Build a nested array schema whose generated input fits the domain
+        // limits but exceeds the strict parser depth once wrapped in recording/1.
+        let schema = "{\"type\":\"integer\",\"minimum\":0,\"maximum\":1}"
+        for _ in 0..30 {
+            schema = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":1,\"items\":${schema}}"
+        }
+        std.sys.write_text("target/m01_schema.json", schema)?
+        std.sys.write_text(
+            "target/m01_catalog.json",
+            "{\"subjects\":[{\"id\":\"t1\",\"path\":\"/bin/true\"},{\"id\":\"t2\",\"path\":\"/bin/true\"}]}",
+        )?
+        let store_dir = "target/test_m01_store"
+        let _ = try std.sys.Fs.remove_tree(store_dir)
+        let out = dispatch_cli([
+            "compare",
+            "--old", "t1",
+            "--new", "t2",
+            "--schema", "target/m01_schema.json",
+            "--catalog", "target/m01_catalog.json",
+            "--cases", "1",
+            "--seed", "42",
+            "--store", store_dir.clone(),
+            "--format", "json",
+        ])
+        // M01: must NOT succeed announcing a stored recording that cannot be parsed
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        assert out.stderr.contains("round-trip")
+        assert out.stdout.is_empty()
+    }
+}

@@ -174,13 +174,20 @@ priv fn decision_store_append_authorized(
     }
 
     // Append with strict base_head & predecessor validation (C03)
-    try {
-        event_log_append(mut log, ev, env)?
+    let changed = try {
+        event_log_append_status(mut log, ev, env)?
     } catch {
         EventLogError { kind, message } => {
             unlock_and_close_fd(move lock_fd)
             fail ev_err(kind, message)
         }
+    }
+
+    // M04: an idempotent retry (event already present with identical body) is a no-op
+    // and must not rewrite events.json nor displace the previous recovery generation.
+    if !changed {
+        let _ = unlock_and_close_fd(move lock_fd)
+        return log
     }
 
     // C04: Pre-publish validation — guarantee serialized aggregate is readable under strict limits!
@@ -204,23 +211,29 @@ priv fn decision_store_append_authorized(
     let path = decision_log_path(root)
     let prev_path = decision_prev_log_path(root)
     let has_prev = try { std.sys.Fs.exists(path)? } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check previous decision log generation")
+        }
     }
     if has_prev {
-        match try read_text_bounded(path, MAX_JSON_BYTES) {
-            .Ok(prev_text) => {
-                let backed_up = try {
-                    std.sys.Fs.write_atomic(prev_path, std.bytes.of_str(prev_text))?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                if !backed_up {
-                    let _ = unlock_and_close_fd(move lock_fd)
-                    fail store_err(.IoFailure, "failed to preserve previous decision log generation")
-                }
+        // M03: if a previous generation exists but cannot be read/preserved, abort
+        // instead of publishing without a recovery copy.
+        let prev_text = try { read_text_bounded(path, MAX_JSON_BYTES)? } catch {
+            StoreError { message, .. } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to read previous decision log generation: $message")
             }
-            .Err(_) => {}
+        }
+        let backed_up = try {
+            std.sys.Fs.write_atomic(prev_path, std.bytes.of_str(prev_text))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !backed_up {
+            let _ = unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to preserve previous decision log generation")
         }
     }
 
@@ -236,6 +249,37 @@ priv fn decision_store_append_authorized(
         fail store_err(.IoFailure, "failed to atomically persist decision log")
     }
     log
+}
+
+// M08: explicit, isolated fixture confirmation flow for demonstrations and black-box tests.
+// It NEVER runs in production: the caller must pass env = .FixtureDemo explicitly.
+priv fn confirm_fixture_proposal(
+    root: str,
+    prop: Proposal,
+    event_id: str,
+    approval_ref: str,
+    env: StoreEnvironment,
+) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    if env != .FixtureDemo {
+        fail ApprovalError {
+            kind: .FixtureNotAllowedInProduction
+            message: "fixture confirmation is only allowed in fixture-demo mode"
+        }
+    }
+    let proof = issue_fixture_approval(prop, approval_ref)?
+    let ev = DecisionEvent {
+        event_id: event_id.clone()
+        rule_scope: prop.rule_scope.clone()
+        base_head: prop.base_head.clone()
+        case_id: prop.case_id.clone()
+        input: prop.input.clone()
+        approval_ref: proof.approval_ref.clone()
+        origin: proof.origin
+        action: .Confirm
+        previous: .None
+        expected: .Some(prop.expected.clone())
+    }
+    decision_store_append_authorized(root, ev, ApprovalSource { proofs: [move proof] }, env)?
 }
 
 priv fn confirm_proposal_to_store(

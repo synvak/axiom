@@ -58,3 +58,55 @@ test "a04_nested_array_explosion_exceeding_max_nodes_rejected_at_parse" {
     let huge = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":300,\"items\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":300,\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}}}"
     assert (try parse_domain_spec(huge)).is_err()
 }
+
+test "a07_array_of_long_strings_within_node_limit_is_rejected_by_byte_bound" {
+    // Array of 64 strings (65 nodes << 65536), schema itself ~60 KB (< 1 MiB),
+    // but worst-case serialized input is 64 * ~30000 bytes > MAX_JSON_BYTES.
+    let s1: str = "y"
+    for _ in 0..30000 {
+        s1.push("y")
+    }
+    let s2: str = "w"
+    for _ in 0..30000 {
+        s2.push("w")
+    }
+    let schema = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"string\",\"enum\":[\"${s1}\",\"${s2}\"]}}"
+    assert schema.len() < MAX_JSON_BYTES
+    let res = try parse_domain_spec(schema)
+    match res {
+        .Ok(spec) => {
+            // Node bound alone would accept it; the byte bound must reject it
+            assert max_nodes_for_spec(spec) <= MAX_JSON_NODES
+            assert false
+        }
+        .Err(e) => assert e.message.contains("MAX_JSON_BYTES")
+    }
+}
+
+test "a07_generated_case_value_bounded_never_exceeds_json_byte_limit" {
+    // Domain with maxItems below the worst-case limit but where max_items=64 of
+    // 30 KB strings would exceed bytes for bias=1; bounded generator falls back to
+    // min_items (bias 0) and always stays under the limit.
+    let s1: str = "z"
+    for _ in 0..10000 {
+        s1.push("z")
+    }
+    let s2: str = "k"
+    for _ in 0..10000 {
+        s2.push("k")
+    }
+    let spec = DomainSpec.Array {
+        item: Box.new(DomainSpec.StrEnum { values: [s1.clone(), s2.clone()] })
+        min_items: 1
+        max_items: 64
+    }
+    assert max_nodes_for_spec(spec) <= MAX_JSON_NODES
+    assert max_bytes_for_spec(spec) > MAX_JSON_BYTES
+    // bias 1 requests max_items=64 (would be > 1 MiB) -> bounded generator reduces to min
+    let b = generate_case_value_bounded(spec, 42, 1)
+    assert b.is_some()
+    if b is .Some(v) {
+        assert canonical_json(v).len() <= MAX_JSON_BYTES
+        assert validate_against_domain(spec, v)
+    }
+}

@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e037_empty_regression_suite_is_rejected_never_green" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let log = event_log_new()
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let suite = project_regression_suite(log, rs)

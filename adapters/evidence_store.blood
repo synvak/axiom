@@ -106,6 +106,9 @@ priv fn evidence_lock_path(root: str) -> str {
     std.path.join(dir, "evidence.lock")
 }
 
+pub const EVIDENCE_META_SUFFIX: str = ".meta"
+pub const EVIDENCE_WITNESS_SUFFIX: str = ".witness"
+
 priv fn compute_bytes_digest_str(payload: str) -> str {
     let h: u64 = 14695981039346656037u64
     h = fnv1a_feed_bytes(mut h, payload)
@@ -159,11 +162,34 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
                 fail store_err(kind, message)
             }
         }
-        unlock_and_close_fd(move lock_fd)
-        if existing == payload_json {
-            return ()
+        if existing != payload_json {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, "evidence id already exists with different bytes")
         }
-        fail store_err(.Conflict, "evidence id already exists with different bytes")
+        // A05: an idempotent put only succeeds if the stored record is fully recoverable
+        // (digest present and matching), exactly as store_get_evidence requires.
+        let digest_present = try { std.sys.Fs.exists(dpath)? } catch {
+            std.sys.IoError { .. } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to check existing evidence digest")
+            }
+        }
+        if !digest_present {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record is missing its integrity digest")
+        }
+        let existing_digest = try { read_text_bounded(dpath, 256)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing_digest != compute_bytes_digest_str(existing) {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record does not match its integrity digest")
+        }
+        unlock_and_close_fd(move lock_fd)
+        return
     }
 
     // Write digest first, then payload atomically (A07)
@@ -187,11 +213,13 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
     } catch {
         std.sys.IoError { .. } => false
     }
-    unlock_and_close_fd(move lock_fd)
+    // A06: clean up the orphaned digest inside the critical section, before releasing the lock
     if !wrote_data {
         remove_quiet(dpath)
+        unlock_and_close_fd(move lock_fd)
         fail store_err(.IoFailure, "failed to write evidence atomically")
     }
+    let _ = unlock_and_close_fd(move lock_fd)
 }
 
 priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } fails { StoreError } {
@@ -220,4 +248,53 @@ priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } f
         fail store_err(.Corrupted, "evidence bytes do not match integrity digest")
     }
     text
+}
+
+// Optional companion records of an evidence item (active intent rules at judgment time
+// and reduced witnesses). Stored apart from the recording so recording/1 stays intact.
+@derive(Eq)
+priv struct EvidenceSideSpec {
+    pub root: str
+    pub run_id: str
+    pub suffix: str
+}
+
+priv fn store_put_evidence_side(
+    side: EvidenceSideSpec,
+    payload_json: str,
+) -> bool needs { std.sys.Fs } {
+    if !is_valid_id(side.run_id) {
+        return false
+    }
+    if payload_json.len() > MAX_JSON_BYTES {
+        return false
+    }
+    let dir = std.path.join(side.root, "evidence")
+    let path = std.path.join(dir, "${side.run_id}${side.suffix}.json")
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(payload_json))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Companion record reader (e.g. judgment metadata or reduction witnesses) stored apart
+// from the recording so recording/1 stays intact.
+priv fn store_get_evidence_side(root: str, run_id: str, suffix: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_valid_id(run_id) {
+        return .None
+    }
+    let dir = std.path.join(root, "evidence")
+    let path = std.path.join(dir, "$run_id$suffix.json")
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present {
+        return .None
+    }
+    match try read_text_bounded(path, MAX_JSON_BYTES) {
+        .Ok(t) => .Some(move t)
+        .Err(_) => .None
+    }
 }

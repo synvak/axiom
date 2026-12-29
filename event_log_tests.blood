@@ -144,3 +144,110 @@ test "e035_parse_official_decision_demo_fixture_and_roundtrip" {
         assert reparsed == ev
     }
 }
+
+test "m04_idempotent_retry_preserves_physical_previous_generation" {
+    provide { std.sys.Host } {
+        let root = "target/test_m04_store"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10}")?
+        let inp2 = parse_strict_json("{\"initial_stock\":20}")?
+
+        let e1 = DecisionEvent {
+            event_id: "e1"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp1.clone()
+            approval_ref: "demo_m04_1"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":7}")?)
+        }
+        let e2 = DecisionEvent {
+            event_id: "e2"
+            rule_scope: rs
+            base_head: "e1"
+            case_id: "c2"
+            input: inp2.clone()
+            approval_ref: "demo_m04_2"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":17}")?)
+        }
+        let _ = confirm_fixture_proposal(root, Proposal { proposal_id: "p1", rule_scope: e1.rule_scope.clone(), base_head: "genesis", case_id: "c1", input: inp1.clone(), expected: parse_strict_json("{\"stock\":7}")?, status: "proposed" }, "e1", "demo_m04_1", .FixtureDemo)?
+        let _ = confirm_fixture_proposal(root, Proposal { proposal_id: "p2", rule_scope: e2.rule_scope.clone(), base_head: "e1", case_id: "c2", input: inp2.clone(), expected: parse_strict_json("{\"stock\":17}")?, status: "proposed" }, "e2", "demo_m04_2", .FixtureDemo)?
+        let log_path = decision_log_path(root)
+        let prev_path = decision_prev_log_path(root)
+        // After e2: current has e1+e2; previous generation is e1 only
+        let after_e2 = std.sys.Fs.read_text(log_path)?
+        let prev_after_e2 = std.sys.Fs.read_text(prev_path)?
+        assert prev_after_e2.contains("\"e1\"")
+        assert !prev_after_e2.contains("\"e2\"")
+
+        // M04: Retry e2 with exactly the same content -> no-op, neither current nor
+        // previous generation changes (the e1 generation must remain recoverable)
+        let retry_log = confirm_fixture_proposal(root, Proposal { proposal_id: "p2", rule_scope: e2.rule_scope.clone(), base_head: "e1", case_id: "c2", input: inp2.clone(), expected: parse_strict_json("{\"stock\":17}")?, status: "proposed" }, "e2", "demo_m04_2", .FixtureDemo)?
+        assert retry_log.events.len() == 2
+        let after_retry = std.sys.Fs.read_text(log_path)?
+        let prev_after_retry = std.sys.Fs.read_text(prev_path)?
+        assert after_retry == after_e2
+        assert prev_after_retry == prev_after_e2
+        assert prev_after_retry == prev_after_e2
+    }
+}
+
+test "m05_genesis_is_forbidden_as_a_real_event_id" {
+    let log = event_log_new()
+    let e = make_confirm_event("genesis", 7)
+    let res = try event_log_append(mut log, e, .FixtureDemo)
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .InvalidEvent
+    }
+}
+
+test "m03_backup_generation_failure_aborts_without_publishing" {
+    provide { std.sys.Host } {
+        let root = "target/test_m03_store"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10}")?
+        let _ = confirm_fixture_proposal(
+            root,
+            Proposal { proposal_id: "p1", rule_scope: rs.clone(), base_head: "genesis", case_id: "c1", input: inp1.clone(), expected: parse_strict_json("{\"stock\":7}")?, status: "proposed" },
+            "e1",
+            "demo_m03_1",
+            .FixtureDemo,
+        )?
+        let log_path = decision_log_path(root)
+        let before = std.sys.Fs.read_text(log_path)?
+        // Occupy the backup path with a directory so preserving the previous generation fails
+        let prev_path = decision_prev_log_path(root)
+        std.sys.Fs.make_dir_all(prev_path)?
+        let inp2 = parse_strict_json("{\"initial_stock\":20}")?
+        let exp2 = parse_strict_json("{\"stock\":17}")?
+        let prop2 = Proposal { proposal_id: "p2", rule_scope: rs.clone(), base_head: "e1", case_id: "c2", input: inp2.clone(), expected: exp2, status: "proposed" }
+        let res: Result<EventLog, StoreError> = try { .Ok(confirm_fixture_proposal(
+            root,
+            prop2,
+            "e2",
+            "demo_m03_2",
+            .FixtureDemo,
+        )?) } catch {
+            ApprovalError { .. } => .Err(store_err(.Unauthorized, "unexpected approval error"))
+            EventLogError { .. } => .Err(store_err(.Corrupted, "unexpected event log error"))
+            StoreError { message, .. } => .Err(store_err(.IoFailure, message))
+        }
+        // M03: the operation must abort rather than publish without a recovery copy
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("preserve")
+        }
+        // The previous generation must be untouched
+        let after = std.sys.Fs.read_text(log_path)?
+        assert after == before
+    }
+}

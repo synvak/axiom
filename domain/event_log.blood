@@ -62,6 +62,7 @@ priv fn event_log_head(log: EventLog) -> str {
 
 priv fn validate_decision_event(ev: DecisionEvent) fails { EventLogError } {
     if !is_valid_id(ev.event_id)
+        || ev.event_id == "genesis"
         || !is_valid_id(ev.rule_scope.scope)
         || !is_valid_id(ev.rule_scope.domain)
         || !is_valid_id(ev.base_head)
@@ -134,7 +135,7 @@ priv fn event_log_fold_active(log: EventLog) -> ExpectationTable {
     ExpectationTable { rules: move rules }
 }
 
-priv fn event_log_append(mut log: EventLog, ev: DecisionEvent, env: StoreEnvironment) fails { EventLogError } {
+priv fn event_log_append_status(mut log: EventLog, ev: DecisionEvent, env: StoreEnvironment) -> bool fails { EventLogError } {
     validate_decision_event(ev)?
     if ev.origin == .Fixture && env == .Production {
         fail ev_err(.FixtureNotAllowedInProduction, "fixture decision event cannot be appended to production log")
@@ -144,7 +145,7 @@ priv fn event_log_append(mut log: EventLog, ev: DecisionEvent, env: StoreEnviron
     for existing in log.events {
         if existing.event_id == ev.event_id {
             if render_decision_event_json(existing) == render_decision_event_json(ev) {
-                return ()
+                return false
             }
             let eid = ev.event_id
             fail ev_err(.IdConflict, "event_id '$eid' already exists with different body")
@@ -187,6 +188,11 @@ priv fn event_log_append(mut log: EventLog, ev: DecisionEvent, env: StoreEnviron
     }
 
     log.events.push(ev.clone())
+    true
+}
+
+priv fn event_log_append(mut log: EventLog, ev: DecisionEvent, env: StoreEnvironment) fails { EventLogError } {
+    let _ = event_log_append_status(mut log, ev, env)?
 }
 
 priv fn render_decision_event_json(ev: DecisionEvent) -> str {

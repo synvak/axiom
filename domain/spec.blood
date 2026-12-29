@@ -229,6 +229,78 @@ priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
     a * b
 }
 
+// A07: Saturating upper bound in JSON bytes for any value of this domain.
+// Strings are estimated with worst-case escaping (6 bytes per byte: \uXXXX except
+// printable ASCII, conservatively counted as 6), integers at the full i64 width,
+// plus structural overhead (quotes, commas, braces, brackets, field names).
+priv fn sat_add_bytes(a: u64, b: u64) -> u64 {
+    let limit = MAX_JSON_BYTES + 1
+    if a > limit || b > limit {
+        return limit
+    }
+    let s = a + b
+    if s > limit { limit } else { s }
+}
+
+priv fn sat_mul_bytes(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    let limit = MAX_JSON_BYTES + 1
+    if a > limit || b > limit {
+        return limit
+    }
+    if a > limit / b {
+        return limit
+    }
+    a * b
+}
+
+priv fn str_worst_case_json_bytes(s: str) -> u64 {
+    sat_mul_bytes(s.len(), 6)
+}
+
+priv fn max_bytes_for_spec(spec: DomainSpec) -> u64 {
+    match spec {
+        .Null => 4
+        .Bool => 5
+        .Int { .. } => 20
+        .StrEnum { values } => {
+            // Maximum serialized string among the enum values, plus quotes
+            let worst: u64 = 0
+            for v in values {
+                let b = sat_add_bytes(str_worst_case_json_bytes(v), 2)
+                if b > worst {
+                    worst = b
+                }
+            }
+            worst
+        }
+        .Array { item, max_items, .. } => {
+            let child_max = max_bytes_for_spec(item.get())
+            // '[' + ']' + elements + one comma between consecutive elements
+            let comma = if max_items > 0 { max_items - 1 } else { 0 }
+            sat_add_bytes(2, sat_add_bytes(sat_mul_bytes(max_items, child_max), comma))
+        }
+        .Object { props } => {
+            // '{' + '}' + comma-separated "key":value pairs
+            let total: u64 = 2
+            let first = true
+            for p in props {
+                if !first {
+                    total = sat_add_bytes(total, 1)
+                }
+                first = false
+                let key_bytes = str_worst_case_json_bytes(p.name)
+                // "key": = quotes(2) + key + colon(1)
+                total = sat_add_bytes(total, sat_add_bytes(key_bytes, 3))
+                total = sat_add_bytes(total, max_bytes_for_spec(p.spec))
+            }
+            total
+        }
+    }
+}
+
 priv fn max_nodes_for_spec(spec: DomainSpec) -> u64 {
     match spec {
         .Null => 1
@@ -257,6 +329,9 @@ priv fn parse_domain_spec(raw: str) -> DomainSpec fails { DomainError } {
     // A04: Saturating structural upper bound prevents exponential memory blowup during generation
     if max_nodes_for_spec(spec) > MAX_JSON_NODES {
         fail dom_err("", "domain worst-case generated node count exceeds MAX_JSON_NODES (65536)")
+    }
+    if max_bytes_for_spec(spec) > MAX_JSON_BYTES {
+        fail dom_err("", "domain worst-case generated input size exceeds MAX_JSON_BYTES (1 MiB)")
     }
     spec
 }
@@ -346,6 +421,22 @@ priv fn generate_case_value(spec: DomainSpec, seed: u64, index: u64) -> Value {
     let rng = splitmix_seed(seed, index)
     let bias = if index == 0 { 0u64 } else if index == 1 { 1u64 } else { 2u64 }
     gen_node(spec, mut rng, bias)
+}
+
+// A07: generation bounded both structurally and by serialized size. When a candidate
+// exceeds MAX_JSON_BYTES, the structural minimum (bias 0) is tried; if even that
+// exceeds the limit, .None is returned and the caller must fail the campaign.
+priv fn generate_case_value_bounded(spec: DomainSpec, seed: u64, index: u64) -> Option<Value> {
+    let v = generate_case_value(spec, seed, index)
+    if canonical_json(v).len() <= MAX_JSON_BYTES {
+        return .Some(move v)
+    }
+    let rng = splitmix_seed(seed, index)
+    let min_v = gen_node(spec, mut rng, 0)
+    if canonical_json(min_v).len() <= MAX_JSON_BYTES {
+        return .Some(move min_v)
+    }
+    .None
 }
 
 priv fn validate_against_domain(spec: DomainSpec, v: Value) -> bool {

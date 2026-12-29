@@ -64,7 +64,7 @@ test "e025_mixed_subjects_preserves_per_subject_verdicts_and_error_priority" {
 }
 
 test "a10_cli_compare_with_store_catches_unanimous_wrong_agreement_against_active_rule" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
         let store_dir = "/a10_store"
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
         let inp = parse_strict_json("{\"initial\":10}")?
@@ -96,4 +96,126 @@ test "a10_cli_compare_with_store_catches_unanimous_wrong_agreement_against_activ
         assert out.exit_code == EXIT_VIOLATION
         assert out.stdout.contains("\"status\":\"violation\"")
     }
+}
+
+test "a01_replay_of_stored_violation_never_turns_green" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let store_dir = "/a01_store"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let prop = Proposal {
+            proposal_id: "p_a01"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store_dir, prop, "e_a01", "demo_a01", .FixtureDemo)?
+
+        std.sys.write_text(
+            "/a01_rec.json",
+            "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}",
+        )?
+        let out = dispatch_cli([
+            "compare",
+            "--recorded", "/a01_rec.json",
+            "--store", store_dir.clone(),
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_VIOLATION
+        let parsed = parse_strict_json(out.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert ev_id.starts_with("ev_")
+
+        // Replay from the store MUST preserve the violation (exit 2), never a false green
+        let rep = replay_from_store(store_dir, ev_id)?
+        assert rep.comparison.exit_code == EXIT_VIOLATION
+        assert rep.comparison.status == "violation"
+        assert rep.comparison.counts.violation == 1
+        assert rep.comparison.counts.ok == 0
+        assert rep.processes_spawned == 0
+        assert rep.judgments_applied == 1
+        assert !rep.observation_only
+        assert rep.case_summaries.len() == 1
+        assert rep.case_summaries[0].applied_rule_id == .Some("e_a01")
+        assert rep.case_summaries[0].category == .Violation
+    }
+}
+
+test "m09_details_and_aggregate_agree_after_cross_case_contradiction_in_replay" {
+    // Two cases with the same canonical input whose stable observations contradict each other
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"descuentos\",\"domain\":\"cents-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"line\",\"cart\"],\"cases\":[{\"id\":\"one\",\"input\":{\"cents\":[10],\"percent\":10},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]}]},{\"id\":\"two\",\"input\":{\"percent\":10,\"cents\":[10]},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]}]}]}"
+    let rep = replay_from_raw("run_m09_replay", rec_json)?
+    assert rep.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert rep.comparison.counts.inconclusive == 2
+    assert rep.case_summaries.len() == 2
+    // Every detail projection must derive from the definitive (post-contradiction) outcome
+    assert rep.case_summaries[0].category == .Inconclusive
+    assert rep.case_summaries[1].category == .Inconclusive
+    assert rep.case_summaries[0].signature.is_none()
+    assert rep.case_summaries[1].signature.is_none()
+
+    // With an active expectation, contradiction must still win over the rule verdict
+    let rs = RuleScope { scope: "descuentos", domain: "cents-1", policy: PROFILE_VALUE }
+    let exp_in = parse_strict_json("{\"cents\":[10],\"percent\":10}")?
+    let rule = expectation_rule_new("e_m09", rs, exp_in, parse_strict_json("{\"total\":9}")?)
+    let judged = replay_from_raw_with_table("run_m09_replay", rec_json, ExpectationTable { rules: [move rule] })?
+    assert judged.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert judged.comparison.counts.violation == 0
+    assert judged.comparison.counts.ok == 0
+}
+
+test "m02_resolve_rejects_custom_value_that_makes_proposal_unreadable" {
+    provide { std.sys.Host } {
+        // Depth 32 custom value is valid on its own, but wrapping it in proposal/1
+        // exceeds the strict depth limit: it must NOT be exported with exit 0.
+        let deep = "1"
+        for _ in 0..32 {
+            deep = "[${deep}]"
+        }
+        let out = dispatch_cli([
+            "resolve",
+            "--recorded", "tests/fixtures/inventario.json",
+            "--question", "q_1",
+            "--custom", deep,
+        ])
+        assert out.exit_code == EXIT_REJECTED
+        assert out.stdout.is_empty()
+        assert out.stderr.contains("round-trip")
+    }
+}
+
+test "m10_constants_live_in_domain_and_shared_engine_agrees_between_compare_and_verify" {
+    // Constants are part of the domain core
+    assert PROFILE_VALUE == "strict-int-v1"
+    assert EXIT_VIOLATION == 2u8
+    // Single engine: evaluate_case_with_expectations and judge_evaluated_comparison agree
+    let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+    let inp = parse_strict_json("{\"initial\":10}")?
+    let rule = expectation_rule_new("e_shared", rs.clone(), inp.clone(), parse_strict_json("{\"stock\":7}")?)
+    let table = ExpectationTable { rules: [move rule] }
+    let rc = RecordedCase {
+        id: "c1"
+        input: inp.clone()
+        series: [
+            SubjectSeries { subject: "a", attempts: [Attempt.Val(parse_strict_json("{\"stock\":4}")?), Attempt.Val(parse_strict_json("{\"stock\":4}")?), Attempt.Val(parse_strict_json("{\"stock\":4}")?)] }
+            SubjectSeries { subject: "b", attempts: [Attempt.Val(parse_strict_json("{\"stock\":4}")?), Attempt.Val(parse_strict_json("{\"stock\":4}")?), Attempt.Val(parse_strict_json("{\"stock\":4}")?)] }
+        ]
+    }
+    let direct = evaluate_case_with_expectations(rs, rc, table)
+    let judged = judge_evaluated_comparison(finalize_comparison("inventario", "orders-1", PROFILE_VALUE, [evaluate_case(rc)], 0), [rc], table)
+    assert direct.outcome.category == .Violation
+    assert judged.comparison.exit_code == EXIT_VIOLATION
+    assert judged.details.len() == 1
+    assert judged.details[0].outcome.category == .Violation
+    assert judged.details[0].applied_rule_id == .Some("e_shared")
 }

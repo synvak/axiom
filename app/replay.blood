@@ -6,6 +6,7 @@ pub struct ReplayCaseSummary {
     pub category: CaseCategory
     pub signature: Option<CounterexampleSignature>
     pub missing_attempts: u64
+    pub applied_rule_id: Option<str>
 }
 
 @derive(Eq)
@@ -14,6 +15,8 @@ pub struct ReplayResult {
     pub comparison: ComparisonResult
     pub case_summaries: Vec<ReplayCaseSummary>
     pub processes_spawned: u64
+    pub judgments_applied: u64
+    pub observation_only: bool
 }
 
 priv fn count_missing_attempts(c: RecordedCase) -> u64 {
@@ -33,48 +36,163 @@ priv fn count_missing_attempts(c: RecordedCase) -> u64 {
     missing
 }
 
+priv fn summarize_evaluated(
+    cases: [RecordedCase],
+    comparison: ComparisonResult,
+    details: [EvaluatedCase],
+) -> Vec<ReplayCaseSummary> {
+    let out: Vec<ReplayCaseSummary> = []
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let out_case = if i < details.len() {
+            details[i].outcome.clone()
+        } else {
+            evaluate_case(c)
+        }
+        let rule_id: Option<str> = if i < details.len() {
+            details[i].applied_rule_id.clone()
+        } else {
+            .None
+        }
+        out.push(ReplayCaseSummary {
+            case_id: out_case.case_id.clone()
+            category: out_case.category
+            signature: compute_signature(out_case, comparison.policy)
+            missing_attempts: count_missing_attempts(c)
+            applied_rule_id: rule_id
+        })
+    }
+    out
+}
+
+priv fn parse_any_evidence_recording(raw_json: str) -> Option<Recording> {
+    match try parse_recording(raw_json) {
+        .Ok(r) => .Some(move r)
+        .Err(_) => parse_verification_recording(raw_json)
+    }
+}
+
+// Observation-only replay: reconstructs the raw classification from the recorded attempts.
 priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { RecordingError } {
     if !is_valid_id(run_id) {
         fail rec_err("invalid run_id '$run_id'")
     }
-    let rec = parse_recording(raw_json)?
-    let outcomes: Vec<CaseOutcome> = []
-    let summaries: Vec<ReplayCaseSummary> = []
-
-    for c in rec.cases {
-        let missing = count_missing_attempts(c)
-        let out = evaluate_case(c)
-        let sig = compute_signature(out, rec.policy)
-        summaries.push(ReplayCaseSummary {
-            case_id: out.case_id.clone()
-            category: out.category
-            signature: move sig
-            missing_attempts: missing
-        })
-        outcomes.push(move out)
+    let rec = try { parse_recording(raw_json)? } catch {
+        RecordingError { message } => {
+            match parse_verification_recording(raw_json) {
+                .Some(r) => r
+                .None => fail rec_err(message)
+            }
+        }
     }
-
+    let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
+    // A01/M09: finalize (contradictions included) BEFORE building summaries/details
     let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, 0)
+    let details: Vec<EvaluatedCase> = []
+    for c in rec.cases {
+        let out = find_case_outcome(comparison.cases, c.id) ?? evaluate_case(c)
+        details.push(EvaluatedCase {
+            outcome: move out
+            applied_rule_id: .None
+            expected_canonical: .None
+            subject_verdicts: []
+        })
+    }
+    let summaries = summarize_evaluated(rec.cases, comparison, details)
     ReplayResult {
         run_id: run_id.clone()
         comparison: move comparison
         case_summaries: move summaries
         processes_spawned: 0
+        judgments_applied: 0
+        observation_only: true
     }
 }
 
+// Intent-aware replay: applies the active rules captured with the stored recording over
+// the definitive (post contradiction detection) classification of each case.
+priv fn replay_from_raw_with_table(
+    run_id: str,
+    raw_json: str,
+    table: ExpectationTable,
+) -> ReplayResult fails { RecordingError } {
+    if !is_valid_id(run_id) {
+        fail rec_err("invalid run_id '$run_id'")
+    }
+    let .Some(rec) = parse_any_evidence_recording(raw_json) else {
+        fail rec_err("invalid recording")
+    }
+    let cases_for_judge = rec.cases.clone()
+    let base = evaluate_recording(rec)
+    let judged = judge_evaluated_comparison(base, cases_for_judge, table)
+    let summaries = summarize_evaluated(cases_for_judge, judged.comparison, judged.details)
+    let applied: u64 = 0
+    for d in judged.details {
+        if d.applied_rule_id is .Some(_) {
+            applied += 1
+        }
+    }
+    ReplayResult {
+        run_id: run_id.clone()
+        comparison: judged.comparison
+        case_summaries: move summaries
+        processes_spawned: 0
+        judgments_applied: applied
+        observation_only: false
+    }
+}
+
+// Replay from store: loads the optional judgment metadata written next to the evidence.
+// If the recording was judged with active intent rules, replay applies the same rules
+// so a violation can never become a green result.
 priv fn replay_from_store(root: str, run_id: str) -> ReplayResult needs { std.sys.Fs } fails { StoreError, RecordingError } {
     let raw = store_get_evidence(root, run_id)?
-    replay_from_raw(run_id, raw)?
+    match store_get_evidence_side(root, run_id, EVIDENCE_META_SUFFIX) {
+        .Some(meta_raw) => {
+            // A01: if judgment metadata exists but cannot be parsed, refuse rather than
+            // silently falling back to observation-only (which could turn violation green).
+            let .Some(meta) = parse_recording_meta(meta_raw) else {
+                fail store_err(.Corrupted, "stored evidence judgment metadata is corrupted")
+            }
+            let table = ExpectationTable { rules: meta.active_rules }
+            replay_from_raw_with_table(run_id, raw, table)?
+        }
+        .None => replay_from_raw(run_id, raw)?
+    }
 }
 
 priv fn render_replay_text(rep: ReplayResult) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("AXIOM replay · run=${rep.run_id} · scope=${rep.comparison.scope} · status=${rep.comparison.status} · exit=${rep.comparison.exit_code} · processes_spawned=${rep.processes_spawned}\n")
-    out.push_str(render_report_text(rep.comparison))
+    // B02: single coherent header for replay (no duplicated 'AXIOM compare' header)
+    let judgment_note = if rep.observation_only { "observation_only" } else { "judgments_applied=${rep.judgments_applied}" }
+    out.push_str("AXIOM replay · run=${rep.run_id} · scope=${rep.comparison.scope} · status=${rep.comparison.status} · exit=${rep.comparison.exit_code} · processes_spawned=${rep.processes_spawned} · $judgment_note\n")
+    out.push_str(render_report_counts_line(rep.comparison))
+    for c in rep.comparison.cases {
+        match c.category {
+            .NeedsDecision => {
+                out.push_str("case '${c.case_id}': needs_decision (no winner selected)\n")
+                out.push_str("  input: ${canonical_json(c.input)}\n")
+                for p in c.partitions {
+                    let subjs = std.text.join(p.subjects, ", ")
+                    out.push_str("  partition [${subjs}] => ${p.canonical}\n")
+                }
+            }
+            .Violation => {
+                out.push_str("case '${c.case_id}': violation\n")
+            }
+            .Inconclusive => {
+                out.push_str("case '${c.case_id}': inconclusive\n")
+            }
+            .ObservedOk => {}
+            .Skipped => {}
+        }
+    }
     for s in rep.case_summaries {
         if s.missing_attempts > 0 {
             out.push_str("  case '${s.case_id}': missing_attempts=${s.missing_attempts}\n")
+        }
+        if s.applied_rule_id is .Some(rid) {
+            out.push_str("  case '${s.case_id}': applied_rule=$rid\n")
         }
         if s.signature is .Some(sig) {
             let safe_path = sanitize_diagnostic(sig.first_diff_path)

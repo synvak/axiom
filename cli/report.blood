@@ -8,10 +8,28 @@ priv fn make_bounded_id(prefix: str, content_tag: str) -> str {
     "${prefix}_${h}"
 }
 
-priv fn render_report_json_mode(res: ComparisonResult, mode: str, source: str, evidence_id: str) -> str {
-    let run_tag = "${mode}|${source}|${res.scope}|${res.domain}|${res.counts.planned}|${res.attempts}|${evidence_id}"
-    let run_id = make_bounded_id("run", run_tag)
+priv fn make_run_id() -> str needs { std.sys.Clock } {
+    // A08: run_id is a per-execution reference independent from the content identity.
+    // Combining pid, wall clock, monotonic time and a process-local counter yields a
+    // unique id per execution even when the report content is identical.
+    let seq = std.sync.next_unique_id()
+    let pid = std.os.current_pid()
+    let wall = std.time.wall_ns()
+    let mono = std.perf.now_ns()
+    let tag = "pid=${pid}|wall=${wall}|mono=${mono}|seq=${seq}"
+    make_bounded_id("run", tag)
+}
 
+@derive(Eq)
+priv struct ReportIdentity {
+    pub mode: str
+    pub source: str
+    pub evidence_id: str
+    pub run_id: str
+}
+
+// A08: optional explicit run reference so a persisted report can be replayed by its id.
+priv fn render_report_json_mode_with_id(res: ComparisonResult, ident: ReportIdentity) -> str {
     let counts_entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "planned", value: Value.Int(res.counts.planned.to_i64()) }
         ObjectEntry { key: "ok", value: Value.Int(res.counts.ok.to_i64()) }
@@ -23,14 +41,14 @@ priv fn render_report_json_mode(res: ComparisonResult, mode: str, source: str, e
 
     let root_entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "format", value: Value.Str(PROFILE_REPORT) }
-        ObjectEntry { key: "run_id", value: Value.Str(move run_id) }
-        ObjectEntry { key: "mode", value: Value.Str(mode.clone()) }
-        ObjectEntry { key: "source", value: Value.Str(source.clone()) }
+        ObjectEntry { key: "run_id", value: Value.Str(ident.run_id.clone()) }
+        ObjectEntry { key: "mode", value: Value.Str(ident.mode.clone()) }
+        ObjectEntry { key: "source", value: Value.Str(ident.source.clone()) }
         ObjectEntry { key: "policy", value: Value.Str(res.policy.clone()) }
         ObjectEntry { key: "counts", value: Value.Object(move counts_entries) }
         ObjectEntry { key: "exit", value: Value.Int(res.exit_code.to_i64()) }
         ObjectEntry { key: "status", value: Value.Str(res.status.clone()) }
-        ObjectEntry { key: "evidence_id", value: Value.Str(evidence_id.clone()) }
+        ObjectEntry { key: "evidence_id", value: Value.Str(ident.evidence_id.clone()) }
         ObjectEntry { key: "attempts", value: Value.Int(res.attempts.to_i64()) }
     ]
 
@@ -38,14 +56,23 @@ priv fn render_report_json_mode(res: ComparisonResult, mode: str, source: str, e
     "$json\n"
 }
 
-priv fn render_report_json(res: ComparisonResult, source: str, evidence_id: str) -> str {
+priv fn render_report_json_mode(res: ComparisonResult, mode: str, source: str, evidence_id: str) -> str needs { std.sys.Clock } {
+    let run_id = make_run_id()
+    render_report_json_mode_with_id(res, ReportIdentity { mode: mode.clone(), source: source.clone(), evidence_id: evidence_id.clone(), run_id: run_id })
+}
+
+priv fn render_report_json(res: ComparisonResult, source: str, evidence_id: str) -> str needs { std.sys.Clock } {
     render_report_json_mode(res, "compare", source, evidence_id)
+}
+
+priv fn render_report_counts_line(res: ComparisonResult) -> str {
+    "counts: planned=${res.counts.planned} ok=${res.counts.ok} needs_decision=${res.counts.needs_decision} violation=${res.counts.violation} inconclusive=${res.counts.inconclusive} skipped=${res.counts.skipped} attempts=${res.attempts}\n"
 }
 
 priv fn render_report_text_mode(res: ComparisonResult, mode: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("AXIOM $mode · scope=${res.scope} · status=${res.status} · exit=${res.exit_code}\n")
-    out.push_str("counts: planned=${res.counts.planned} ok=${res.counts.ok} needs_decision=${res.counts.needs_decision} violation=${res.counts.violation} inconclusive=${res.counts.inconclusive} skipped=${res.counts.skipped} attempts=${res.attempts}\n")
+    out.push_str(render_report_counts_line(res))
     for c in res.cases {
         match c.category {
             .NeedsDecision => {

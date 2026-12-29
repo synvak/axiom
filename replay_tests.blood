@@ -45,7 +45,7 @@ test "e024_replay_missing_attempt_inconclusive_and_truncated_series_rejected" {
 }
 
 test "e023_cli_replay_from_store_reports_zero_processes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let root = "/cli_replay_store"
         let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
         store_put_evidence(root, "run_cli_1", inv_recording)?
@@ -59,5 +59,21 @@ test "e023_cli_replay_from_store_reports_zero_processes" {
         let missing = handle_replay(["replay", "--store", root, "--run", "nonexistent"])
         assert missing.exit_code == EXIT_REJECTED
         assert missing.stdout.is_empty()
+    }
+}
+
+test "a01_cli_replay_text_of_observation_only_evidence_declares_observation_only" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let root = "/obs_only_store"
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        store_put_evidence(root, "run_obs_only", rec)?
+        let out = handle_replay(["replay", "--store", root.clone(), "--run", "run_obs_only", "--format", "text"])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        // A01: a bare stored recording has no judgment metadata -> replay explicitly says
+        // it is observation-only rather than pretending to reproduce a judged report
+        assert out.stdout.contains("observation_only")
+        let json_out = handle_replay(["replay", "--store", root, "--run", "run_obs_only", "--format", "json"])
+        assert json_out.exit_code == EXIT_NEEDS_DECISION
+        assert json_out.stdout.contains("\"format\":\"report/1\"")
     }
 }

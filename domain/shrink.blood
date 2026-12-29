@@ -23,11 +23,21 @@ pub struct ShrinkResult {
     pub original: Value
     pub reduced: Value
     pub reduced_outcome: Option<CaseOutcome>
+    pub reduced_recorded: Option<RecordedCase>
     pub signature: CounterexampleSignature
     pub steps_tried: u64
     pub accepted_steps: u64
     pub rejected_steps: u64
     pub degree: ShrinkDegree
+}
+
+// A02/A04: secondary witness linked to an original case (never a semantic substitute).
+@derive(Eq)
+pub struct ReducedWitness {
+    pub original_case_id: str
+    pub reduced_input: Value
+    pub outcome: CaseOutcome
+    pub recorded: RecordedCase
 }
 
 priv fn opt_value_kind_tag(v: Option<Value>) -> str {
@@ -141,15 +151,16 @@ priv fn event_count_of(v: Value) -> u64 {
     }
 }
 
-priv fn shrink_case_events(
+priv fn shrink_with_eval(
     spec: DomainSpec,
     original: Value,
     target_sig: CounterexampleSignature,
     max_steps: u64,
-    eval_fn: (Value) -> CaseOutcome,
+    eval_fn: (Value) -> (CaseOutcome, Option<RecordedCase>),
 ) -> ShrinkResult {
     let current = original.clone()
     let last_accepted_outcome: Option<CaseOutcome> = .None
+    let last_accepted_recorded: Option<RecordedCase> = .None
     let steps_tried: u64 = 0
     let accepted_steps: u64 = 0
     let rejected_steps: u64 = 0
@@ -173,7 +184,7 @@ priv fn shrink_case_events(
                 continue
             }
             steps_tried += 1
-            let out = eval_fn(cand)
+            let (out, rec) = eval_fn(cand.clone())
             // M07: If runner budget was exhausted (Inconclusive/errored), stop immediately as Partial
             if out.category == .Inconclusive && !out.error_subjects.is_empty() {
                 budget_exhausted = true
@@ -183,6 +194,7 @@ priv fn shrink_case_events(
             if sig == .Some(target_sig.clone()) {
                 current = move cand
                 last_accepted_outcome = .Some(move out)
+                last_accepted_recorded = rec
                 accepted_steps += 1
                 improved = true
                 break
@@ -207,10 +219,36 @@ priv fn shrink_case_events(
         original: original.clone()
         reduced: move current
         reduced_outcome: move last_accepted_outcome
+        reduced_recorded: move last_accepted_recorded
         signature: target_sig.clone()
         steps_tried
         accepted_steps
         rejected_steps
         degree
     }
+}
+
+priv fn shrink_case_events(
+    spec: DomainSpec,
+    original: Value,
+    target_sig: CounterexampleSignature,
+    max_steps: u64,
+    eval_fn: (Value) -> CaseOutcome,
+) -> ShrinkResult {
+    shrink_with_eval(spec, original, target_sig, max_steps) { cand =>
+        let out = eval_fn(cand)
+        (move out, .None)
+    }
+}
+
+// A04: keeps the exact recorded observation that justified the accepted candidate,
+// so the witness can never diverge from the result shown (no re-execution afterwards).
+priv fn shrink_case_events_recorded(
+    spec: DomainSpec,
+    original: Value,
+    target_sig: CounterexampleSignature,
+    max_steps: u64,
+    eval_fn: (Value) -> (CaseOutcome, Option<RecordedCase>),
+) -> ShrinkResult {
+    shrink_with_eval(spec, original, target_sig, max_steps, eval_fn)
 }

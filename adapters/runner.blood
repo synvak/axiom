@@ -123,6 +123,10 @@ priv fn observe_subject_process(
     }
 
     let payload = "${canonical_json(input)}\n"
+    // A07: never send an input that exceeds the strict profile limit to a subject
+    if payload.len() > MAX_JSON_BYTES {
+        return Attempt.Err(.OutputLimit)
+    }
     let payload_bytes = std.bytes.of_str(payload)
 
     let cmd = std.sys.command(resolved_bin)

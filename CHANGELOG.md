@@ -4,6 +4,20 @@ All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
 ## [0.2.0] - 2026-12-29
+### Fixed (Round 2 adversarial review: A01-A08, M01-M10, B01-B03)
+- **A01:** `replay --store` now applies the stored active intent rules (companion `recording_meta/1` record), never turning a violation into a false green; observation-only replay is declared explicitly and corrupt metadata fails closed.
+- **A02/A03/A04:** reduction witnesses are secondary evidence stored apart (`reduction_witnesses/1` in `ev_*.witness.json`) and captured from the accepted evaluation; primary cases keep original input, identity, counts and recording, so `compare` and `replay` counts match.
+- **A05/A06:** idempotent evidence puts verify the digest exists and matches; failed-publish digest cleanup runs inside the lock.
+- **A07:** domain generation is bounded by serialized JSON bytes (`max_bytes_for_spec`, `generate_case_value_bounded`) and the runner rejects oversized payloads before spawning.
+- **A08:** `run_id` is a unique per-execution reference (pid + wall clock + monotonic time + sequence), independent of content.
+- **M01/M02:** round-trip validation before announcing stored recordings and before exporting `proposal/1`.
+- **M03/M04/M05:** previous-generation preservation aborts on I/O error, idempotent retries leave `events.prev.json` untouched, and `"genesis"` is rejected as a real `event_id`.
+- **M06:** `verify` persists its observations (`verification/1` evidence + judgment metadata) and reports a real `evidence_id`; `replay` supports `verification/1`.
+- **M07:** `resolve --store` consults active rules, excludes resolved questions and reports violations (`--fixture-demo` supported).
+- **M08:** isolated `confirm-fixture` CLI command (requires `--fixture-demo`) and a real-binary restart black-box test (`compare -> resolve -> confirm-fixture -> verify -> replay`).
+- **M09/M10:** summaries/details derived from the definitive post-contradiction classification; shared expectation engine and domain-level profile/exit constants.
+- **B01/B02/B03:** UTF-8 safe diagnostic truncation, single `AXIOM replay` header, and `--version` lists proposal/decision/suite profiles.
+
 ### Added
 - **Phase F02 Milestone (Operational Intent Memory):** Atomic persistent decision log store (`adapters/decision_store.blood`) with full event-chain revalidation on load, `confirm_proposal_to_store`, and `axiom verify` CLI (`--store`, `--scope`, `--domain`, `--subject`, `--catalog`, `--fixture-demo`, `--format text|json`).
 - End-to-end restart survival (`E039`), production isolation blocking `fixture` rules without `--fixture-demo`, and empty-suite rejection after revocation (`E040`).

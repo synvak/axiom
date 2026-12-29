@@ -124,3 +124,286 @@ test "c01_self_declared_reviewed_decision_log_is_rejected_in_production_without_
         }
     }
 }
+
+test "m06_verify_persists_evidence_with_real_evidence_id_and_replays" {
+    provide { std.sys.Host } {
+        let store_dir = "target/test_m06_verify_ev"
+        let _ = try std.sys.Fs.remove_tree(store_dir)
+        std.sys.write_text(
+            "target/m06_catalog.json",
+            "{\"subjects\":[{\"id\":\"inv_dedup\",\"path\":\"target/subjects/inv_dedup\"},{\"id\":\"inv_apply_all\",\"path\":\"target/subjects/inv_apply_all\"}]}",
+        )?
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+        let prop = Proposal {
+            proposal_id: "p_m06"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "duplicate"
+            input: inp
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store_dir, prop, "e_m06", "demo_m06", .FixtureDemo)?
+
+        let red = dispatch_cli([
+            "verify",
+            "--store", store_dir.clone(),
+            "--scope", "inventario",
+            "--domain", "orders-1",
+            "--subject", "inv_apply_all",
+            "--catalog", "target/m06_catalog.json",
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert red.exit_code == EXIT_VIOLATION
+        let parsed = parse_strict_json(red.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        // M06: real evidence id, never "none"
+        assert ev_id != "none"
+        assert ev_id.starts_with("ev_")
+
+        // The persisted evidence is retrievable and replayable, preserving the violation
+        let stored = store_get_evidence(store_dir, ev_id)?
+        assert stored.contains("\"format\":\"verification/1\"")
+        let rep = replay_from_store(store_dir, ev_id)?
+        assert rep.comparison.exit_code == EXIT_VIOLATION
+        assert rep.comparison.status == "violation"
+        assert rep.comparison.counts.violation == 1
+        assert rep.processes_spawned == 0
+        assert rep.judgments_applied == 1
+        assert rep.case_summaries.len() == 1
+        assert rep.case_summaries[0].applied_rule_id == .Some("e_m06")
+    }
+}
+
+test "m07_resolve_with_store_excludes_already_resolved_questions_and_reports_violations" {
+    provide { std.sys.Host } {
+        let store_dir = "target/test_m07_resolve"
+        let _ = try std.sys.Fs.remove_tree(store_dir)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let prop = Proposal {
+            proposal_id: "p_m07"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store_dir, prop, "e_m07", "demo_m07", .FixtureDemo)?
+
+        // Recording where both subjects agree on 4 -> violation against the active rule
+        std.sys.write_text(
+            "target/m07_rec.json",
+            "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}",
+        )?
+        // Already resolved case is no longer offered as a pending question; violation reported
+        let res = dispatch_cli([
+            "resolve",
+            "--store", store_dir.clone(),
+            "--run", "x",
+        ])
+        // Without a stored evidence id this is a store error; now store a compare evidence
+        assert res.exit_code == EXIT_REJECTED
+
+        let cmp = dispatch_cli([
+            "compare",
+            "--recorded", "target/m07_rec.json",
+            "--store", store_dir.clone(),
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert cmp.exit_code == EXIT_VIOLATION
+        let parsed = parse_strict_json(cmp.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        let res2 = dispatch_cli([
+            "resolve",
+            "--store", store_dir.clone(),
+            "--run", ev_id.clone(),
+            "--fixture-demo",
+        ])
+        // M07: no pending question (the case is resolved), violation is reported instead
+        assert res2.exit_code == EXIT_VIOLATION
+        assert res2.stderr.contains("violation")
+    }
+}
+
+test "m08_confirm_fixture_cli_rejects_without_flag_and_full_blackbox_flow_works" {
+    provide { std.sys.Host } {
+        let store_dir = "target/test_m08_flow"
+        let _ = try std.sys.Fs.remove_tree(store_dir)
+        std.sys.write_text(
+            "target/m08_prop.json",
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_m08\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
+        )?
+        std.sys.write_text(
+            "target/m08_cat.json",
+            "{\"subjects\":[{\"id\":\"inv_dedup\",\"path\":\"target/subjects/inv_dedup\"},{\"id\":\"inv_apply_all\",\"path\":\"target/subjects/inv_apply_all\"}]}",
+        )?
+        // M08: without --fixture-demo the confirmation is rejected
+        let no_flag = dispatch_cli([
+            "confirm-fixture",
+            "--store", store_dir.clone(),
+            "--proposal", "target/m08_prop.json",
+            "--event-id", "e_m08",
+            "--approval-ref", "demo_m08",
+        ])
+        assert no_flag.exit_code == EXIT_REJECTED
+        assert no_flag.stderr.contains("fixture-demo")
+
+        // With --fixture-demo the confirmation succeeds via the distributed CLI
+        let ok = dispatch_cli([
+            "confirm-fixture",
+            "--store", store_dir.clone(),
+            "--proposal", "target/m08_prop.json",
+            "--event-id", "e_m08",
+            "--approval-ref", "demo_m08",
+            "--fixture-demo",
+        ])
+        assert ok.exit_code == EXIT_OK
+
+        // verify after confirmation (simulated restart: fresh dispatch_cli invocation)
+        let red = dispatch_cli([
+            "verify",
+            "--store", store_dir.clone(),
+            "--scope", "inventario",
+            "--domain", "orders-1",
+            "--subject", "inv_apply_all",
+            "--catalog", "target/m08_cat.json",
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert red.exit_code == EXIT_VIOLATION
+        assert red.stdout.contains("\"status\":\"violation\"")
+    }
+}
+
+priv fn run_axiom(args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("target/axiom")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.Process.run_status(cmd)?
+}
+
+test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
+    provide { std.sys.Host } {
+        let store_dir = "target/test_m08_real_binary"
+        let _ = try std.sys.Fs.remove_tree(store_dir)
+        std.sys.write_text(
+            "target/m08_real_cat.json",
+            "{\"subjects\":[{\"id\":\"inv_dedup\",\"path\":\"target/subjects/inv_dedup\"},{\"id\":\"inv_apply_all\",\"path\":\"target/subjects/inv_apply_all\"}]}",
+        )?
+        // 1. compare live with --store: separate real OS process
+        let cmp = run_axiom([
+            "compare",
+            "--old", "inv_apply_all",
+            "--new", "inv_dedup",
+            "--schema", "tests/fixtures/input.json",
+            "--catalog", "target/m08_real_cat.json",
+            "--cases", "2",
+            "--seed", "42",
+            "--store", store_dir.clone(),
+            "--format", "json",
+        ])?
+        assert cmp.stdout.contains("\"status\":\"needs_decision\"")
+        assert cmp.stdout.contains("\"evidence_id\":\"ev_")
+        let cmp_parsed = parse_strict_json(cmp.stdout)?
+        let cmp_ev = match cmp_parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert cmp_ev.starts_with("ev_")
+
+        // 2. resolve via real binary: fresh process reads the stored recording from disk
+        let res_list = run_axiom(["resolve", "--store", store_dir.clone(), "--run", cmp_ev.clone()])?
+        assert res_list.stdout.contains("Question q_1")
+        let prop = run_axiom([
+            "resolve",
+            "--store", store_dir.clone(),
+            "--run", cmp_ev.clone(),
+            "--question", "q_1",
+            "--option", "2",
+            "--proposal-id", "p_real_1",
+            "--out", "target/m08_real_prop.json",
+        ])?
+        assert prop.stdout.contains("\"proposal_id\":\"p_real_1\"")
+        assert prop.stdout.contains("\"status\":\"proposed\"")
+
+        // 3. confirm-fixture via real binary, rejected without --fixture-demo
+        let no_flag = run_axiom([
+            "confirm-fixture",
+            "--store", store_dir.clone(),
+            "--proposal", "target/m08_real_prop.json",
+            "--event-id", "e_real_1",
+            "--approval-ref", "demo_real_1",
+        ])?
+        assert no_flag.status == std.sys.Exit.Code { code: 4u8 }
+        let confirmed = run_axiom([
+            "confirm-fixture",
+            "--store", store_dir.clone(),
+            "--proposal", "target/m08_real_prop.json",
+            "--event-id", "e_real_1",
+            "--approval-ref", "demo_real_1",
+            "--fixture-demo",
+        ])?
+        assert confirmed.status == std.sys.Exit.Code { code: 0u8 }
+
+        // 4. verify via real binary after restart: inv_dedup green, inv_apply_all red
+        let green = run_axiom([
+            "verify",
+            "--store", store_dir.clone(),
+            "--scope", "live",
+            "--domain", "ax-domain-1",
+            "--subject", "inv_dedup",
+            "--catalog", "target/m08_real_cat.json",
+            "--fixture-demo",
+            "--format", "json",
+        ])?
+        assert green.status == std.sys.Exit.Code { code: 0u8 }
+        assert green.stdout.contains("\"status\":\"observed_ok\"")
+        assert green.stdout.contains("\"evidence_id\":\"ev_")
+        let red = run_axiom([
+            "verify",
+            "--store", store_dir.clone(),
+            "--scope", "live",
+            "--domain", "ax-domain-1",
+            "--subject", "inv_apply_all",
+            "--catalog", "target/m08_real_cat.json",
+            "--fixture-demo",
+            "--format", "json",
+        ])?
+        assert red.status == std.sys.Exit.Code { code: 2u8 }
+        assert red.stdout.contains("\"status\":\"violation\"")
+        let red_parsed = parse_strict_json(red.stdout)?
+        let red_ev = match red_parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+
+        // 5. replay via real binary: the persisted verify evidence reproduces the violation
+        let rep = run_axiom(["replay", "--store", store_dir.clone(), "--run", red_ev.clone(), "--format", "json"])?
+        assert rep.status == std.sys.Exit.Code { code: 2u8 }
+        assert rep.stdout.contains("\"status\":\"violation\"")
+    }
+}

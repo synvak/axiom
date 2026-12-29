@@ -1,5 +1,22 @@
 namespace axiom
 
+// M10: process exit codes and evaluation profiles live in the domain core,
+// outside any presentation adapter.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_NEEDS_DECISION: u8 = 1
+pub const EXIT_VIOLATION: u8 = 2
+pub const EXIT_INCONCLUSIVE: u8 = 3
+pub const EXIT_REJECTED: u8 = 4
+pub const EXIT_INTERNAL: u8 = 70
+
+pub const PROFILE_VALUE: str = "strict-int-v1"
+pub const LIVE_CAMPAIGN_SCOPE: str = "live"
+pub const LIVE_CAMPAIGN_DOMAIN: str = "ax-domain-1"
+pub const PROFILE_CANON: str = "ax-json-1"
+pub const PROFILE_DOMAIN: str = "ax-domain-1"
+pub const PROFILE_REPORT: str = "report/1"
+pub const PROFILE_RECORDING: str = "recording/1"
+
 @derive(Copy, Eq, Show)
 pub enum AttemptErrorKind {
     Timeout
@@ -38,6 +55,14 @@ pub struct Recording {
     pub policy: str
     pub subjects: Vec<str>
     pub cases: Vec<RecordedCase>
+}
+
+// Optional intent-judgment metadata stored alongside a private recording so `replay`
+// can reconstruct the verdict of a run (never a false green over a violation).
+@derive(Eq)
+pub struct RecordingMeta {
+    pub store_env: StoreEnvironment
+    pub active_rules: Vec<ExpectationRule>
 }
 
 @derive(Eq)

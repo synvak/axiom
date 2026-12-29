@@ -63,3 +63,56 @@ test "a07_tampered_evidence_bytes_detected_by_integrity_digest" {
         }
     }
 }
+
+test "a05_idempotent_put_fails_if_existing_record_digest_is_missing_or_wrong" {
+    provide { std.sys.MemFs } {
+        let root = "/a05_store"
+        let doc = "{\"format\":\"recording/1\",\"scope\":\"inventario\"}"
+        store_put_evidence(root, "run_a05_1", doc)?
+
+        // Simulate loss of the integrity digest file
+        std.sys.Fs.remove(evidence_digest_path(root, "run_a05_1"))?
+        let missing_retry = try store_put_evidence(root, "run_a05_1", doc)
+        match missing_retry {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+        // A successful put must imply a successful get
+        let got_missing = try store_get_evidence(root, "run_a05_1")
+        assert got_missing.is_err()
+
+        // Now write a WRONG digest and retry with identical bytes
+        std.sys.write_text(evidence_digest_path(root, "run_a05_1"), "fnv1a64:0:0")?
+        let wrong_retry = try store_put_evidence(root, "run_a05_1", doc)
+        match wrong_retry {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+
+        // With a valid digest present, idempotent put succeeds and get works
+        let root2 = "/a05_store_ok"
+        store_put_evidence(root2, "run_a05_2", doc)?
+        store_put_evidence(root2, "run_a05_2", doc)?
+        assert store_get_evidence(root2, "run_a05_2")? == doc
+    }
+}
+
+test "a06_failed_publish_cleans_digest_inside_lock_and_leaves_no_record" {
+    provide { std.sys.MemFs } {
+        // Pre-create the evidence dir and make the payload path a directory so
+        // write_atomic of the data payload fails AFTER the digest was written.
+        let root = "/a06_store"
+        std.sys.Fs.make_dir_all("${root}/evidence/run_a06_1.json")?
+        let res = try store_put_evidence(root, "run_a06_1", "{\"ok\":true}")
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+        // The orphaned digest must have been removed before releasing the lock
+        let digest_left = std.sys.Fs.exists(evidence_digest_path(root, "run_a06_1"))?
+        assert !digest_left
+        // And the record must not be retrievable
+        let got = try store_get_evidence(root, "run_a06_1")
+        assert got.is_err()
+    }
+}
