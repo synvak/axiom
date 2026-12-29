@@ -14,7 +14,7 @@ test "e003_help_and_version_output" {
 
         let v = dispatch_cli(["--version"])
         assert v.exit_code == 0
-        assert v.stdout.contains("0.0.6")
+        assert v.stdout.contains("0.0.7")
         assert v.stdout.contains("strict-int-v1")
         assert v.stdout.contains("ax-json-1")
         assert v.stderr.is_empty()

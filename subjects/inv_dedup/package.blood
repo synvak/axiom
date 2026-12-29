@@ -1,0 +1,6 @@
+Package {
+    name: "inv_dedup"
+    version: "0.1.0"
+    entry: "inv_dedup.main"
+    caps: [.Stdio]
+}

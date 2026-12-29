@@ -1,0 +1,63 @@
+namespace axiom
+
+priv fn test_catalog() -> TrustedCatalog {
+    TrustedCatalog {
+        subjects: [
+            TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }
+            TrustedSubject { id: "inv_apply_all", binary_path: "target/subjects/inv_apply_all" }
+            TrustedSubject { id: "bad_trailing", binary_path: "target/subjects/bad_trailing" }
+            TrustedSubject { id: "bad_hang", binary_path: "target/subjects/bad_hang" }
+        ]
+    }
+}
+
+test "synthetic_subjects_inventory_7_vs_4_and_budget_and_catalog" {
+    provide { std.sys.Host } {
+        let cat = test_catalog()
+        let budget = budget_new(10, 2000)
+        let dup_input = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+
+        let a = observe_subject_process(cat, "inv_dedup", dup_input, mut budget)
+        let b = observe_subject_process(cat, "inv_apply_all", dup_input, mut budget)
+
+        match a {
+            .Val(v) => assert canonical_json(v) == "{\"stock\":7}"
+            .Err(_) => assert false
+        }
+        match b {
+            .Val(v) => assert canonical_json(v) == "{\"stock\":4}"
+            .Err(_) => assert false
+        }
+        assert budget.used_attempts == 2
+
+        // ADR-011: unregistered subject rejected without spawning
+        let unreg = observe_subject_process(cat, "untrusted_shell", dup_input, mut budget)
+        assert unreg == Attempt.Err(.SpawnError)
+
+        // ADR-012: exhausted budget prevents extra attempt
+        let tiny = budget_new(0, 2000)
+        let over = observe_subject_process(cat, "inv_dedup", dup_input, mut tiny)
+        assert over == Attempt.Err(.Cancelled)
+        assert tiny.rejected_attempts == 1
+    }
+}
+
+test "e013_hanging_child_times_out_cleanly" {
+    provide { std.sys.Host } {
+        let cat = test_catalog()
+        let budget = budget_new(5, 150)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let res = observe_subject_process(cat, "bad_hang", inp, mut budget)
+        assert res == Attempt.Err(.Timeout)
+    }
+}
+
+test "e014_json_followed_by_trailing_text_is_protocol_error" {
+    provide { std.sys.Host } {
+        let cat = test_catalog()
+        let budget = budget_new(5, 2000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let res = observe_subject_process(cat, "bad_trailing", inp, mut budget)
+        assert res == Attempt.Err(.InvalidJson)
+    }
+}

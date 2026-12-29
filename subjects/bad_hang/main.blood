@@ -1,0 +1,14 @@
+namespace bad_hang
+
+// E013 test subject: hangs indefinitely without exiting to verify bounded timeout & cleanup.
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.read_all_bytes(1048576)? } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    let acc: u64 = 0
+    while true {
+        acc = (acc + 1) % 1000000
+    }
+    0
+}

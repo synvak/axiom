@@ -1,0 +1,124 @@
+namespace axiom
+
+@derive(Eq)
+pub struct TrustedSubject {
+    pub id: str
+    pub binary_path: str
+}
+
+@derive(Eq)
+pub struct TrustedCatalog {
+    pub subjects: Vec<TrustedSubject>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    pub max_attempts: u64
+    pub used_attempts: u64
+    pub rejected_attempts: u64
+    pub attempt_timeout_ms: u64
+}
+
+priv fn budget_new(max_attempts: u64, attempt_timeout_ms: u64) -> Budget {
+    Budget {
+        max_attempts
+        used_attempts: 0
+        rejected_attempts: 0
+        attempt_timeout_ms
+    }
+}
+
+priv fn budget_reserve(mut b: Budget) -> bool {
+    if b.used_attempts >= b.max_attempts {
+        b.rejected_attempts += 1
+        return false
+    }
+    b.used_attempts += 1
+    true
+}
+
+priv fn catalog_lookup(cat: TrustedCatalog, subject_id: str) -> Option<str> {
+    for s in cat.subjects {
+        if s.id == subject_id {
+            return .Some(s.binary_path.clone())
+        }
+    }
+    .None
+}
+
+priv fn observe_subject_process(
+    cat: TrustedCatalog,
+    subject_id: str,
+    input: Value,
+    mut budget: Budget,
+) -> Attempt needs { std.sys.Process } {
+    if !budget_reserve(mut budget) {
+        return Attempt.Err(.Cancelled)
+    }
+    let .Some(bin_path) = catalog_lookup(cat, subject_id) else {
+        return Attempt.Err(.SpawnError)
+    }
+
+    let payload = "${canonical_json(input)}\n"
+    let payload_bytes = std.bytes.of_str(payload)
+
+    let cmd = std.sys.command(bin_path)
+    cmd.env = .Some([])
+    std.sys.timeout(mut cmd, budget.attempt_timeout_ms * 1000000)
+
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                return Attempt.Err(.Timeout)
+            }
+            return Attempt.Err(.SpawnError)
+        }
+    }
+
+    let write_err: Option<std.sys.IoKind> = try {
+        child.write_all(payload_bytes)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind)
+    }
+
+    if write_err is .Some(kind) {
+        std.sys.PipeChild.abort(move child)
+        if kind == .TimedOut {
+            return Attempt.Err(.Timeout)
+        }
+        return Attempt.Err(.SpawnError)
+    }
+
+    let out = try { std.sys.PipeChild.close(move child)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                return Attempt.Err(.Timeout)
+            }
+            return Attempt.Err(.SpawnError)
+        }
+    }
+
+    if out.timed_out {
+        return Attempt.Err(.Timeout)
+    }
+
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                return Attempt.Err(.Nonzero)
+            }
+        }
+        .Signal { .. } => return Attempt.Err(.Signal)
+        .Unknown => return Attempt.Err(.Nonzero)
+    }
+
+    if out.stdout.len() > MAX_JSON_BYTES {
+        return Attempt.Err(.OutputLimit)
+    }
+
+    match try parse_strict_json(out.stdout) {
+        .Ok(val) => Attempt.Val(move val)
+        .Err(_) => Attempt.Err(.InvalidJson)
+    }
+}

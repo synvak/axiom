@@ -1,0 +1,37 @@
+namespace inv_apply_all
+
+// Synthetic inventory subject B: applies every charge event without deduplication.
+// On initial_stock=10 and two events (order_id=42, quantity=3), returns {"stock":4}.
+
+@derive(std.Json)
+priv struct Event {
+    order_id: i64
+    quantity: i64
+}
+
+@derive(std.Json)
+priv struct Input {
+    initial_stock: i64
+    events: Vec<Event>
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let raw_bytes = try { std.sys.Stdio.read_all_bytes(1048576)? } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    let raw = try { raw_bytes.to_str()? } catch {
+        std.Malformed { .. } => return 2
+    }
+    let inp = try { std.json.decode<Input>(raw)? } catch {
+        std.json.Bad { .. } => return 2
+    }
+    let stock = inp.initial_stock
+    for ev in inp.events {
+        stock -= ev.quantity
+    }
+    let out = "{\"stock\":$stock}\n"
+    try { std.sys.Stdio.write_out(out)? } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    0
+}

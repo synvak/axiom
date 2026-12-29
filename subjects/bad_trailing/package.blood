@@ -1,0 +1,6 @@
+Package {
+    name: "bad_trailing"
+    version: "0.1.0"
+    entry: "bad_trailing.main"
+    caps: [.Stdio]
+}

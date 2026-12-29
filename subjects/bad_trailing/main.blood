@@ -1,0 +1,13 @@
+namespace bad_trailing
+
+// E014 test subject: emits valid JSON followed by trailing non-JSON text.
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.read_all_bytes(1048576)? } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    try { std.sys.Stdio.write_out("{\"stock\":7} trailing\n")? } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    0
+}

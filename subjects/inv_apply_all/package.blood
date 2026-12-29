@@ -1,0 +1,6 @@
+Package {
+    name: "inv_apply_all"
+    version: "0.1.0"
+    entry: "inv_apply_all.main"
+    caps: [.Stdio]
+}

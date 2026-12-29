@@ -44,6 +44,13 @@ jobs:
       - name: Lint (zero warnings policy)
         run: blood lint
 
+      - name: Build synthetic Blood subjects for runner tests
+        run: |
+          mkdir -p target/subjects
+          for s in inv_dedup inv_apply_all bad_trailing bad_hang; do
+            (cd "subjects/${s}" && blood build -o "${GITHUB_WORKSPACE}/target/subjects/${s}")
+          done
+
       - name: Run full test suite
         run: blood test
 

@@ -3,6 +3,11 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.0.7] - 2026-12-29
+### Added
+- Supervised process runner (`adapters/runner.blood`) using Blood's linear `PipeChild` (`std.sys.spawn_stdin`), clean child environment, per-attempt timeout with process-group kill/reap, closed `TrustedCatalog` (ADR-011), and checked `Budget` (ADR-012).
+- Four standalone synthetic Blood subjects (`inv_dedup`, `inv_apply_all`, `bad_trailing`, `bad_hang`) verifying live 7 vs 4 discrepancy, bounded timeout without orphans (E013), and trailing-text protocol error (E014).
+
 ## [0.0.6] - 2026-12-29
 ### Added
 - `axiom compare --recorded <path> [--format text|json]` CLI mode with strict flag validation (rejecting generation flags in recorded mode).
