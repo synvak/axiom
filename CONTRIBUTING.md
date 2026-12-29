@@ -11,9 +11,11 @@ Thank you for your interest in contributing to **AXIOM**.
    for s in inv_dedup inv_apply_all bad_trailing bad_hang noisy; do
      (cd "subjects/${s}" && blood build -o "../../target/subjects/${s}")
    done
+   blood build axiom.dogfood.current.main -o target/subjects/dogfood_canon_current
+   blood build axiom.dogfood.reference.main -o target/subjects/dogfood_canon_reference
    blood build -o target/axiom
    ```
-3. Run the full quality gate:
+3. Run the full quality gate (optionally `blood test -k dogfood` for the self-audit loop; see [`dogfood/README.md`](dogfood/README.md)):
    ```sh
    blood check
    blood lint

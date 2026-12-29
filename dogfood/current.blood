@@ -1,0 +1,27 @@
+namespace axiom.dogfood.current
+
+// Dogfood subject A: serializes the parsed+reversed input through AXIOM's production
+// canonical_json and emits the result hex-encoded so byte-level differences survive
+// AXIOM's JSON-value comparison at the engine boundary.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let raw_bytes = try {
+        std.sys.Stdio.read_all_bytes(1048576)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    let raw = try {
+        raw_bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return 2
+    }
+    let .Some(hex) = axiom.dogfood_canonical_current_hex(raw) else {
+        return 2
+    }
+    let out = "{\"hex\":\"$hex\"}\n"
+    try {
+        std.sys.Stdio.write_out(out)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    0u8
+}

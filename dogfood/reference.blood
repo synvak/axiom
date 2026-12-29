@@ -1,0 +1,143 @@
+namespace axiom.dogfood.reference
+
+// Dogfood subject B: independent Reference implementation of the ax-json-1 canonical
+// serializer. Shares only the parsed+reversed Value with the production subject; the
+// escaping, integer formatting, recursive traversal and byte-order key sort are written
+// separately so drift in production canonical_json shows up as a compare violation.
+
+priv fn ref_less_bytes(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return true
+        }
+        if ab > bb {
+            return false
+        }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+priv fn ref_sorted_entries(entries: [axiom.ObjectEntry]) -> Vec<axiom.ObjectEntry> {
+    let out: Vec<axiom.ObjectEntry> = []
+    for e in entries {
+        out.push(e.clone())
+    }
+    let i: u64 = 1
+    while i < out.len() {
+        let item = out[i].clone()
+        let j: u64 = i
+        let keep_going = j > 0 && ref_less_bytes(item.key, out[j - 1].key)
+        while keep_going {
+            out[j] = out[j - 1].clone()
+            j -= 1
+            keep_going = j > 0 && ref_less_bytes(item.key, out[j - 1].key)
+        }
+        out[j] = move item
+        i += 1
+    }
+    out
+}
+
+priv fn ref_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 97u8 + (n - 10u8) }
+}
+
+priv fn ref_put_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b < 32u8 {
+            // ax-json-1: U+0000..U+001F as lowercase \u00xx; DEL/C1 stay raw UTF-8.
+            out.push_byte(92u8)
+            out.push_byte(117u8)
+            out.push_byte(48u8)
+            out.push_byte(48u8)
+            out.push_byte(ref_digit(b / 16u8))
+            out.push_byte(ref_digit(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34u8)
+}
+
+priv fn ref_put_value(mut out: std.bytes.Bytes, v: axiom.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => {
+            if b { out.push_str("true") } else { out.push_str("false") }
+        }
+        .Int(n) => out.push_i64(n)
+        .Str(s) => ref_put_quoted(mut out, s)
+        .Array(items) => {
+            out.push_byte(91u8)
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 {
+                    out.push_byte(44u8)
+                }
+                ref_put_value(mut out, items[i].clone())
+                i += 1
+            }
+            out.push_byte(93u8)
+        }
+        .Object(entries) => {
+            let sorted = ref_sorted_entries(entries)
+            out.push_byte(123u8)
+            let i: u64 = 0
+            while i < sorted.len() {
+                if i > 0 {
+                    out.push_byte(44u8)
+                }
+                ref_put_quoted(mut out, sorted[i].key)
+                out.push_byte(58u8)
+                ref_put_value(mut out, sorted[i].value.clone())
+                i += 1
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+priv fn ref_canonical(v: axiom.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    ref_put_value(mut out, v)
+    out.to_str() ?? ""
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let raw_bytes = try {
+        std.sys.Stdio.read_all_bytes(1048576)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    let raw = try {
+        raw_bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return 2
+    }
+    let .Some(v) = axiom.dogfood_parse_reversed(raw) else {
+        return 2
+    }
+    let hex = axiom.dogfood_hex_of(ref_canonical(v))
+    let text = "{\"hex\":\"$hex\"}\n"
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    0u8
+}

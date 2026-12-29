@@ -1,0 +1,68 @@
+namespace axiom
+
+// Dogfooding harness (0.2.x experiment): expose AXIOM's own canonical JSON contract
+// to two differential subjects so the real `compare` engine can audit AXIOM itself.
+// The reference subject re-implements the ax-json-1 serializer independently; the
+// current subject calls the production `canonical_json`. Object entries are reversed
+// before serialization so key sorting is exercised even though AXIOM sends already
+// canonical input bytes to subjects.
+priv fn dogfood_reverse_value(v: Value) -> Value {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Array(items) => {
+            let out: Vec<Value> = []
+            for i in 0..items.len() {
+                out.push(dogfood_reverse_value(items[i].clone()))
+            }
+            .Array(move out)
+        }
+        .Object(entries) => {
+            let out: Vec<ObjectEntry> = []
+            let i = entries.len()
+            while i > 0 {
+                i -= 1
+                out.push(ObjectEntry {
+                    key: entries[i].key.clone()
+                    value: dogfood_reverse_value(entries[i].value.clone())
+                })
+            }
+            .Object(move out)
+        }
+    }
+}
+
+pub fn dogfood_parse_reversed(raw: str) -> Option<Value> {
+    let parsed: Option<Value> = try {
+        .Some(parse_strict_json(raw)?)
+    } catch {
+        ParseError { .. } => .None
+    }
+    match parsed {
+        .Some(v) => .Some(dogfood_reverse_value(v))
+        .None => .None
+    }
+}
+
+pub fn dogfood_hex_of(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(hex.byte((b / 16u8).to_u64()))
+        out.push_byte(hex.byte((b % 16u8).to_u64()))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+// Production implementation under test: AXIOM's own canonical_json.
+pub fn dogfood_canonical_current_hex(raw: str) -> Option<str> {
+    let .Some(v) = dogfood_parse_reversed(raw) else {
+        return .None
+    }
+    .Some(dogfood_hex_of(canonical_json(v)))
+}
