@@ -181,10 +181,16 @@ test "dogfood_canon_reference_matches_production_canonical_json" {
             "--fixture-demo", "--format", "json",
         ])
         assert rep.exit_code == EXIT_OK
+        assert rep.stderr.is_empty()
         assert dogfood_top_str(rep.stdout, "mode") == "compare"
         assert dogfood_top_str(rep.stdout, "status") == "observed_ok"
+        assert dogfood_top_int(rep.stdout, "attempts") == 360
+        assert dogfood_counts_int(rep.stdout, "planned") == 60
         assert dogfood_counts_int(rep.stdout, "ok") == 60
         assert dogfood_counts_int(rep.stdout, "violation") == 0
+        assert dogfood_counts_int(rep.stdout, "needs_decision") == 0
+        assert dogfood_counts_int(rep.stdout, "inconclusive") == 0
+        assert dogfood_counts_int(rep.stdout, "skipped") == 0
         let _ = try std.sys.Fs.remove_tree(store)
         let _ = try std.sys.Fs.remove(catalog)
     }
