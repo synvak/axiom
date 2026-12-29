@@ -3,6 +3,14 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.9] - 2026-12-29
+### Added
+- Deterministic `suite/1` regression projection and live `verify_subject_live` engine (`app/verify.blood`) with byte-identical view regeneration, empty-suite rejection (`E037`), and green/red verification against compiled subjects (`E038`).
+
+### Fixed
+- **Critical (`app/compare.blood`, `domain/shrink.blood`):** Shrinking a counterexample now updates `CaseOutcome` with the **real observed partitions** of the reduced input instead of reusing stale partitions from the original unreduced input.
+- **High (`cli/args.blood`, `cli/report.blood`):** Added `--store <dir>` persistence to `axiom compare` so `evidence_id` always refers to an atomically persisted `recording/1` artifact (or `"none"` when unpersisted, never a nonexistent `ev_live`).
+
 ## [0.1.8] - 2026-12-29
 ### Added
 - Immutable `decision/1` event log (`domain/event_log.blood`) supporting `Confirm`, `Supersede`, and `Revoke`, linear predecessor folding per `CaseIdentity`, idempotent retries (`E035`), conflict and bifurcation detection (`E036`), and `decision/1` JSON codec.

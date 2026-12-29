@@ -1,0 +1,123 @@
+namespace axiom
+
+test "e037_empty_regression_suite_is_rejected_never_green" {
+    provide { std.sys.SystemProcess } {
+        let log = event_log_new()
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let suite = project_regression_suite(log, rs)
+        assert suite.cases.len() == 0
+
+        let cat = TrustedCatalog { subjects: [TrustedSubject { id: "s1", binary_path: "/bin/true" }] }
+        let res = try verify_subject_live(suite, cat, "s1")
+        assert res.is_err()
+    }
+}
+
+test "e038_approved_value_outside_both_subjects_fails_both_and_regenerates_byte_for_byte" {
+    provide { std.sys.MemFs } {
+        let log = event_log_new()
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+
+        // Approved expected value is {"stock":6} — neither 7 (dedup) nor 4 (apply_all) matches!
+        let ev = DecisionEvent {
+            event_id: "e_six"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "duplicate"
+            input: inp.clone()
+            approval_ref: "demo_review_06"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":6}")?)
+        }
+        event_log_append(mut log, ev, .FixtureDemo)?
+
+        // Project suite -> write generated view -> delete view -> regenerate -> identical byte-for-byte
+        let suite1 = project_regression_suite(log, rs)
+        assert suite1.cases.len() == 1
+        let bytes1 = render_regression_suite_json(suite1)
+        std.sys.write_text("/tmp_suite_view.json", bytes1)?
+        std.sys.Fs.remove("/tmp_suite_view.json")?
+
+        let suite2 = project_regression_suite(log, rs)
+        let bytes2 = render_regression_suite_json(suite2)
+        assert bytes1 == bytes2
+
+        // Verify against recorded outputs 7 and 4: BOTH must fail with Violation (exit 2)
+        let table = event_log_fold_active(log)
+        let rec_both = parse_recording("{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"inv_dedup\",\"inv_apply_all\"],\"cases\":[{\"id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"series\":[{\"subject\":\"inv_dedup\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"inv_apply_all\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}")?
+
+        let eval_res = evaluate_recording_with_expectations(rec_both, table)
+        assert eval_res.comparison.exit_code == EXIT_VIOLATION
+        assert eval_res.details[0].subject_verdicts.len() == 2
+        assert eval_res.details[0].subject_verdicts[0].kind == .Violated
+        assert eval_res.details[0].subject_verdicts[1].kind == .Violated
+    }
+}
+
+test "e038_live_verify_against_compiled_subjects_red_and_green_paths" {
+    provide { std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [
+                TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }
+                TrustedSubject { id: "inv_apply_all", binary_path: "target/subjects/inv_apply_all" }
+            ]
+        }
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+
+        // Approved expected value is {"stock":7}
+        let log7 = event_log_new()
+        event_log_append(
+            mut log7,
+            DecisionEvent {
+                event_id: "e_seven"
+                rule_scope: rs.clone()
+                base_head: "genesis"
+                case_id: "duplicate"
+                input: inp.clone()
+                approval_ref: "demo_review_07"
+                origin: .Fixture
+                action: .Confirm
+                previous: .None
+                expected: .Some(parse_strict_json("{\"stock\":7}")?)
+            },
+            .FixtureDemo,
+        )?
+        let suite7 = project_regression_suite(log7, rs)
+
+        // Green path: inv_dedup returns 7 -> exit 0
+        let ok_res = verify_subject_live(suite7, cat, "inv_dedup")?
+        assert ok_res.exit_code == EXIT_OK
+        assert ok_res.counts.ok == 1
+
+        // Red path: inv_apply_all returns 4 -> exit 2 (Violation)
+        let fail_res = verify_subject_live(suite7, cat, "inv_apply_all")?
+        assert fail_res.exit_code == EXIT_VIOLATION
+        assert fail_res.counts.violation == 1
+
+        // E038: Approved expected value {"stock":6} (outside both 7 and 4) -> BOTH fail with exit 2
+        let log6 = event_log_new()
+        event_log_append(
+            mut log6,
+            DecisionEvent {
+                event_id: "e_six_live"
+                rule_scope: rs.clone()
+                base_head: "genesis"
+                case_id: "duplicate"
+                input: inp
+                approval_ref: "demo_review_06"
+                origin: .Fixture
+                action: .Confirm
+                previous: .None
+                expected: .Some(parse_strict_json("{\"stock\":6}")?)
+            },
+            .FixtureDemo,
+        )?
+        let suite6 = project_regression_suite(log6, rs)
+        assert verify_subject_live(suite6, cat, "inv_dedup")?.exit_code == EXIT_VIOLATION
+        assert verify_subject_live(suite6, cat, "inv_apply_all")?.exit_code == EXIT_VIOLATION
+    }
+}

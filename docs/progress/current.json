@@ -1,22 +1,16 @@
 {
   "format": "progress/1",
-  "active": "0.1.9",
+  "active": "0.2.0",
   "status": "active",
-  "last_verified": "0.1.8",
+  "last_verified": "0.1.9",
   "revision": "f02-in-progress",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
-    "0.1.1: blood check, blood lint (0 findings), blood test (23/23), E021 & E022 verified",
-    "0.1.2: blood check, blood lint (0 findings), blood test (26/26), E023 & E024 verified (processes_spawned=0)",
-    "0.1.3: blood check, blood lint (0 findings), blood test (29/29), E025 & E026 verified (exit 2 on unanimous violation)",
-    "0.1.4: blood check, blood lint (0 findings), blood test (32/32), E027 & E028 verified (composite identity & scope isolation)",
-    "0.1.5: blood check, blood lint (0 findings), blood test (34/34), E029 & E030 verified (neutral question inbox)",
-    "0.1.6: blood check, blood lint (0 findings), blood test (37/37), E031 & E032 verified (draft proposal/1)",
-    "0.1.7: blood check, blood lint (0 findings), blood test (39/39), E033 & E034 verified (ApprovalSource & content binding)",
-    "0.1.8: blood check, blood lint (0 findings), blood test (42/42), E035 & E036 verified (immutable decision/1 event log)"
+    "0.1.1-0.1.8 verified + critical hotfix (shrink real partitions & --store evidence persistence)",
+    "0.1.9: blood check, blood lint (0 findings), blood test (47/47), E037 & E038 verified"
   ],
   "open_questions": [],
   "external_gates": [],
-  "next_action": "Implementar 0.1.9 · Generación de regresiones (E037, E038)."
+  "next_action": "Implementar 0.2.0 · Intent Memory operativa (persistencia de decisiones, axiom verify CLI, E039, E040)."
 }
