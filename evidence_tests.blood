@@ -266,3 +266,57 @@ test "r7_idempotent_bundle_rejects_orphan_witness_when_none_expected" {
         }
     }
 }
+
+test "r8_existing_store_dirs_and_locks_must_stay_private_and_real" {
+    provide { std.sys.Host } {
+        let root = "target/test_r8_perm_reject"
+        let _ = try std.sys.Fs.remove_tree(root)
+        // Existing managed dir with permissive 0755 mode is rejected.
+        std.sys.Fs.create_dir_mode(root, 493u32)?
+        let r1 = try store_put_evidence(root, "run_perm_1", "{\"ok\":true}")
+        match r1 {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+
+        // Existing managed dir that is a symlink (even to a private dir) is rejected.
+        let target = "target/test_r8_perm_target"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let _ = try std.sys.Fs.remove_tree(target)
+        std.sys.Fs.create_dir_mode(target, 448u32)?
+        let target_abs = std.sys.Fs.resolve(target)?
+        std.sys.Fs.symlink(target_abs, root)?
+        let r2 = try store_put_evidence(root, "run_perm_2", "{\"ok\":true}")
+        match r2 {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+        let _ = try std.sys.Fs.remove(root)
+        let _ = try std.sys.Fs.remove_tree(target)
+
+        // Private 0700 dirs with an existing permissive 0644 lock are rejected.
+        let _ = try std.sys.Fs.remove_tree(root)
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        std.sys.Fs.create_dir_mode("${root}/evidence", 448u32)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${root}/evidence/evidence.lock"), .ReadWriteCreate, 420u32)?
+        std.sys.Fs.close(move fd)?
+        let r3 = try store_put_evidence(root, "run_perm_3", "{\"ok\":true}")
+        match r3 {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+
+        // A fresh private store creates 0700 dirs and a 0600 regular lock and works.
+        let _ = try std.sys.Fs.remove_tree(root)
+        store_put_evidence(root, "run_perm_4", "{\"ok\":true}")?
+        let rst = std.sys.Fs.stat(root)?
+        let est = std.sys.Fs.stat("${root}/evidence")?
+        let lst = std.sys.Fs.stat("${root}/evidence/evidence.lock")?
+        assert (rst.mode & 511u16) == 448u16
+        assert (est.mode & 511u16) == 448u16
+        assert lst.kind == .File
+        assert (lst.mode & 511u16) == 384u16
+        assert store_get_evidence(root, "run_perm_4")? == "{\"ok\":true}"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

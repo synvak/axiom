@@ -246,9 +246,21 @@ test "r3_recording_meta_parser_is_closed_and_rejects_invalid_ids" {
     assert parse_recording_meta(dup).is_none()
     let bad_env = "{\"format\":\"recording_meta/1\",\"store_env\":\"other\",\"active_rules\":[]}"
     assert parse_recording_meta(bad_env).is_none()
+
+    // R8: partial coverage skipped lives in recording_meta/1 and is bounded.
+    let with_skipped = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"skipped\":1}"
+    let parsed_sk = parse_recording_meta(with_skipped)
+    assert parsed_sk.is_some()
+    if parsed_sk is .Some(m) {
+        assert m.skipped == 1
+    }
+    let neg_skipped = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"skipped\":-1}"
+    assert parse_recording_meta(neg_skipped).is_none()
+    let huge_skipped = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"skipped\":3000001}"
+    assert parse_recording_meta(huge_skipped).is_none()
 }
 
-test "r3_replay_recorded_applies_sibling_meta_and_never_false_greens" {
+test "r8_replay_recorded_ignores_untrusted_sibling_meta_rules_and_never_false_greens" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
         let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
@@ -257,10 +269,13 @@ test "r3_replay_recorded_applies_sibling_meta_and_never_false_greens" {
         std.sys.write_text("/sibling_ev.json", rec)?
         std.sys.write_text("/sibling_ev.meta.json", meta)?
 
+        // R8 (I03/I07): imported sibling metadata is untrusted and its active_rules
+        // never grant authority; replay stays observation-only and forces inconclusive.
         let out = handle_replay(["replay", "--recorded", "/sibling_ev.json", "--format", "json"])
-        assert out.exit_code == EXIT_VIOLATION
-        assert out.stdout.contains("\"status\":\"violation\"")
-        assert out.stderr.is_empty()
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        assert out.stdout.contains("\"status\":\"inconclusive\"")
+        assert !out.stdout.contains("\"status\":\"violation\"")
+        assert out.stderr.contains("observation_only")
 
         // Corrupt sibling metadata must fail closed, not degrade to observation-only.
         std.sys.write_text("/sibling_ev.meta.json", "{\"format\":\"recording_meta/1\"}")?

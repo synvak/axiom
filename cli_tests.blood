@@ -222,16 +222,16 @@ test "r3_resolve_multiple_questions_requires_explicit_question_and_rejects_orpha
         let prop = parse_proposal(chosen.stdout)?
         assert prop.case_id == "c2"
 
-        // --fixture-demo without --store has no effect and is rejected.
-        let orphan = dispatch_cli([
+        // R8: --fixture-demo is also valid with imported --recorded evidence (fixture
+        // metadata on recordings requires explicit fixture mode).
+        let fixture_ok = dispatch_cli([
             "resolve", "--recorded", "target/r3_multi_q.json", "--fixture-demo",
         ])
-        assert orphan.exit_code == EXIT_REJECTED
-        assert orphan.stderr.contains("requires '--store")
-        let orphan_cmp = dispatch_cli([
+        assert fixture_ok.exit_code == EXIT_NEEDS_DECISION
+        let fixture_cmp = dispatch_cli([
             "compare", "--recorded", "target/r3_multi_q.json", "--fixture-demo",
         ])
-        assert orphan_cmp.exit_code == EXIT_REJECTED
+        assert fixture_cmp.exit_code == EXIT_NEEDS_DECISION
     }
 }
 
@@ -247,11 +247,13 @@ test "r4_recorded_shared_meta_and_verification_rule_coverage" {
         std.sys.write_text("target/r4_sibling_rec.json", rec)?
         std.sys.write_text("target/r4_sibling_rec.meta.json", meta)?
 
-        // compare --recorded must use sibling recording_meta/1 (shared loader), not raw green.
+        // R8 (I03/I07): sibling recording_meta/1 is imported/untrusted data; its
+        // active_rules never grant expectation authority. compare stays observation-only.
         let cmp = dispatch_cli(["compare", "--recorded", "target/r4_sibling_rec.json", "--format", "json"])
-        assert cmp.exit_code == EXIT_VIOLATION
+        assert cmp.exit_code == EXIT_OK
         assert cmp.stderr.is_empty()
-        assert cmp.stdout.contains("\"status\":\"violation\"")
+        assert cmp.stdout.contains("\"status\":\"observed_ok\"")
+        assert !cmp.stdout.contains("\"status\":\"violation\"")
         assert cmp.stdout.contains("\"source\":\"imported\"")
 
         // Corrupt sibling metadata fails closed.
@@ -261,18 +263,18 @@ test "r4_recorded_shared_meta_and_verification_rule_coverage" {
         assert bad.stdout.is_empty()
         assert bad.stderr.contains("metadata")
 
-        // verification/1 without effective rules/meta is never ObservedOk.
+        // verification/1 without a trusted decision store is never ObservedOk.
         let ver_one = "{\"format\":\"verification/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subject\":\"s1\",\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}"
         std.sys.write_text("target/r4_ver.json", ver_one)?
         let no_meta = dispatch_cli(["compare", "--recorded", "target/r4_ver.json", "--format", "json"])
         assert no_meta.exit_code == EXIT_REJECTED
-        assert no_meta.stderr.contains("judgment")
+        assert no_meta.stderr.contains("decision-store")
 
         let rule2 = expectation_rule_new("e_r4_ver", RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)
         std.sys.write_text("target/r4_ver.meta.json", serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [rule2] }))?
         let judged = dispatch_cli(["compare", "--recorded", "target/r4_ver.json", "--format", "json"])
-        assert judged.exit_code == EXIT_VIOLATION
-        assert judged.stdout.contains("\"status\":\"violation\"")
+        assert judged.exit_code == EXIT_REJECTED
+        assert judged.stderr.contains("decision-store")
 
         // Partial rule coverage still rejects verification evidence instead of false-green cases.
         let ver_two = "{\"format\":\"verification/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subject\":\"s1\",\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"id\":\"c2\",\"input\":{\"initial\":20},\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}"
@@ -313,14 +315,15 @@ test "r4_r5_terminal_controls_text_escaping_and_canonical_json_contract" {
         assert !cmp_json.stdout.contains("\u{1b}")
         assert cmp_json.stdout.contains("\"status\":\"needs_decision\"")
 
-        // With empty recording metadata replay still renders the need-decision case in text.
+        // R8: replay of an imported recording with sibling metadata stays observation-only
+        // (untrusted active_rules never grant authority) and forces inconclusive.
         std.sys.write_text("target/r4_ctrl_rec.meta.json", serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] }))?
         let rep_txt = dispatch_cli(["replay", "--recorded", "target/r4_ctrl_rec.json", "--format", "text"])
-        assert rep_txt.exit_code == EXIT_NEEDS_DECISION
+        assert rep_txt.exit_code == EXIT_INCONCLUSIVE
+        assert rep_txt.stdout.contains("observation_only")
         assert !rep_txt.stdout.contains("\u{85}")
         assert !rep_txt.stdout.contains("\u{7f}")
         assert !rep_txt.stdout.contains("\u{1b}")
-        assert rep_txt.stdout.contains("a?b?c\\u001bd")
 
         let list_txt = dispatch_cli(["resolve", "--recorded", "target/r4_ctrl_rec.json"])
         assert list_txt.exit_code == EXIT_NEEDS_DECISION
@@ -352,15 +355,19 @@ test "r4_resolve_precedence_incidents_orphans_and_question_filter" {
         std.sys.write_text("target/r4_mix_rec.json", rec_mix)?
         std.sys.write_text("target/r4_mix_rec.meta.json", meta)?
 
+        // R8: sibling meta rules are untrusted; c1 is observation-only observed_ok,
+        // c2 is inconclusive and c3 is a needs_decision question.
         let cmp = dispatch_cli(["compare", "--recorded", "target/r4_mix_rec.json", "--format", "json"])
         assert cmp.exit_code == EXIT_INCONCLUSIVE
+        assert cmp.stdout.contains("\"ok\":1")
         assert cmp.stdout.contains("\"inconclusive\":1")
-        assert cmp.stdout.contains("\"violation\":1")
+        assert cmp.stdout.contains("\"needs_decision\":1")
+        assert !cmp.stdout.contains("\"violation\":1")
 
         let listed = dispatch_cli(["resolve", "--recorded", "target/r4_mix_rec.json"])
         assert listed.exit_code == EXIT_INCONCLUSIVE
         assert listed.stdout.contains("Question")
-        assert listed.stderr.contains("violation")
+        assert !listed.stderr.contains("violation")
         assert listed.stderr.contains("inconclusive")
 
         let chosen = dispatch_cli([
@@ -369,7 +376,7 @@ test "r4_resolve_precedence_incidents_orphans_and_question_filter" {
         ])
         assert chosen.exit_code == EXIT_INCONCLUSIVE
         assert chosen.stdout.contains("\"format\":\"proposal/1\"")
-        assert chosen.stderr.contains("violation")
+        assert !chosen.stderr.contains("violation")
         assert chosen.stderr.contains("inconclusive")
 
         // Empty inbox with both incidents reports both and uses inconclusive-first precedence.
@@ -380,7 +387,7 @@ test "r4_resolve_precedence_incidents_orphans_and_question_filter" {
         let empty = dispatch_cli(["resolve", "--recorded", "target/r4_noq_rec.json"])
         assert empty.exit_code == EXIT_INCONCLUSIVE
         assert empty.stdout.is_empty()
-        assert empty.stderr.contains("violation")
+        assert !empty.stderr.contains("violation")
         assert empty.stderr.contains("inconclusive")
 
         // Orphan proposal flags rejected in non-proposal modes.
@@ -530,8 +537,12 @@ test "r7_recorded_fixture_metadata_requires_fixture_flag_and_resolve_recorded_wo
         ])
         assert fixture.exit_code == EXIT_NEEDS_DECISION
         assert std.sys.Fs.exists("${store}/decisions/.fixture-demo")?
-        // R7: resolve --recorded with fixture metadata is read-only and does not require --fixture-demo.
-        let resolved = dispatch_cli(["resolve", "--recorded", "target/r7_fixture_rec.json"])
+        // R8: fixture-origin metadata requires explicit --fixture-demo everywhere,
+        // including read-only resolve --recorded.
+        let resolved_no_flag = dispatch_cli(["resolve", "--recorded", "target/r7_fixture_rec.json"])
+        assert resolved_no_flag.exit_code == EXIT_REJECTED
+        assert resolved_no_flag.stderr.contains("fixture")
+        let resolved = dispatch_cli(["resolve", "--recorded", "target/r7_fixture_rec.json", "--fixture-demo"])
         assert resolved.exit_code == EXIT_NEEDS_DECISION
         assert resolved.stdout.contains("Question")
     }
@@ -539,8 +550,12 @@ test "r7_recorded_fixture_metadata_requires_fixture_flag_and_resolve_recorded_wo
 
 test "r7_skipped_recording_roundtrips_through_store_replay" {
     provide { std.sys.Host } {
-        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"skipped\":1,\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        // R8: recording/1 is a closed contract and has no `skipped` field; partial
+        // coverage lives in the companion recording_meta/1 record.
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [], skipped: 1 })
         std.sys.write_text("target/r7_skipped_rec.json", rec)?
+        std.sys.write_text("target/r7_skipped_rec.meta.json", meta)?
         let store = "target/test_r7_skipped_store"
         let _ = try std.sys.Fs.remove_tree(store)
         let out = dispatch_cli([
@@ -611,5 +626,59 @@ test "r7_private_store_dirs_and_proposal_out_use_minimal_permissions" {
         assert res.exit_code == EXIT_OK
         let pst = std.sys.Fs.stat(pout)?
         assert (pst.mode & 511u16) == 384u16
+    }
+}
+
+test "r8_fixture_marked_store_rejects_production_evidence_even_with_fixture_flag" {
+    provide { std.sys.Host } {
+        let prod_store = "target/test_r8_prod_ev_store"
+        let _ = try std.sys.Fs.remove_tree(prod_store)
+        let out = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", prod_store.clone(), "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(out.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert ev_id.starts_with("ev_")
+
+        let fix_store = "target/test_r8_fixture_marker_store"
+        let _ = try std.sys.Fs.remove_tree(fix_store)
+        let fx = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", fix_store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert fx.exit_code == EXIT_NEEDS_DECISION
+        assert std.sys.Fs.exists("${fix_store}/decisions/.fixture-demo")?
+
+        // Copy production evidence files into the physically fixture-marked store.
+        let suffixes = ["json", "digest", "meta.json", "witness.json"]
+        for suffix in suffixes {
+            let src = "${prod_store}/evidence/${ev_id}.${suffix}"
+            if std.sys.Fs.exists(src)? {
+                let dst = "${fix_store}/evidence/${ev_id}.${suffix}"
+                std.sys.write_text(dst, std.sys.Fs.read_text(src)?)?
+            }
+        }
+
+        // Production evidence cannot be replayed from a fixture-marked store, even
+        // when the caller explicitly passes --fixture-demo.
+        let with_flag = dispatch_cli([
+            "replay", "--store", fix_store.clone(), "--run", ev_id.clone(),
+            "--fixture-demo", "--format", "json",
+        ])
+        assert with_flag.exit_code == EXIT_REJECTED
+        assert with_flag.stderr.contains("production evidence cannot be replayed from a fixture-demo store")
+        let plain = dispatch_cli([
+            "replay", "--store", fix_store.clone(), "--run", ev_id.clone(), "--format", "json",
+        ])
+        assert plain.exit_code == EXIT_REJECTED
+        assert plain.stderr.contains("fixture")
     }
 }

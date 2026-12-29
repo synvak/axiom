@@ -530,8 +530,10 @@ test "r5_lock_only_fresh_store_is_usable_and_lock_is_never_unlinked" {
         let exp = parse_strict_json("{\"stock\":7}")?
         let store = "target/test_r5_lock_only"
         let _ = try std.sys.Fs.remove_tree(store)
-        std.sys.Fs.make_dir_all("${store}/decisions")?
-        std.sys.write_text(decision_lock_path(store), "")?
+        std.sys.Fs.create_dir_mode(store, 448u32)?
+        std.sys.Fs.create_dir_mode("${store}/decisions", 448u32)?
+        let lock_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(decision_lock_path(store)), .ReadWriteCreate, 384u32)?
+        std.sys.Fs.close(move lock_fd)?
         for i in 0..3 {
             let prop = Proposal {
                 proposal_id: "p_${i}"

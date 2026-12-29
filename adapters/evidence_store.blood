@@ -54,8 +54,10 @@ priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
 // callers roll back metadata while the primary file was already live. This helper only
 // returns false when the target was NOT replaced (failure before rename). It also uses
 // mode 0600 for private store records instead of the helper's 0644 default.
-// R7: create private directories with explicit 0700 instead of relying on umask.
-priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
+// R7/R8: create private directories with explicit 0700; existing managed dirs must be
+// real directories (never symlinks) with 0700, and concurrent creation re-checks the
+// winner's directory instead of failing spuriously.
+priv fn ensure_private_parent_dirs(path: str) -> bool needs { std.sys.Fs } {
     if path.is_empty() || path == "." || path == "/" {
         return true
     }
@@ -66,7 +68,7 @@ priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
         return true
     }
     let parent_ok = match try std.path.parent(path) {
-        .Ok(p) => ensure_private_dir(p)
+        .Ok(p) => ensure_private_parent_dirs(p)
         .Err(_) => true
     }
     if !parent_ok {
@@ -76,8 +78,77 @@ priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
         std.sys.Fs.create_dir_mode(path, 448u32)?
         true
     } catch {
+        std.sys.IoError { .. } => {
+            let now_present = try { std.sys.Fs.exists(path)? } catch {
+                std.sys.IoError { .. } => false
+            }
+            if now_present {
+                let valid = try { std.sys.Fs.lstat(path)? } catch {
+                    std.sys.IoError { .. } => return false
+                }
+                valid.kind == .Dir
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn dir_is_private(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != .Dir {
+        return false
+    }
+    // Virtual/in-memory layers (e.g. std.sys.MemFs) do not track POSIX mode bits
+    // and report mode == 0; host filesystems always report type + permission bits.
+    st.mode == 0u16 || (st.mode & 511u16) == 448u16
+}
+
+priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || path == "." || path == "/" {
+        return true
+    }
+    let present = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => false
     }
+    if present {
+        return dir_is_private(path)
+    }
+    let parent_ok = match try std.path.parent(path) {
+        .Ok(p) => ensure_private_parent_dirs(p)
+        .Err(_) => true
+    }
+    if !parent_ok {
+        return false
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+        dir_is_private(path)
+    } catch {
+        std.sys.IoError { .. } => {
+            let now_present = try { std.sys.Fs.exists(path)? } catch {
+                std.sys.IoError { .. } => false
+            }
+            if now_present {
+                dir_is_private(path)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn lock_fd_is_private(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != .File {
+        return false
+    }
+    // Virtual/in-memory layers report mode == 0 (no POSIX bits); real locks must be 0600.
+    st.mode == 0u16 || (st.mode & 511u16) == 384u16
 }
 
 priv fn durable_write_private(path: str, content: str) -> bool needs { std.sys.Fs } {
@@ -274,6 +345,10 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
     let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
     }
+    if !lock_fd_is_private(lock_fd) {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "existing evidence lock is not a private 0600 regular file")
+    }
     let locked = try {
         std.sys.Fs.lock(lock_fd, .Exclusive)?
         true
@@ -396,7 +471,7 @@ priv fn store_get_evidence_side(root: str, run_id: str, suffix: str) -> Option<s
     if !present {
         return .None
     }
-    match try read_text_bounded(path, MAX_JSON_BYTES) {
+    match try read_text_bounded(path, MAX_RECORDING_BYTES) {
         .Ok(t) => .Some(move t)
         .Err(_) => .None
     }
@@ -420,8 +495,7 @@ priv fn store_get_evidence_side_checked(
     if !present {
         return .None
     }
-    let max_bytes = if suffix == EVIDENCE_WITNESS_SUFFIX { MAX_RECORDING_BYTES } else { MAX_JSON_BYTES }
-    let text = read_text_bounded(path, max_bytes)?
+    let text = read_text_bounded(path, MAX_RECORDING_BYTES)?
     .Some(move text)
 }
 
@@ -449,8 +523,8 @@ priv fn store_put_evidence_bundle(
     if payload_json.len() > MAX_RECORDING_BYTES {
         fail store_err(.Corrupted, "evidence payload exceeds 16 MiB limit")
     }
-    if meta_json.len() > MAX_JSON_BYTES {
-        fail store_err(.Corrupted, "evidence metadata exceeds 1 MiB limit")
+    if meta_json.len() > MAX_RECORDING_BYTES {
+        fail store_err(.Corrupted, "evidence metadata exceeds 16 MiB limit")
     }
     match witness_opt {
         .Some(wj) => {
@@ -467,6 +541,10 @@ priv fn store_put_evidence_bundle(
     }
     let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
+    }
+    if !lock_fd_is_private(lock_fd) {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "existing evidence lock is not a private 0600 regular file")
     }
     let locked = try {
         std.sys.Fs.lock(lock_fd, .Exclusive)?
@@ -532,7 +610,7 @@ priv fn store_put_evidence_bundle(
             unlock_and_close_fd(move lock_fd)
             fail store_err(.Corrupted, "existing evidence record is missing its judgment metadata")
         }
-        let existing_meta = try { read_text_bounded(mpath, MAX_JSON_BYTES)? } catch {
+        let existing_meta = try { read_text_bounded(mpath, MAX_RECORDING_BYTES)? } catch {
             StoreError { kind, message } => {
                 unlock_and_close_fd(move lock_fd)
                 fail store_err(kind, message)
@@ -646,6 +724,10 @@ priv fn store_put_run_reference(
     }
     let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreate, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
+    }
+    if !lock_fd_is_private(lock_fd) {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "existing evidence lock is not a private 0600 regular file")
     }
     let locked = try {
         std.sys.Fs.lock(lock_fd, .Exclusive)?

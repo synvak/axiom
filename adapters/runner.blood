@@ -75,28 +75,33 @@ priv fn catalog_lookup(cat: TrustedCatalog, subject_id: str) -> Option<str> {
 // requires a regular file, caps artifact size and streams the hash through read_at chunks
 // so a huge or replaced artifact can never exhaust memory or bypass the identity check.
 @overflow(wrap)
-priv fn compute_binary_identity(path: str) -> Option<str> needs { std.sys.Fs } {
+priv fn compute_binary_identity_until(path: str, deadline_ns: u64) -> (Option<str>, bool) needs { std.sys.Fs } {
     let resolved = match try std.sys.Fs.resolve(path) {
         .Ok(p) => p
-        .Err(_) => return .None
+        .Err(_) => return (.None, false)
     }
     let st = match try std.sys.Fs.stat(resolved) {
         .Ok(s) => s
-        .Err(_) => return .None
+        .Err(_) => return (.None, false)
     }
     if st.kind != .File || st.len > MAX_BINARY_BYTES {
-        return .None
+        return (.None, false)
     }
     let fd = match try std.sys.Fs.open(resolved, .Read) {
         .Ok(f) => f
-        .Err(_) => return .None
+        .Err(_) => return (.None, false)
     }
     let h: u64 = 14695981039346656037u64
     let at: u64 = 0
     let read_total: u64 = 0
     let ok = true
+    let expired = false
     let chunk: u64 = 65536
     while at < st.len && ok {
+        if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
+            expired = true
+            break
+        }
         let want = if st.len - at < chunk { st.len - at } else { chunk }
         let buf = std.bytes.Bytes.new()
         let n = match try std.sys.Fs.read_at(fd, at, want, mut buf) {
@@ -114,10 +119,18 @@ priv fn compute_binary_identity(path: str) -> Option<str> needs { std.sys.Fs } {
         read_total += n
     }
     let _ = try { std.sys.Fs.close(fd)?; true } catch { std.sys.IoError { .. } => false }
-    if !ok || read_total != st.len {
-        return .None
+    if expired {
+        return (.None, true)
     }
-    .Some("content:${st.len}:$h")
+    if !ok || read_total != st.len {
+        return (.None, false)
+    }
+    (.Some("content:${st.len}:$h"), false)
+}
+
+priv fn compute_binary_identity(path: str) -> Option<str> needs { std.sys.Fs } {
+    let (dig, _expired) = compute_binary_identity_until(path, u64.MAX)
+    dig
 }
 
 priv fn pin_catalog_identities(cat: TrustedCatalog) -> TrustedCatalog needs { std.sys.Fs } {
@@ -196,20 +209,26 @@ priv fn observe_subject_process_until(
     if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
         return Attempt.Err(.Cancelled)
     }
-    if !budget_reserve(mut budget) {
-        return Attempt.Err(.Cancelled)
-    }
     let .Some(subj) = catalog_lookup_subject(cat, subject_id) else {
         return Attempt.Err(.SpawnError)
     }
 
-    // A01/R3-A04/R7: resolve once, stream-hash the resolved artifact once, and compare
-    // with the pinned content identity before spawn (no redundant double hash).
+    // A01/R3-A04/R7/R8: resolve once, stream-hash the resolved artifact once (deadline-
+    // aware so an expired campaign stops mid-hash), and compare with the pinned content
+    // identity before spawn. The attempt budget is reserved only after expiry checks.
+    if budget.used_attempts >= budget.max_attempts {
+        let _ = budget_reserve(mut budget)
+        return Attempt.Err(.Cancelled)
+    }
     let resolved_bin = match try std.sys.Fs.resolve(subj.binary_path) {
         .Ok(p) => p
         .Err(_) => return Attempt.Err(.SpawnError)
     }
-    let actual_id = match compute_binary_identity(resolved_bin) {
+    let (actual_opt, hash_expired) = compute_binary_identity_until(resolved_bin, deadline_ns)
+    if hash_expired {
+        return Attempt.Err(.Cancelled)
+    }
+    let actual_id = match actual_opt {
         .Some(a) => a
         .None => return Attempt.Err(.SpawnError)
     }
@@ -222,11 +241,16 @@ priv fn observe_subject_process_until(
     if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
         return Attempt.Err(.Cancelled)
     }
-    let payload = "${canonical_json(input)}\n"
-    // A07: never send an input that exceeds the strict profile limit to a subject
-    if payload.len() > MAX_JSON_BYTES {
+    if !budget_reserve(mut budget) {
+        return Attempt.Err(.Cancelled)
+    }
+    let input_json = canonical_json(input)
+    // A07: never send a value that exceeds the strict profile limit to a subject;
+    // the protocol LF is framing and does not consume the 1 MiB value budget (R8).
+    if input_json.len() > MAX_JSON_BYTES {
         return Attempt.Err(.OutputLimit)
     }
+    let payload = "${input_json}\n"
     let payload_bytes = std.bytes.of_str(payload)
 
     // A02/R3-A05/R6: isolate each attempt in a NEW private 0700 temporary working

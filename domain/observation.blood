@@ -16,6 +16,8 @@ pub const PROFILE_CANON: str = "ax-json-1"
 pub const PROFILE_DOMAIN: str = "ax-domain-1"
 pub const PROFILE_REPORT: str = "report/1"
 pub const PROFILE_RECORDING: str = "recording/1"
+// report/1 schema caps every count (including planned) at 3,000,000.
+pub const MAX_REPORT_COUNT: u64 = 3000000
 
 @derive(Copy, Eq, Show)
 pub enum AttemptErrorKind {
@@ -64,6 +66,7 @@ pub struct Recording {
 pub struct RecordingMeta {
     pub store_env: StoreEnvironment
     pub active_rules: Vec<ExpectationRule>
+    pub skipped: u64 = 0
 }
 
 @derive(Eq)
@@ -209,6 +212,9 @@ priv fn parse_attempt(v: Value) -> Attempt fails { RecordingError } {
                 if !value_depth_ok(inner) {
                     fail rec_err("attempt value exceeds strict nesting depth 32")
                 }
+                if canonical_json(inner).len() > MAX_JSON_BYTES {
+                    fail rec_err("attempt value exceeds 1 MiB limit")
+                }
                 return Attempt.Val(move inner)
             }
             check_allowed_keys(entries, ["kind"], "error attempt")?
@@ -227,7 +233,7 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
     }
     match root {
         .Object(entries) => {
-            check_allowed_keys(entries, ["format", "scope", "domain", "policy", "subjects", "cases", "skipped"], "recording")?
+            check_allowed_keys(entries, ["format", "scope", "domain", "policy", "subjects", "cases"], "recording")?
             let fmt = expect_str_field(entries, "format")?
             if fmt != PROFILE_RECORDING {
                 fail rec_err("unsupported recording format '$fmt'")
@@ -238,11 +244,7 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
             if policy != PROFILE_VALUE {
                 fail rec_err("unsupported policy '$policy'")
             }
-            let skipped: u64 = match obj_field(entries, "skipped") {
-                .None => 0
-                .Some(.Int(n)) if n >= 0 => n.to_u64()
-                _ => fail rec_err("field 'skipped' must be a non-negative integer")
-            }
+            let skipped: u64 = 0
 
             let .Some(subj_v) = obj_field(entries, "subjects") else {
                 fail rec_err("missing required field 'subjects'")
@@ -283,9 +285,6 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
                         fail rec_err("cases must contain between 1 and 100000 entries")
                     }
                     for c_val in c_items {
-                        if canonical_json(c_val).len() > MAX_JSON_BYTES {
-                            fail rec_err("case exceeds 1 MiB limit")
-                        }
                         match c_val {
                             .Object(c_entries) => {
                                 check_allowed_keys(c_entries, ["id", "input", "series"], "case")?
@@ -298,6 +297,9 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
                                 }
                                 if !value_depth_ok(inp) {
                                     fail rec_err("case '$cid' input exceeds strict nesting depth 32")
+                                }
+                                if canonical_json(inp).len() > MAX_JSON_BYTES {
+                                    fail rec_err("case '$cid' input exceeds 1 MiB limit")
                                 }
                                 let .Some(ser_v) = obj_field(c_entries, "series") else {
                                     fail rec_err("case '$cid' missing 'series'")
@@ -574,4 +576,15 @@ priv fn evaluate_recording_skipped(rec: Recording, skipped: u64) -> ComparisonRe
 
 priv fn evaluate_recording(rec: Recording) -> ComparisonResult {
     evaluate_recording_skipped(rec, rec.skipped)
+}
+
+pub fn recording_with_skipped(move rec: Recording, skipped: u64) -> Recording {
+    Recording {
+        scope: rec.scope
+        domain: rec.domain
+        policy: rec.policy
+        subjects: rec.subjects
+        cases: rec.cases
+        skipped: skipped
+    }
 }

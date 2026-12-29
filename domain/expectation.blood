@@ -303,16 +303,19 @@ priv fn rule_to_value(r: ExpectationRule) -> Value {
 
 pub fn serialize_recording_meta(meta: RecordingMeta) -> str {
     let rules_vals: Vec<Value> = [rule_to_value(r) for r in meta.active_rules]
-    let root = Value.Object([
+    let entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "format", value: Value.Str(PROFILE_RECORDING_META) }
         ObjectEntry { key: "store_env", value: Value.Str(store_env_tag(meta.store_env)) }
         ObjectEntry { key: "active_rules", value: Value.Array(move rules_vals) }
-    ])
-    canonical_json(root)
+    ]
+    if meta.skipped > 0 {
+        entries.push(ObjectEntry { key: "skipped", value: Value.Int(meta.skipped.to_i64()) })
+    }
+    canonical_json(Value.Object(move entries))
 }
 
 pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
-    let root = match try parse_strict_json_envelope(raw, MAX_JSON_BYTES) {
+    let root = match try parse_strict_json_envelope(raw, MAX_RECORDING_BYTES) {
         .Ok(v) => v
         .Err(_) => return .None
     }
@@ -320,7 +323,7 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
         .Object(entries) => {
             // B03/R3: the metadata format is closed: reject unknown keys and invalid identifiers.
             for e in entries {
-                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" {
+                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" && e.key != "skipped" {
                     return .None
                 }
             }
@@ -334,6 +337,20 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
             let env = match obj_field(entries, "store_env") {
                 .Some(.Str(s)) if s == "production" => StoreEnvironment.Production
                 .Some(.Str(s)) if s == "fixture-demo" => StoreEnvironment.FixtureDemo
+                _ => return .None
+            }
+            let skipped: u64 = match obj_field(entries, "skipped") {
+                .None => 0
+                .Some(.Int(n)) => {
+                    if n < 0 {
+                        return .None
+                    }
+                    let u = n.to_u64()
+                    if u > MAX_REPORT_COUNT {
+                        return .None
+                    }
+                    u
+                }
                 _ => return .None
             }
             let .Some(.Array(rule_vals)) = obj_field(entries, "active_rules") else {
@@ -387,6 +404,9 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
                         if !value_depth_ok(inp) || !value_depth_ok(exp) {
                             return .None
                         }
+                        if canonical_json(inp).len() > MAX_JSON_BYTES || canonical_json(exp).len() > MAX_JSON_BYTES {
+                            return .None
+                        }
                         if !seen_rules.insert(rid.clone()) {
                             return .None
                         }
@@ -404,6 +424,7 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
             .Some(RecordingMeta {
                 store_env: env
                 active_rules: move rules
+                skipped: skipped
             })
         }
         _ => .None

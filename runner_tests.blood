@@ -364,3 +364,42 @@ test "r7_pin_selected_only_pins_requested_subjects_and_respects_deadline" {
         assert expired.subjects[0].expected_digest == .Some("content:unresolvable")
     }
 }
+
+test "r8_runner_accepts_max_size_input_value_with_lf_framing" {
+    provide { std.sys.Host } {
+        // Build a Value whose canonical JSON is exactly MAX_JSON_BYTES (1 MiB):
+        // 15 x 65536-byte strings + one 65487-byte string + array overhead.
+        let full = "x"
+        for _ in 0..16 {
+            full = "${full}${full}"
+        }
+        assert full.len() == 65536
+        let tail = full[0..65487].clone()
+        let items: Vec<Value> = []
+        for _ in 0..15 {
+            items.push(Value.Str(full.clone()))
+        }
+        items.push(Value.Str(tail))
+        let inp = Value.Array(move items)
+        let canon = canonical_json(inp)
+        assert canon.len() == MAX_JSON_BYTES
+
+        // Subject drains stdin and answers a small valid JSON value.
+        let script = "#!/bin/sh\n/bin/cat >/dev/null\necho '{}'\n"
+        std.sys.write_text("target/r8_max_input.sh", script)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, "target/r8_max_input.sh")
+        let _ = std.sys.Process.run_status(ch)?
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "drain", binary_path: "target/r8_max_input.sh" }]
+        }
+        let budget = budget_new(5, 5000)
+        // R8: the LF framing byte does not consume the 1 MiB value budget.
+        let res = observe_subject_process(cat, "drain", inp, mut budget)
+        match res {
+            .Val(v) => assert canonical_json(v) == "{}"
+            .Err(_) => assert false
+        }
+    }
+}

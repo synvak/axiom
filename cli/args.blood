@@ -92,7 +92,7 @@ priv fn load_approval_source_opt(path_opt: Option<str>, key_opt: Option<str>) ->
             let .Some(pubkey) = parse_approval_public_key(key_raw) else {
                 fail rec_err("invalid approval public key file")
             }
-            let raw = read_text_bounded(path, MAX_JSON_BYTES)?
+            let raw = read_text_bounded(path, MAX_RECORDING_BYTES)?
             let .Some(src) = parse_approval_source(raw, pubkey) else {
                 fail rec_err("invalid approval source file or signature")
             }
@@ -127,7 +127,7 @@ priv fn verification_rules_cover(rec: Recording, table_opt: Option<ExpectationTa
     }
 }
 
-priv fn resolve_incidents_text(violations: u64, inconclusives: u64) -> str {
+priv fn resolve_incidents_text(violations: u64, inconclusives: u64, skipped: u64) -> str {
     let parts: Vec<str> = []
     if violations > 0 {
         parts.push("violation: $violations case(s) violate an active expectation")
@@ -135,7 +135,29 @@ priv fn resolve_incidents_text(violations: u64, inconclusives: u64) -> str {
     if inconclusives > 0 {
         parts.push("inconclusive: $inconclusives case(s) are inconclusive")
     }
+    if skipped > 0 {
+        parts.push("skipped: $skipped case(s) were skipped")
+    }
     std.text.join(parts, "; ")
+}
+
+priv fn evidence_meta_json(
+    env: StoreEnvironment,
+    move rules: Vec<ExpectationRule>,
+    skipped: u64,
+) -> Option<str> {
+    let meta = serialize_recording_meta(RecordingMeta {
+        store_env: env
+        active_rules: rules
+        skipped: skipped
+    })
+    if meta.len() > MAX_RECORDING_BYTES {
+        return .None
+    }
+    if parse_recording_meta(meta).is_none() {
+        return .None
+    }
+    .Some(move meta)
 }
 
 priv fn load_decision_store_for_cli(
@@ -280,8 +302,8 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
 
     let fmt = format_opt ?? "text"
 
-    if fixture_demo && store_opt.is_none() {
-        return rejected("'--fixture-demo' requires '--store <dir>'")
+    if fixture_demo && store_opt.is_none() && recorded_path.is_none() {
+        return rejected("'--fixture-demo' requires '--store <dir>' or '--recorded <path>'")
     }
     if approval_source_opt.is_some() && store_opt.is_none() {
         return rejected("'--approval-source' requires '--store <dir>'")
@@ -307,11 +329,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             RecordingError { message } => return rejected("invalid recording: $message")
         }
         let raw = loaded.raw
-        let rec = match parse_any_evidence_recording(raw) {
-            .Some(r) => r
-            .None => return rejected("invalid recording")
-        }
-        let is_verification = parse_verification_recording(raw).is_some()
+        let is_verification = loaded.is_verification
+        let rec = loaded.rec
+        let stored_skipped = if is_verification { 0 } else { rec.skipped }
         let meta_fixture = match loaded.meta {
             .Some(m) => m.store_env == .FixtureDemo
             .None => false
@@ -320,20 +340,20 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             return rejected("fixture-demo evidence requires '--fixture-demo'")
         }
         let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+        // R8 (I03/I07): an imported sibling recording_meta/1 is untrusted data; its
+        // active_rules never grant expectation authority. Only a decision store supplies
+        // trusted active rules.
         let active_table: Option<ExpectationTable> = if store_opt is .Some(sdir) {
             let dlog = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
                 StoreError { message, .. } => return rejected("decision store error: $message")
             }
             .Some(event_log_fold_active(dlog))
         } else {
-            match loaded.meta {
-                .Some(meta) => .Some(ExpectationTable { rules: meta.active_rules.clone() })
-                .None => .None
-            }
+            .None
         }
         if is_verification {
             if !verification_rules_cover(rec, active_table) {
-                return rejected("verification/1 evidence requires companion judgment metadata with active rules applicable to every case")
+                return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
             }
         }
         let res = evaluate_recorded_with_optional_table(rec, active_table)
@@ -347,7 +367,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                     .Some(table) => table.rules.clone()
                     .None => []
                 }
-                let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: rules })
+                let .Some(meta_json) = evidence_meta_json(env, move rules, stored_skipped) else {
+                    return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+                }
                 // R3-C01: the immutable evidence id binds both the recording bytes and its
                 // judgment metadata, so different rules never overwrite the same id.
                 let id = make_bounded_id("ev", "$raw|$meta_json|")
@@ -471,6 +493,13 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     let collect_evidence = store_opt.is_some() && !read_only_store
+    let preflight_rules: Vec<ExpectationRule> = match active_table {
+        .Some(table) => table.rules.clone()
+        .None => []
+    }
+    if collect_evidence && evidence_meta_json(env, move preflight_rules, 0).is_none() {
+        return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+    }
     let live = try { run_live_campaign_with_evidence_configured(spec, cat, [old_id.clone(), new_id.clone()], num_cases, seed, collect_evidence, max_invocations, deadline_ms, MAX_CAMPAIGN_RETAINED_BYTES)? } catch {
         VerifyError { message } => return CliOutcome {
             exit_code: EXIT_INCONCLUSIVE
@@ -534,7 +563,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 .Some(t) => t.rules.clone()
                 .None => []
             }
-            let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: rules })
+            let .Some(meta_json) = evidence_meta_json(env, move rules, final_comp.counts.skipped) else {
+                return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+            }
             let witness_tag = match live.witnesses_json {
                 .Some(w) => w
                 .None => ""
@@ -643,6 +674,10 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
 
     let fmt = format_opt ?? "text"
 
+    if fixture_demo && store_root.is_none() && recorded_path.is_none() {
+        return rejected("'--fixture-demo' requires '--store <dir>' or '--recorded <path>'")
+    }
+
     if recorded_path is .Some(path) {
         if store_root.is_some() || run_id_opt.is_some() {
             return rejected("'--recorded' cannot be combined with '--store' or '--run'")
@@ -652,18 +687,28 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
             RecordingError { message } => return rejected("invalid recording: $message")
         }
         let raw = loaded.raw
+        let meta_fixture = match loaded.meta {
+            .Some(m) => m.store_env == .FixtureDemo
+            .None => false
+        }
+        if meta_fixture && !fixture_demo {
+            return rejected("fixture-demo evidence requires '--fixture-demo'")
+        }
+        // R8: sibling metadata next to an imported file is untrusted; replay never applies
+        // its active_rules as expectations and stays observation-only.
         let rep = match loaded.meta {
-            .Some(meta) => try { replay_from_raw_with_meta("replay_file", raw, meta)? } catch {
+            .Some(meta) => try { replay_from_raw_observation_with_meta("replay_file", raw, meta)? } catch {
                 RecordingError { message } => return rejected("invalid recording: $message")
             },
             .None => try { replay_from_raw("replay_file", raw)? } catch {
                 RecordingError { message } => return rejected("invalid recording: $message")
             },
         }
+        let source_tag = if rep.fixture_origin || fixture_demo { "fixture" } else { "imported" }
         let out_str = if rep.observation_only {
             let forced = force_observation_only_comparison(rep.comparison)
             if fmt == "json" {
-                render_report_json(forced, "imported", "none")
+                render_report_json(forced, source_tag, "none")
             } else {
                 // R7: recompute summaries from forced outcomes (no stale signatures/rules).
                 let forced_summaries: Vec<ReplayCaseSummary> = []
@@ -682,14 +727,13 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
                     comparison: forced
                     case_summaries: move forced_summaries
                     processes_spawned: rep.processes_spawned
-                    judgments_applied: rep.judgments_applied
+                    judgments_applied: 0
                     observation_only: true
-                    fixture_origin: false
+                    fixture_origin: rep.fixture_origin
                 }
                 render_replay_text(forced_rep)
             }
         } else {
-            let source_tag = if rep.fixture_origin { "fixture" } else { "imported" }
             if fmt == "json" {
                 render_report_json(rep.comparison, source_tag, "none")
             } else {
@@ -697,7 +741,7 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
             }
         }
         let err_str = if rep.observation_only {
-            "axiom: observation_only: no judgment metadata found for recording; observations reconstructed without active intent rules (exit forced to inconclusive)"
+            "axiom: observation_only: no trusted judgment metadata applied; observations reconstructed without active intent rules (exit forced to inconclusive)"
         } else {
             ""
         }
@@ -711,13 +755,25 @@ priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clo
     let .Some(rid) = run_id_opt else {
         return rejected("replay with '--store' requires '--run <id>'")
     }
+    // R8: check the physical fixture marker for the whole store, not just the evidence
+    // metadata; a fixture-marked store cannot be replayed in production mode.
+    let store_fixture_marked = try { decision_store_fixture_marker_present(root)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    if store_fixture_marked && !fixture_demo {
+        return rejected("fixture-demo store cannot be replayed in production mode; pass '--fixture-demo'")
+    }
     let rep = try { replay_from_store(root, rid)? } catch {
         StoreError { message, .. } => return rejected("store error: $message")
         RecordingError { message } => return rejected("invalid stored recording: $message")
     }
-    // R7: fixture-origin stored evidence cannot be replayed in production mode.
+    // R7/R8: fixture-origin stored evidence cannot be replayed in production mode, and
+    // production evidence cannot be mixed into a physically fixture-marked store.
     if rep.fixture_origin && !fixture_demo {
         return rejected("fixture-demo evidence requires '--fixture-demo'")
+    }
+    if store_fixture_marked && !rep.fixture_origin {
+        return rejected("production evidence cannot be replayed from a fixture-demo store")
     }
     let resolved_ev = try { resolve_evidence_reference(root, rid)? } catch {
         StoreError { message, .. } => return rejected("store error: $message")
@@ -854,6 +910,14 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
         expectation_rule_new(c.rule_id, c.rule_scope, c.input, c.expected)
         for c in suite.cases
     ]
+    let verify_meta_json = if read_only_store {
+        ""
+    } else {
+        let .Some(mj) = evidence_meta_json(env, move suite_rules.clone(), 0) else {
+            return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+        }
+        mj
+    }
 
     let cat_raw = try { read_text_bounded(cp, MAX_JSON_BYTES)? } catch {
         StoreError { message, .. } => return rejected("cannot read catalog file: $message")
@@ -910,7 +974,7 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
     let ev_id = if read_only_store || ver.recording_json.is_empty() {
         "none"
     } else {
-        let meta_json = serialize_recording_meta(RecordingMeta { store_env: env, active_rules: suite_rules })
+        let meta_json = verify_meta_json
         let id = make_bounded_id("ev", "${ver.recording_json}|$meta_json|")
         try {
             store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
@@ -1021,7 +1085,7 @@ priv fn handle_confirm_fixture(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         return rejected("invalid approval reference '$aref'")
     }
 
-    let raw = try { read_text_bounded(ppath, MAX_JSON_BYTES)? } catch {
+    let raw = try { read_text_bounded(ppath, MAX_RECORDING_BYTES)? } catch {
         StoreError { message, .. } => return rejected("cannot read proposal file: $message")
     }
     let prop = try { parse_proposal(raw)? } catch {
@@ -1140,8 +1204,8 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         }
     }
 
-    if fixture_demo && store_root.is_none() {
-        return rejected("'--fixture-demo' requires '--store <dir>'")
+    if fixture_demo && store_root.is_none() && recorded_path.is_none() {
+        return rejected("'--fixture-demo' requires '--store <dir>' or '--recorded <path>'")
     }
     if approval_source_opt.is_some() && store_root.is_none() {
         return rejected("'--approval-source' requires '--store <dir>'")
@@ -1191,17 +1255,32 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     }
 
     // R3-M07: resolve accepts both recording/1 and verification/1 evidence files.
-    let rec = match parse_any_evidence_recording(raw) {
+    let parsed_rec = match parse_any_evidence_recording(raw) {
         .Some(r) => r
         .None => return rejected("invalid recording")
     }
     let is_verification = parse_verification_recording(raw).is_some()
-    // R6/R7: fixture-origin STORED evidence can never be consumed in Production mode.
-    // Recorded files are read-only input and do not require the store-only flag.
+    let meta_skipped: u64 = if is_verification {
+        0
+    } else {
+        match meta_loaded {
+            .Some(meta_skip) => meta_skip.skipped
+            .None => 0
+        }
+    }
+    if parsed_rec.cases.len() + meta_skipped > MAX_REPORT_COUNT {
+        return rejected("recording planned count exceeds report/1 limit")
+    }
+    let rec = if is_verification {
+        parsed_rec
+    } else {
+        recording_with_skipped(move parsed_rec, meta_skipped)
+    }
+    // R6/R7/R8: fixture-origin metadata requires explicit fixture mode everywhere.
     let meta_is_fixture = false
     if meta_loaded is .Some(meta_check) {
         if meta_check.store_env == .FixtureDemo {
-            if store_root is .Some(_) && !fixture_demo {
+            if !fixture_demo {
                 return rejected("fixture-demo evidence requires '--fixture-demo'")
             }
             meta_is_fixture = true
@@ -1214,9 +1293,8 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     } else {
         "imported"
     }
-    // M07: with --store, load active intent rules so already-resolved cases are not
-    // offered again and existing expectation violations are reported as violations,
-    // not as new pending questions.
+    // M07/R8: only a trusted decision store supplies active intent rules; sibling
+    // recording_meta/1 active_rules are untrusted imported data (I03/I07).
     let active_table: Option<ExpectationTable> = if store_root is .Some(sdir) {
         let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
         let dlog = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
@@ -1224,19 +1302,17 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         }
         .Some(event_log_fold_active(dlog))
     } else {
-        match meta_loaded {
-            .Some(meta) => .Some(ExpectationTable { rules: meta.active_rules.clone() })
-            .None => .None
-        }
+        .None
     }
     if is_verification {
         if !verification_rules_cover(rec, active_table) {
-            return rejected("verification/1 evidence requires companion judgment metadata with active rules applicable to every case")
+            return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
         }
     }
     let judged_comp = evaluate_recorded_with_optional_table(rec, active_table)
     let violations = judged_comp.counts.violation
     let inconclusives = judged_comp.counts.inconclusive
+    let skipped = judged_comp.counts.skipped
     let inbox = build_question_inbox(judged_comp, resolve_source_tag)
 
     // Count explicit choice flags; if none given, list the neutral private view (never auto-decide!)
@@ -1254,12 +1330,13 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     }
 
     if inbox.questions.is_empty() {
-        if inconclusives > 0 {
+        if inconclusives > 0 || skipped > 0 {
             let extra = if violations > 0 { "; violation: $violations case(s) violate an active expectation" } else { "" }
+            let skipped_note = if skipped > 0 { "; $skipped case(s) were skipped" } else { "" }
             return CliOutcome {
                 exit_code: EXIT_INCONCLUSIVE
                 stdout: ""
-                stderr: "axiom: inconclusive: $inconclusives case(s) are inconclusive$extra and no open questions remain"
+                stderr: "axiom: inconclusive: $inconclusives case(s) are inconclusive$skipped_note$extra and no open questions remain"
             }
         }
         if violations > 0 {
@@ -1293,8 +1370,8 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             out.push_str(render_question_private_view(q))
         }
         let rendered = bound_report_text(out.to_str() ?? "")
-        let incidents = resolve_incidents_text(violations, inconclusives)
-        if inconclusives > 0 {
+        let incidents = resolve_incidents_text(violations, inconclusives, skipped)
+        if inconclusives > 0 || skipped > 0 {
             return CliOutcome {
                 exit_code: EXIT_INCONCLUSIVE
                 stdout: rendered
@@ -1364,9 +1441,9 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
                     return rejected("failed to write proposal file")
                 }
             }
-            let incidents = resolve_incidents_text(violations, inconclusives)
+            let incidents = resolve_incidents_text(violations, inconclusives, skipped)
             if !incidents.is_empty() {
-                let exit_code = if inconclusives > 0 { EXIT_INCONCLUSIVE } else { EXIT_VIOLATION }
+                let exit_code = if inconclusives > 0 || skipped > 0 { EXIT_INCONCLUSIVE } else { EXIT_VIOLATION }
                 return CliOutcome {
                     exit_code
                     stdout: move json
@@ -1376,14 +1453,14 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             CliOutcome { exit_code: EXIT_OK, stdout: move json, stderr: "" }
         }
         .Deferred => {
-            let incidents = resolve_incidents_text(violations, inconclusives)
-            let exit_code = if inconclusives > 0 { EXIT_INCONCLUSIVE } else if violations > 0 { EXIT_VIOLATION } else { EXIT_NEEDS_DECISION }
+            let incidents = resolve_incidents_text(violations, inconclusives, skipped)
+            let exit_code = if inconclusives > 0 || skipped > 0 { EXIT_INCONCLUSIVE } else if violations > 0 { EXIT_VIOLATION } else { EXIT_NEEDS_DECISION }
             let stderr = if incidents.is_empty() { "" } else { "axiom: incidents: $incidents" }
             CliOutcome { exit_code, stdout: "deferred\n", stderr }
         }
         .ContextRequested => {
-            let incidents = resolve_incidents_text(violations, inconclusives)
-            let exit_code = if inconclusives > 0 { EXIT_INCONCLUSIVE } else if violations > 0 { EXIT_VIOLATION } else { EXIT_NEEDS_DECISION }
+            let incidents = resolve_incidents_text(violations, inconclusives, skipped)
+            let exit_code = if inconclusives > 0 || skipped > 0 { EXIT_INCONCLUSIVE } else if violations > 0 { EXIT_VIOLATION } else { EXIT_NEEDS_DECISION }
             let stderr = if incidents.is_empty() { "" } else { "axiom: incidents: $incidents" }
             CliOutcome { exit_code, stdout: "needs_context\n", stderr }
         }

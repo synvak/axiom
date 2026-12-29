@@ -117,31 +117,37 @@ priv fn attempt_to_value(att: Attempt) -> Value {
     }
 }
 
+priv fn recorded_case_value(c: RecordedCase) -> Value {
+    let ser_vals: Vec<Value> = []
+    for ser in c.series {
+        let att_vals: Vec<Value> = [attempt_to_value(a) for a in ser.attempts]
+        ser_vals.push(Value.Object([
+            ObjectEntry { key: "subject", value: Value.Str(ser.subject.clone()) }
+            ObjectEntry { key: "attempts", value: Value.Array(move att_vals) }
+        ]))
+    }
+    Value.Object([
+        ObjectEntry { key: "id", value: Value.Str(c.id.clone()) }
+        ObjectEntry { key: "input", value: c.input.clone() }
+        ObjectEntry { key: "series", value: Value.Array(move ser_vals) }
+    ])
+}
+
+priv fn recorded_case_json_len(c: RecordedCase) -> u64 {
+    canonical_json(recorded_case_value(c)).len() + 1
+}
+
+// recording/1 is the closed contract from contratos/recording.schema.json; partial
+// campaign coverage (`skipped`) lives in the companion recording_meta/1 record.
 pub fn serialize_recording_json(
     scope: str,
     domain: str,
     policy: str,
     subjects: [str],
     cases: [RecordedCase],
-    skipped: u64,
 ) -> str {
     let subj_vals: Vec<Value> = [Value.Str(s.clone()) for s in subjects]
-    let case_vals: Vec<Value> = []
-    for c in cases {
-        let ser_vals: Vec<Value> = []
-        for ser in c.series {
-            let att_vals: Vec<Value> = [attempt_to_value(a) for a in ser.attempts]
-            ser_vals.push(Value.Object([
-                ObjectEntry { key: "subject", value: Value.Str(ser.subject.clone()) }
-                ObjectEntry { key: "attempts", value: Value.Array(move att_vals) }
-            ]))
-        }
-        case_vals.push(Value.Object([
-            ObjectEntry { key: "id", value: Value.Str(c.id.clone()) }
-            ObjectEntry { key: "input", value: c.input.clone() }
-            ObjectEntry { key: "series", value: Value.Array(move ser_vals) }
-        ]))
-    }
+    let case_vals: Vec<Value> = [recorded_case_value(c) for c in cases]
     let root_entries: Vec<ObjectEntry> = [
         ObjectEntry { key: "format", value: Value.Str(PROFILE_RECORDING) }
         ObjectEntry { key: "scope", value: Value.Str(scope.clone()) }
@@ -150,9 +156,6 @@ pub fn serialize_recording_json(
         ObjectEntry { key: "subjects", value: Value.Array(move subj_vals) }
         ObjectEntry { key: "cases", value: Value.Array(move case_vals) }
     ]
-    if skipped > 0 {
-        root_entries.push(ObjectEntry { key: "skipped", value: Value.Int(skipped.to_i64()) })
-    }
     canonical_json(Value.Object(move root_entries))
 }
 
@@ -207,9 +210,9 @@ priv fn serialize_witnesses_json(witnesses: [ReducedWitness], secondary_attempts
         ObjectEntry { key: "witnesses", value: Value.Array(move items) }
     ])
     let json = canonical_json(root)
-    if json.len() > MAX_JSON_BYTES {
-        // R3-M03: never drop witnesses silently; fail the campaign evidence step.
-        fail VerifyError { message: "reduction witnesses exceed strict byte limit" }
+    if json.len() > MAX_RECORDING_BYTES {
+        // R3-M03/R8: never drop witnesses silently; fail the campaign evidence step.
+        fail VerifyError { message: "reduction witnesses exceed 16 MiB byte limit" }
     }
     .Some(move json)
 }
@@ -329,6 +332,12 @@ priv fn run_live_campaign_with_evidence_full(
     let retained_bytes: u64 = 0
     let witness_error: Option<str> = .None
     let skipped: u64 = 0
+    // R8: 16 MiB recording/evidence document cap is tracked before executing a case so
+    // the report and completed observations are never discarded after the campaign.
+    let evidence_bytes: u64 = 1024
+    let max_case_evidence_bytes: u64 = 256u64 + MAX_JSON_BYTES
+        + subject_ids.len() * 3u64 * (MAX_JSON_BYTES + 64u64)
+        + subject_ids.len() * 64u64 + 256u64
 
     for idx in 0..num_cases {
         if std.perf.now_ns() >= deadline_ns {
@@ -349,15 +358,19 @@ priv fn run_live_campaign_with_evidence_full(
             skipped = num_cases - idx
             break
         }
-        retained_bytes += input_bytes
+        if collect_evidence && evidence_bytes + max_case_evidence_bytes > MAX_RECORDING_BYTES {
+            skipped = num_cases - idx
+            break
+        }
         let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns)
         let outcome = obs.outcome
         let rec_case = obs.recorded
         let case_extra = retained_outcome_bytes(outcome)
         let recorded_extra = if collect_evidence { retained_recorded_bytes(rec_case) } else { 0 }
-        let over_after_case = retained_bytes + case_extra + recorded_extra > retained_budget
-        if !over_after_case {
-            retained_bytes += case_extra + recorded_extra
+        let over_after_case = retained_bytes + input_bytes + case_extra + recorded_extra > retained_budget
+        retained_bytes += input_bytes + case_extra + recorded_extra
+        if collect_evidence {
+            evidence_bytes += recorded_case_json_len(rec_case)
         }
 
         // A02/A03/A04: the reduction is purely diagnostic. The primary case keeps its
@@ -395,22 +408,21 @@ priv fn run_live_campaign_with_evidence_full(
                 }
             }
         }
-        if over_after_case {
-            // Do not retain a case that would exceed the retained-value budget; count it
-            // and every remaining planned case as skipped (inconclusive), never as a
-            // silent complete campaign even when it happens on the last case.
-            skipped = num_cases - idx
-            break
-        }
         if collect_evidence {
             recorded_cases.push(move rec_case)
         }
         outcomes.push(move outcome)
+        if over_after_case {
+            // The executed case remains in the report/evidence; only cases that will
+            // never start are counted as skipped (never relabel an executed case).
+            skipped = if idx + 1 < num_cases { num_cases - idx - 1 } else { 0 }
+            break
+        }
     }
 
     let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, skipped)
     let recording_json: Option<str> = if collect_evidence && !recorded_cases.is_empty() {
-        .Some(serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases, skipped))
+        .Some(serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases))
     } else {
         .None
     }

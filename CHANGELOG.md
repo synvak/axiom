@@ -4,6 +4,14 @@ All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
 ## [0.2.0] - 2026-12-29
+### Fixed (Round 8 self blind reviews)
+- **Untrusted imported metadata (I03/I07):** sibling `recording_meta/1` next to `--recorded` evidence is untrusted data; its `active_rules` never grant expectation authority in `compare`/`replay`/`resolve`. Imported replay stays observation-only (forced inconclusive), and `verification/1` requires active rules from a trusted decision store.
+- **Closed recording contract:** `recording/1` no longer carries `skipped` (matches `contratos/recording.schema.json`); partial coverage lives in companion `recording_meta/1` and is preserved through store/replay. Limits are enforced per embedded value (`MAX_JSON_BYTES`), not per whole case, while the 16 MiB document envelope remains.
+- **Store hardening:** existing managed store directories must be real 0700 directories (symlinks rejected), existing lock descriptors must be private 0600 regular files, and concurrent directory creation re-checks the winner. In-memory `MemFs` layers without POSIX mode bits remain supported.
+- **Evidence/document caps and campaign accounting:** witness/evidence/meta/proposal/approval artifacts share the 16 MiB cap; live compare/verify stop before exceeding the evidence doc cap and retain executed cases even when a retained budget overrun happens (only never-started cases are skipped).
+- **Replay fixture isolation:** `replay --store` checks the physical fixture store marker and rejects production evidence in a fixture-marked store even with `--fixture-demo`; imported `--recorded` fixture metadata requires `--fixture-demo` in resolve as well.
+- **Scale/limits:** decision-log load and active-rule fold are linear (`EventLogLoadState`, ordered map); verify suite sorting is `O(n log n)`; pre-publish decision-log validation uses the strict parser; report/1 planned-count cap (3,000,000) is enforced on recordings/meta.
+- **Regression tests:** added r8 tests for recording closed schema/value limits, store permission/symlink/lock checks, max-size input LF framing, executed-over-budget retention in compare/verify, fixture-store production-evidence rejection, and untrusted sibling metadata handling.
 ### Fixed (Round 2 adversarial review: A01-A08, M01-M10, B01-B03)
 - **A01:** `replay --store` now applies the stored active intent rules (companion `recording_meta/1` record), never turning a violation into a false green; observation-only replay is declared explicitly and corrupt metadata fails closed.
 - **A02/A03/A04:** reduction witnesses are secondary evidence stored apart (`reduction_witnesses/1` in `ev_*.witness.json`) and captured from the accepted evaluation; primary cases keep original input, identity, counts and recording, so `compare` and `replay` counts match.
@@ -19,7 +27,7 @@ Until `1.0.0`, version numbers represent internal verified milestones; external 
 - **B01/B02/B03:** UTF-8 safe diagnostic truncation, single `AXIOM replay` header, and `--version` lists proposal/decision/suite profiles.
 
 ### Fixed (Round 7 self blind reviews)
-- **Partial evidence:** `recording/1` and `verification/1` carry `skipped`; replay/resolve preserve planned/skipped/exit counts; over-budget cases are not retained and count as skipped; verify never emits empty evidence.
+- **Partial evidence:** `verification/1` carries `skipped` (later R8 moves recording coverage to `recording_meta/1`, keeping `recording/1` closed); replay/resolve preserve planned/skipped/exit counts; over-budget cases are not retained and count as skipped; verify never emits empty evidence.
 - **Limits and envelopes:** recording/evidence/decision-log documents up to 16 MiB, with 1 MiB and depth 32 enforced per embedded strict-int value; envelope framing depth is allowed without rejecting valid values; decision event validation enforces value limits.
 - **Fixture isolation:** fixture-origin recorded metadata requires `--fixture-demo` (no production laundering); `replay --store` supports `--fixture-demo` and rejects fixture evidence in production; `resolve --recorded` works with fixture metadata; evidence fixture marker is written only after a valid bundle and upgrades to the decision marker.
 - **Catalog/IO bounds:** catalog capped at 256 subjects; only selected subjects are pinned, with deadline checks; binary identity is hashed once per attempt.

@@ -111,7 +111,7 @@ priv fn load_recorded_evidence_file(path: str) -> LoadedRecordedEvidence needs {
     let meta_opt: Option<RecordingMeta> = .None
     match find_sibling_meta_path(path)? {
         .Some(mp) => {
-            let meta_raw = try { read_text_bounded(mp, MAX_JSON_BYTES)? } catch {
+            let meta_raw = try { read_text_bounded(mp, MAX_RECORDING_BYTES)? } catch {
                 StoreError { kind, message } => fail store_err(kind, "judgment metadata: $message")
             }
             let .Some(meta) = parse_recording_meta(meta_raw) else {
@@ -121,12 +121,21 @@ priv fn load_recorded_evidence_file(path: str) -> LoadedRecordedEvidence needs {
         }
         .None => {}
     }
+    let meta_skipped: u64 = match meta_opt {
+        .Some(m) => m.skipped
+        .None => 0
+    }
     match try parse_recording(raw) {
-        .Ok(r) => LoadedRecordedEvidence {
-            raw: raw.clone()
-            rec: move r
-            meta: move meta_opt
-            is_verification: false
+        .Ok(r) => {
+            if r.cases.len() + meta_skipped > MAX_REPORT_COUNT {
+                fail rec_err("recording planned count exceeds report/1 limit")
+            }
+            LoadedRecordedEvidence {
+                raw: raw.clone()
+                rec: recording_with_skipped(move r, meta_skipped)
+                meta: move meta_opt
+                is_verification: false
+            }
         }
         .Err(RecordingError { message }) => {
             match parse_verification_recording(raw) {
@@ -180,11 +189,16 @@ priv fn all_recording_cases_have_rules(rec: Recording, table: ExpectationTable) 
 }
 
 // Observation-only replay: reconstructs the raw classification from the recorded attempts.
-priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { RecordingError } {
+priv fn replay_from_raw_common(
+    run_id: str,
+    raw_json: str,
+    skipped_override: Option<u64>,
+    fixture_origin: bool,
+) -> ReplayResult fails { RecordingError } {
     if !is_valid_id(run_id) {
         fail rec_err("invalid run_id '$run_id'")
     }
-    let rec = try { parse_recording(raw_json)? } catch {
+    let parsed = try { parse_recording(raw_json)? } catch {
         RecordingError { message } => {
             match parse_verification_recording(raw_json) {
                 .Some(r) => r
@@ -192,6 +206,14 @@ priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { Reco
             }
         }
     }
+    let skipped: u64 = match skipped_override {
+        .Some(s) => s
+        .None => parsed.skipped
+    }
+    if parsed.cases.len() + skipped > MAX_REPORT_COUNT {
+        fail rec_err("recording planned count exceeds report/1 limit")
+    }
+    let rec = recording_with_skipped(move parsed, skipped)
     let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
     // A01/M09: finalize (contradictions included) BEFORE building summaries/details
     let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, rec.skipped)
@@ -213,8 +235,27 @@ priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { Reco
         processes_spawned: 0
         judgments_applied: 0
         observation_only: true
-        fixture_origin: false
+        fixture_origin
     }
+}
+
+priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { RecordingError } {
+    replay_from_raw_common(run_id, raw_json, .None, false)?
+}
+
+// R8: a sibling recording_meta/1 next to an imported --recorded file is untrusted
+// metadata: it may carry coverage/fixture markers but its active_rules NEVER grant
+// expectation authority (I03/I07). Replay stays observation-only.
+priv fn replay_from_raw_observation_with_meta(
+    run_id: str,
+    raw_json: str,
+    meta: RecordingMeta,
+) -> ReplayResult fails { RecordingError } {
+    if parse_verification_recording(raw_json).is_some() {
+        fail rec_err("verification/1 evidence requires trusted decision-store rules")
+    }
+    let fixture = meta.store_env == .FixtureDemo
+    replay_from_raw_common(run_id, raw_json, .Some(meta.skipped), fixture)?
 }
 
 // Intent-aware replay: applies the active rules captured with the stored recording over
@@ -224,12 +265,21 @@ priv fn replay_from_raw_with_table_env(
     raw_json: str,
     table: ExpectationTable,
     fixture_origin: bool,
+    skipped_override: Option<u64>,
 ) -> ReplayResult fails { RecordingError } {
     if !is_valid_id(run_id) {
         fail rec_err("invalid run_id '$run_id'")
     }
-    let .Some(rec) = parse_any_evidence_recording(raw_json) else {
+    let .Some(rec_parsed) = parse_any_evidence_recording(raw_json) else {
         fail rec_err("invalid recording")
+    }
+    let effective_skipped: u64 = match skipped_override {
+        .Some(s) => s
+        .None => rec_parsed.skipped
+    }
+    let rec = recording_with_skipped(move rec_parsed, effective_skipped)
+    if rec.cases.len() + rec.skipped > MAX_REPORT_COUNT {
+        fail rec_err("recording planned count exceeds report/1 limit")
     }
     let base = evaluate_recording(rec)
     let judged = judge_evaluated_comparison(base, rec.cases, table)
@@ -256,7 +306,7 @@ priv fn replay_from_raw_with_table(
     raw_json: str,
     table: ExpectationTable,
 ) -> ReplayResult fails { RecordingError } {
-    replay_from_raw_with_table_env(run_id, raw_json, table, false)?
+    replay_from_raw_with_table_env(run_id, raw_json, table, false, .None)?
 }
 
 priv fn replay_from_raw_with_meta(
@@ -268,6 +318,7 @@ priv fn replay_from_raw_with_meta(
         .FixtureDemo => true
         .Production => false
     }
+    let meta_skipped = meta.skipped
     let table = ExpectationTable { rules: meta.active_rules.clone() }
     if recording_is_verification_raw(raw_json) {
         let .Some(ver_rec) = parse_any_evidence_recording(raw_json) else {
@@ -277,7 +328,12 @@ priv fn replay_from_raw_with_meta(
             fail rec_err("verification evidence has no applicable judgment rules")
         }
     }
-    replay_from_raw_with_table_env(run_id, raw_json, table, fixture_origin)?
+    let skipped_override: Option<u64> = if recording_is_verification_raw(raw_json) {
+        .None
+    } else {
+        .Some(meta_skipped)
+    }
+    replay_from_raw_with_table_env(run_id, raw_json, table, fixture_origin, skipped_override)?
 }
 
 // R3-C01: shared strict loader for any stored evidence item. The primary bytes must pass

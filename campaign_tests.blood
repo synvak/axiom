@@ -265,7 +265,8 @@ test "r3_compare_live_validates_store_before_spawning_subjects" {
 
 test "r3_witness_overflow_fails_evidence_step_instead_of_silent_drop" {
     let big: str = "x"
-    for _ in 0..21 {
+    // R8: witness/evidence documents share the 16 MiB cap (MAX_RECORDING_BYTES).
+    for _ in 0..24 {
         big = "${big}${big}"
     }
     let rec_case = RecordedCase {
@@ -405,4 +406,34 @@ test "r7_catalog_subject_count_is_capped" {
         RecordingError { .. } => true
     }
     assert rejected
+}
+
+test "r8_compare_executed_over_budget_case_is_retained_not_relabelled_skipped" {
+    provide { std.sys.Host } {
+        let spec = parse_domain_spec(std.sys.Fs.read_text("tests/fixtures/input.json")?)?
+        let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}")?
+        let .Some(inp0) = generate_case_value_bounded(spec, 42, 0) else {
+            assert false
+            return ()
+        }
+        let budget = retained_value_bytes(inp0)
+        let far_deadline = std.perf.now_ns() + 120000u64 * 1000000u64
+        let live = run_live_campaign_with_evidence_full(
+            spec, cat, ["old_inv", "new_inv"], 2, 42, true, far_deadline,
+            DEFAULT_MAX_INVOCATIONS, budget,
+        )?
+        assert live.comparison.counts.planned == 2
+        assert live.comparison.counts.skipped == 1
+        assert live.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert live.comparison.cases.len() == 1
+        assert live.comparison.cases[0].case_id == "case_0"
+        assert live.comparison.cases[0].category != .Skipped
+        let .Some(rec_json) = live.recording_json else {
+            assert false
+            return ()
+        }
+        let rec = parse_recording(rec_json)?
+        assert rec.cases.len() == 1
+        assert rec.cases[0].id == "case_0"
+    }
 }

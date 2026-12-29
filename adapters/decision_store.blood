@@ -45,6 +45,15 @@ priv fn decision_initialized_path(root: str) -> str {
     std.path.join(dir, ".initialized")
 }
 
+// R8: read-only physical fixture marker check for replay --store (which does not load
+// the decision log). Returns true when the store is physically marked as fixture-demo.
+pub fn decision_store_fixture_marker_present(root: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let marker_path = decision_fixture_marker_path(root)
+    try { std.sys.Fs.exists(marker_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check fixture store marker")
+    }
+}
+
 priv fn decision_event_to_value(ev: DecisionEvent) -> Value {
     let origin_str = match ev.origin {
         .Fixture => "fixture"
@@ -192,7 +201,7 @@ priv fn decision_store_load_inner(
     if events.len() == 0 && lock_present_empty_check {
         fail store_err(.Corrupted, "decision log is empty while store lock exists")
     }
-    let log = event_log_new()
+    let load_state = event_log_load_state_new()
     for ev in events {
         // C01: In Production, EVERY event MUST be independently authorized by ApprovalSource!
         // Self-declared "origin": "reviewed" in JSON NEVER grants authority on its own.
@@ -219,8 +228,9 @@ priv fn decision_store_load_inner(
                 }
             }
         }
+        // R8: O(n) incremental validation/fold instead of re-folding the whole prefix.
         let changed = try {
-            event_log_append_status(mut log, ev, env)?
+            event_log_load_state_append(mut load_state, ev, env)?
         } catch {
             EventLogError { message, .. } => fail store_err(.Corrupted, "event log integrity violation: $message")
         }
@@ -229,6 +239,7 @@ priv fn decision_store_load_inner(
             fail store_err(.Corrupted, "duplicate event_id found in stored decision log")
         }
     }
+    let log = load_state.log
 
     // R3-A02/R6: a previous generation must be a prefix of the current generation, or
     // identical to it. Equality is a valid interrupted-backup state: the backup was
@@ -357,6 +368,10 @@ priv fn decision_store_append_authorized(
     let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreate, 384u32)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open decision store lock")
     }
+    if !lock_fd_is_private(lock_fd) {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "existing decision store lock is not a private 0600 regular file")
+    }
     let locked = try {
         std.sys.Fs.lock(lock_fd, .Exclusive)?
         true
@@ -425,11 +440,13 @@ priv fn decision_store_append_authorized(
         let _ = unlock_and_close_fd(move lock_fd)
         fail store_err(.Corrupted, "aggregate decision log exceeds 16 MiB limit; previous generation preserved")
     }
+    // R8: validate with the exact same loader parser before publishing, so a confirmed
+    // event can never leave the store unreadable on the next load.
     let parse_ok = try {
-        let _ = parse_strict_json_envelope(payload, MAX_RECORDING_BYTES)?
-        true
+        let parsed = parse_decision_log_events(payload)?
+        parsed.len() == log.events.len()
     } catch {
-        ParseError { .. } => false
+        StoreError { .. } => false
     }
     if !parse_ok {
         let _ = unlock_and_close_fd(move lock_fd)

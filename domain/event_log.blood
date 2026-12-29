@@ -44,6 +44,84 @@ pub struct EventLog {
     pub events: Vec<DecisionEvent>
 }
 
+pub struct EventLogLoadState {
+    pub log: EventLog
+    pub seen_ids: Map<str, str>
+    pub active_rule_ids: Map<str, str>
+}
+
+priv fn case_identity_map_key(rs: RuleScope, input: Value) -> str {
+    "${rs.scope}|${rs.domain}|${rs.policy}|${canonical_json(input)}"
+}
+
+priv fn event_log_load_state_new() -> EventLogLoadState {
+    EventLogLoadState {
+        log: event_log_new()
+        seen_ids: Map.new()
+        active_rule_ids: Map.new()
+    }
+}
+
+// R8: O(1)-amortized incremental append used by the loader so a valid 16 MiB log
+// with tens of thousands of events loads in a single pass instead of O(n^2).
+priv fn event_log_load_state_append(
+    mut st: EventLogLoadState,
+    ev: DecisionEvent,
+    env: StoreEnvironment,
+) -> bool fails { EventLogError } {
+    validate_decision_event(ev)?
+    if ev.origin == .Fixture && env == .Production {
+        fail ev_err(.FixtureNotAllowedInProduction, "fixture decision event cannot be appended to production log")
+    }
+    let rendered = render_decision_event_json(ev)
+    match st.seen_ids.get_cloned_str(ev.event_id) {
+        .Some(prev) => {
+            if prev == rendered {
+                return false
+            }
+            let eid = ev.event_id
+            fail ev_err(.IdConflict, "event_id '$eid' already exists with different body")
+        }
+        .None => {}
+    }
+    let n = st.log.events.len()
+    let current_head = if n == 0 { "genesis" } else { st.log.events[n - 1].event_id.clone() }
+    if ev.base_head != current_head {
+        fail ev_err(.StaleBaseHead, "event base_head does not match current log head '$current_head'")
+    }
+    let key = case_identity_map_key(ev.rule_scope, ev.input)
+    let current_rule = st.active_rule_ids.get_cloned_str(key)
+    match ev.action {
+        .Confirm => {
+            if current_rule.is_some() {
+                fail ev_err(.Bifurcation, "active rule already exists for this case identity; use supersede")
+            }
+            st.active_rule_ids.put(key, ev.event_id.clone())
+        }
+        .Supersede => {
+            let .Some(cur) = current_rule else {
+                fail ev_err(.PredecessorMismatch, "cannot supersede: no active rule for this case identity")
+            }
+            if ev.previous != .Some(cur) {
+                fail ev_err(.PredecessorMismatch, "supersede previous does not match active rule head")
+            }
+            st.active_rule_ids.put(key, ev.event_id.clone())
+        }
+        .Revoke => {
+            let .Some(cur) = current_rule else {
+                fail ev_err(.PredecessorMismatch, "cannot revoke: no active rule for this case identity")
+            }
+            if ev.previous != .Some(cur) {
+                fail ev_err(.PredecessorMismatch, "revoke previous does not match active rule head")
+            }
+            let _ = st.active_rule_ids.remove(key)
+        }
+    }
+    st.seen_ids.put(ev.event_id.clone(), rendered)
+    st.log.events.push(ev.clone())
+    true
+}
+
 priv fn ev_err(kind: EventLogErrorKind, message: str) -> EventLogError {
     EventLogError { kind, message: message.clone() }
 }
@@ -108,39 +186,31 @@ priv fn validate_decision_event(ev: DecisionEvent) fails { EventLogError } {
 }
 
 priv fn event_log_fold_active(log: EventLog) -> ExpectationTable {
-    let rules: Vec<ExpectationRule> = []
+    // R8: one ordered pass keyed by case identity (same surviving order as the old
+    // list scan: supersede removes and re-appends at the end).
+    let active: std.OrderedMap<str, ExpectationRule> = std.OrderedMap.new()
     for ev in log.events {
-        let cid = compute_case_identity(ev.rule_scope, ev.input)
+        let key = case_identity_map_key(ev.rule_scope, ev.input)
         match ev.action {
             .Confirm => {
                 if ev.expected is .Some(exp) {
-                    rules.push(expectation_rule_new(ev.event_id, ev.rule_scope, ev.input, exp))
+                    let rule = expectation_rule_new(ev.event_id, ev.rule_scope, ev.input, exp)
+                    active.insert(key, rule)
                 }
             }
             .Supersede => {
                 if ev.expected is .Some(exp) {
-                    let next_rules: Vec<ExpectationRule> = []
-                    for r in rules {
-                        if !case_identity_matches(r.identity, cid) {
-                            next_rules.push(r.clone())
-                        }
-                    }
-                    next_rules.push(expectation_rule_new(ev.event_id, ev.rule_scope, ev.input, exp))
-                    rules = move next_rules
+                    let rule = expectation_rule_new(ev.event_id, ev.rule_scope, ev.input, exp)
+                    let _ = active.remove(key)
+                    active.insert(key, rule)
                 }
             }
             .Revoke => {
-                let next_rules: Vec<ExpectationRule> = []
-                for r in rules {
-                    if !case_identity_matches(r.identity, cid) {
-                        next_rules.push(r.clone())
-                    }
-                }
-                rules = move next_rules
+                let _ = active.remove(key)
             }
         }
     }
-    ExpectationTable { rules: move rules }
+    ExpectationTable { rules: active.values() }
 }
 
 priv fn event_log_append_status(mut log: EventLog, ev: DecisionEvent, env: StoreEnvironment) -> bool fails { EventLogError } {
@@ -236,7 +306,7 @@ priv fn render_decision_event_json(ev: DecisionEvent) -> str {
 }
 
 priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError } {
-    let root = try { parse_strict_json_envelope(raw, MAX_JSON_BYTES)? } catch {
+    let root = try { parse_strict_json_envelope(raw, MAX_RECORDING_BYTES)? } catch {
         ParseError { message, .. } => fail rec_err("invalid decision JSON: $message")
     }
     match root {
@@ -260,8 +330,8 @@ priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError }
             let .Some(input) = obj_field(entries, "input") else {
                 fail rec_err("decision missing 'input'")
             }
-            if !value_depth_ok(input) {
-                fail rec_err("decision input exceeds strict nesting depth 32")
+            if !value_depth_ok(input) || canonical_json(input).len() > MAX_JSON_BYTES {
+                fail rec_err("decision input exceeds strict-int-v1 limits")
             }
             let approval_ref = expect_id_field(entries, "approval_ref")?
             let origin_str = expect_str_field(entries, "origin")?
@@ -283,8 +353,8 @@ priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError }
                 let .Some(exp) = obj_field(entries, "expected") else {
                     fail rec_err("confirm decision missing 'expected'")
                 }
-                if !value_depth_ok(exp) {
-                    fail rec_err("decision expected exceeds strict nesting depth 32")
+                if !value_depth_ok(exp) || canonical_json(exp).len() > MAX_JSON_BYTES {
+                    fail rec_err("decision expected exceeds strict-int-v1 limits")
                 }
                 return DecisionEvent {
                     event_id: move event_id
@@ -310,8 +380,8 @@ priv fn parse_decision_event(raw: str) -> DecisionEvent fails { RecordingError }
                 let .Some(exp) = obj_field(entries, "expected") else {
                     fail rec_err("supersede decision missing 'expected'")
                 }
-                if !value_depth_ok(exp) {
-                    fail rec_err("decision expected exceeds strict nesting depth 32")
+                if !value_depth_ok(exp) || canonical_json(exp).len() > MAX_JSON_BYTES {
+                    fail rec_err("decision expected exceeds strict-int-v1 limits")
                 }
                 return DecisionEvent {
                     event_id: move event_id

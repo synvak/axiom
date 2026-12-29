@@ -293,3 +293,57 @@ test "r6_verify_partial_deadline_and_retained_budget_preserve_completed_and_skip
         assert all_skipped.recording_json.is_empty()
     }
 }
+
+test "r8_verify_executed_over_budget_case_is_retained_not_relabelled_skipped" {
+    provide { std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }]
+        }
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let inp2 = parse_strict_json("{\"initial_stock\":11,\"events\":[]}")?
+        let exp1 = parse_strict_json("{\"stock\":10}")?
+        let exp2 = parse_strict_json("{\"stock\":11}")?
+        let suite = RegressionSuite {
+            scope: "inventario"
+            domain: "orders-1"
+            policy: PROFILE_VALUE
+            cases: [
+                RegressionCase { rule_id: "r1", rule_scope: rs.clone(), input: inp1.clone(), expected: exp1.clone() }
+                RegressionCase { rule_id: "r2", rule_scope: rs.clone(), input: inp2.clone(), expected: exp2.clone() }
+            ]
+        }
+        let rc1 = RecordedCase {
+            id: "r1"
+            input: inp1.clone()
+            series: [SubjectSeries {
+                subject: "inv_dedup"
+                attempts: [
+                    Attempt.Val(exp1.clone())
+                    Attempt.Val(exp1.clone())
+                    Attempt.Val(exp1)
+                ]
+            }]
+        }
+        // Budget admits case 1's input, but case 1's recorded bytes push it over after
+        // execution: the executed case stays in report/evidence and only case 2 is skipped.
+        let retained = retained_value_bytes(inp1) + retained_recorded_bytes(rc1) - 1
+        assert retained >= retained_value_bytes(inp1)
+        let partial = verify_subject_live_recorded_configured(
+            suite, cat, "inv_dedup", rs, DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, retained,
+        )?
+        assert partial.comparison.counts.planned == 2
+        assert partial.comparison.counts.ok == 1
+        assert partial.comparison.counts.skipped == 1
+        assert partial.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert partial.details.len() == 1
+        assert !partial.recording_json.is_empty()
+        let parsed = parse_verification_recording(partial.recording_json)
+        assert parsed.is_some()
+        if parsed is .Some(pr) {
+            assert pr.cases.len() == 1
+            assert pr.cases[0].id == "r1"
+            assert pr.skipped == 1
+        }
+    }
+}

@@ -115,3 +115,51 @@ test "r7_recording_envelope_accepts_depth32_value_and_rejects_depth33" {
     }
     assert rejected
 }
+
+test "r8_recording_closed_schema_and_value_level_limits" {
+    // recording/1 is the closed contract from contratos/recording.schema.json:
+    // `skipped` lives in companion recording_meta/1, never in the recording itself.
+    let with_skipped = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"skipped\":1,\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+    let skipped_rejected = try { let _ = parse_recording(with_skipped)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert skipped_rejected
+
+    // R8: the 1 MiB limit is per input/attempt value, not per whole case.
+    // Six ~655 KiB attempt values make a case > 1 MiB, but each value is valid.
+    let blob = "x"
+    for _ in 0..15 {
+        blob = "${blob}${blob}"
+    }
+    let arr20 = "["
+    for i in 0..20 {
+        if i > 0 {
+            arr20 = "${arr20},"
+        }
+        arr20 = "${arr20}\"${blob}\""
+    }
+    arr20 = "${arr20}]"
+    let attempts = "{\"kind\":\"value\",\"value\":${arr20}},{\"kind\":\"value\",\"value\":${arr20}},{\"kind\":\"value\",\"value\":${arr20}}"
+    let series = "[{\"subject\":\"a\",\"attempts\":[${attempts}]},{\"subject\":\"b\",\"attempts\":[${attempts}]}]"
+    let ok_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":${series}}]}"
+    assert ok_raw.len() > MAX_JSON_BYTES
+    let ok_rec = parse_recording(ok_raw)?
+    assert ok_rec.cases.len() == 1
+
+    // A single embedded value above 1 MiB is still rejected.
+    let arr33 = "["
+    for i in 0..33 {
+        if i > 0 {
+            arr33 = "${arr33},"
+        }
+        arr33 = "${arr33}\"${blob}\""
+    }
+    arr33 = "${arr33}]"
+    let bad_attempt = "{\"kind\":\"value\",\"value\":${arr33}}"
+    let bad_series = "[{\"subject\":\"a\",\"attempts\":[${bad_attempt},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]"
+    let bad_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":${bad_series}}]}"
+    let value_rejected = try { let _ = parse_recording(bad_raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert value_rejected
+}

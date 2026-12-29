@@ -36,17 +36,15 @@ priv fn project_regression_suite(log: EventLog, target_scope: RuleScope) -> Regr
     for r in active.rules {
         if r.identity.rule_scope == target_scope {
             matched.push(r.clone())
-            let j = matched.len() - 1
-            while j > 0
-                && (matched[j].rule_id < matched[j - 1].rule_id
-                    || (matched[j].rule_id == matched[j - 1].rule_id
-                        && matched[j].identity.input_canonical < matched[j - 1].identity.input_canonical))
-            {
-                let tmp = matched[j - 1].clone()
-                matched[j - 1] = matched[j].clone()
-                matched[j] = move tmp
-                j -= 1
-            }
+        }
+    }
+    // R8: deterministic O(n log n) ordering instead of insertion-sort O(n^2).
+    matched.sort_by { a, b =>
+        let by_id = compare_str_bytes(a.rule_id, b.rule_id)
+        if by_id != .Equal {
+            by_id
+        } else {
+            compare_str_bytes(a.identity.input_canonical, b.identity.input_canonical)
         }
     }
 
@@ -115,6 +113,21 @@ priv fn verify_subject_live_recorded(
     )?
 }
 
+priv fn verification_case_json_len(c: RecordedCase) -> u64 {
+    let att_vals: Vec<Value> = []
+    if c.series.len() == 1 {
+        for a in c.series[0].attempts {
+            att_vals.push(attempt_to_value(a))
+        }
+    }
+    let case_val = Value.Object([
+        ObjectEntry { key: "id", value: Value.Str(c.id.clone()) }
+        ObjectEntry { key: "input", value: c.input.clone() }
+        ObjectEntry { key: "attempts", value: Value.Array(move att_vals) }
+    ])
+    canonical_json(case_val).len() + 1
+}
+
 priv fn verify_subject_live_recorded_configured(
     suite: RegressionSuite,
     cat: TrustedCatalog,
@@ -151,6 +164,10 @@ priv fn verify_subject_live_recorded_configured(
     let retained_bytes: u64 = 0
     let recorded_cases: Vec<RecordedCase> = []
     let skipped: u64 = 0
+    // R8: track the 16 MiB verification document cap before executing a case so an
+    // over-cap campaign never loses the report/results it already computed.
+    let evidence_bytes: u64 = 512
+    let max_case_evidence_bytes: u64 = 256u64 + MAX_JSON_BYTES * 4u64 + 256u64
 
     for idx in 0..suite.cases.len() {
         let c = suite.cases[idx]
@@ -166,7 +183,10 @@ priv fn verify_subject_live_recorded_configured(
             skipped = suite.cases.len() - idx
             break
         }
-        retained_bytes += input_bytes
+        if evidence_bytes + max_case_evidence_bytes > MAX_RECORDING_BYTES {
+            skipped = suite.cases.len() - idx
+            break
+        }
         let attempts: Vec<Attempt> = []
         for _ in 0..3 {
             attempts.push(observe_subject_process_until(pinned_cat, subject_id, c.input, mut budget, deadline_ns))
@@ -177,13 +197,17 @@ priv fn verify_subject_live_recorded_configured(
             series: [SubjectSeries { subject: subject_id.clone(), attempts: move attempts }]
         }
         let rec_bytes = retained_recorded_bytes(rc)
-        let over_after_case = retained_bytes + rec_bytes > retained_budget
+        let case_evidence = verification_case_json_len(rc)
+        let over_after_case = retained_bytes + input_bytes + rec_bytes > retained_budget
+        retained_bytes += input_bytes + rec_bytes
+        evidence_bytes += case_evidence
+        recorded_cases.push(move rc)
         if over_after_case {
-            skipped = suite.cases.len() - idx
+            // The executed case stays in the report/evidence (never relabelled skipped);
+            // only the cases that will never start are counted as skipped.
+            skipped = suite.cases.len() - idx - 1
             break
         }
-        retained_bytes += rec_bytes
-        recorded_cases.push(move rc)
     }
 
     // R4-L3/R5: serialize before moving the cases into the recording (removes the full-copy
@@ -314,7 +338,16 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
     }
     let skipped: u64 = match obj_field(entries, "skipped") {
         .None => 0
-        .Some(.Int(n)) if n >= 0 => n.to_u64()
+        .Some(.Int(n)) => {
+            if n < 0 {
+                return .None
+            }
+            let u = n.to_u64()
+            if u > MAX_REPORT_COUNT {
+                return .None
+            }
+            u
+        }
         _ => return .None
     }
     let .Some(.Array(case_items)) = obj_field(entries, "cases") else {
@@ -323,12 +356,12 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
     if case_items.len() == 0 || case_items.len() > 100000 {
         return .None
     }
+    if case_items.len() + skipped > MAX_REPORT_COUNT {
+        return .None
+    }
     let cases: Vec<RecordedCase> = []
     let seen: Set<str> = Set.new()
     for cv in case_items {
-        if canonical_json(cv).len() > MAX_JSON_BYTES {
-            return .None
-        }
         match cv {
             .Object(ce) => {
                 if ce.len() != 3 {
@@ -349,7 +382,7 @@ pub fn parse_verification_recording(raw: str) -> Option<Recording> {
                 let .Some(inp) = obj_field(ce, "input") else {
                     return .None
                 }
-                if !value_depth_ok(inp) {
+                if !value_depth_ok(inp) || canonical_json(inp).len() > MAX_JSON_BYTES {
                     return .None
                 }
                 let .Some(.Array(att_items)) = obj_field(ce, "attempts") else {
