@@ -1229,3 +1229,137 @@ test "r12_rev2_m01_symlinked_store_directories_fail_closed_on_read_paths" {
         let _ = try std.sys.Fs.remove_tree(ev_link_store)
     }
 }
+
+test "r14_rev3_m01_store_path_trailing_slash_and_dot_do_not_bypass_dir_validation" {
+    provide { std.os.Libc, std.sys.Host } {
+        // R14 (REV3-M01): lstat("link/") resolves the symlink, so store path
+        // normalization must happen before validation on read and write paths.
+        std.sys.write_text(
+            "target/r14_cat.json",
+            "{\"subjects\":[{\"id\":\"inv_dedup\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        std.sys.write_text(
+            "target/r14_live_cat.json",
+            "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        let src = "target/test_r14_store_src"
+        let _ = try std.sys.Fs.remove_tree(src)
+        let cmp = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", src.clone(), "--format", "json",
+        ])
+        assert cmp.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(cmp.stdout)?
+        let run_id = match parsed {
+            .Object(entries) => match obj_field(entries, "run_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert run_id.starts_with("run_")
+
+        let root_link = "target/test_r14_store_root_link"
+        let _ = try std.sys.Fs.remove(root_link)
+        std.sys.Fs.symlink(std.sys.Fs.resolve(src)?, root_link)?
+        std.sys.write_text(
+            "target/r14_prop.json",
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_r14\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
+        )?
+        let variants = [
+            "${root_link}/",
+            "${root_link}///",
+            "${root_link}/.",
+            "${root_link}/./",
+        ]
+        for variant in variants {
+            // Read paths: replay, inspect, resolve, verify, compare --recorded.
+            let rep = dispatch_cli([
+                "replay", "--store", variant.clone(), "--run", run_id.clone(),
+                "--fixture-demo", "--format", "json",
+            ])
+            assert rep.exit_code == EXIT_REJECTED
+            assert rep.stderr.contains("private real 0700")
+            let ins = dispatch_cli([
+                "inspect", "--store", variant.clone(), "--run", run_id.clone(),
+                "--fixture-demo", "--format", "json",
+            ])
+            assert ins.exit_code == EXIT_REJECTED
+            assert ins.stderr.contains("private real 0700")
+            let res = dispatch_cli([
+                "resolve", "--store", variant.clone(), "--run", run_id.clone(), "--fixture-demo",
+            ])
+            assert res.exit_code == EXIT_REJECTED
+            assert res.stderr.contains("private real 0700")
+            let ver = dispatch_cli([
+                "verify", "--store", variant.clone(), "--scope", "inventario",
+                "--domain", "orders-1", "--subject", "inv_dedup",
+                "--catalog", "target/r14_cat.json", "--fixture-demo",
+            ])
+            assert ver.exit_code == EXIT_REJECTED
+            let cmp_rec = dispatch_cli([
+                "compare", "--recorded", "tests/fixtures/inventario.json",
+                "--store", variant.clone(), "--fixture-demo", "--format", "json",
+            ])
+            assert cmp_rec.exit_code == EXIT_REJECTED
+            assert cmp_rec.stderr.contains("private real 0700")
+
+            // Write paths: live compare (evidence) and confirm-fixture (decisions).
+            let cmp_live = dispatch_cli([
+                "compare", "--old", "old_inv", "--new", "new_inv",
+                "--schema", "tests/fixtures/input.json",
+                "--catalog", "target/r14_live_cat.json",
+                "--cases", "2", "--seed", "42",
+                "--store", variant.clone(), "--fixture-demo", "--format", "json",
+            ])
+            assert cmp_live.exit_code == EXIT_REJECTED
+            assert cmp_live.stderr.contains("private real 0700")
+            let conf = dispatch_cli([
+                "confirm-fixture", "--store", variant.clone(),
+                "--proposal", "target/r14_prop.json", "--event-id", "e_r14_1",
+                "--approval-ref", "demo_r14_1", "--fixture-demo",
+            ])
+            assert conf.exit_code == EXIT_INCONCLUSIVE
+            assert conf.stderr.contains("private real 0700")
+        }
+        assert !std.sys.Fs.exists("${src}/decisions/events.json")?
+        assert !std.sys.Fs.exists("${src}/decisions")?
+        let _ = try std.sys.Fs.remove(root_link)
+
+        // A symlinked decisions/ subdirectory stays rejected when the store path has a
+        // trailing slash or '/.' suffix.
+        let dec_src_store = "target/test_r14_decisions_src_store"
+        let dec_link_store = "target/test_r14_decisions_link_store"
+        let _ = try std.sys.Fs.remove_tree(dec_src_store)
+        let _ = try std.sys.Fs.remove_tree(dec_link_store)
+        let conf_src = dispatch_cli([
+            "confirm-fixture", "--store", dec_src_store.clone(),
+            "--proposal", "target/r14_prop.json", "--event-id", "e_r14_1",
+            "--approval-ref", "demo_r14_1", "--fixture-demo",
+        ])
+        assert conf_src.exit_code == EXIT_OK
+        std.sys.Fs.create_dir_mode(dec_link_store, 448u32)?
+        std.sys.Fs.symlink(
+            std.sys.Fs.resolve("${dec_src_store}/decisions")?,
+            "${dec_link_store}/decisions",
+        )?
+        let dec_variants = ["${dec_link_store}/", "${dec_link_store}/.", "${dec_link_store}///"]
+        for variant in dec_variants {
+            let cmp_dec = dispatch_cli([
+                "compare", "--recorded", "tests/fixtures/inventario.json",
+                "--store", variant.clone(), "--fixture-demo", "--format", "json",
+            ])
+            assert cmp_dec.exit_code == EXIT_REJECTED
+            assert cmp_dec.stderr.contains("private real 0700")
+            let res_dec = dispatch_cli([
+                "resolve", "--store", variant.clone(), "--run", run_id.clone(), "--fixture-demo",
+            ])
+            assert res_dec.exit_code == EXIT_REJECTED
+            assert res_dec.stderr.contains("private real 0700")
+        }
+        let _ = try std.sys.Fs.remove("${dec_link_store}/decisions")
+        let _ = try std.sys.Fs.remove_tree(dec_link_store)
+        let _ = try std.sys.Fs.remove_tree(dec_src_store)
+        let _ = try std.sys.Fs.remove_tree(src)
+    }
+}

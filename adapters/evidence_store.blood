@@ -49,6 +49,14 @@ priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+// R14 (REV3-M01): collapse trailing slashes, '.' and '..' lexically before validating or
+// joining store paths. Without this, lstat("<store>/") resolves a symlink to its target and
+// validates the target directory; using the normalized path everywhere also prevents a
+// symlink + '..' component from validating one directory while operating on another.
+priv fn normalize_store_path(path: str) -> str {
+    std.path.normalize(path)
+}
+
 // R6: robust private durable write. A failed parent-directory flush after rename leaves
 // the new file published; the std helper reports failure anyway, which previously made
 // callers roll back metadata while the primary file was already live. This helper only
@@ -57,7 +65,8 @@ priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
 // R7/R8: create private directories with explicit 0700; existing managed dirs must be
 // real directories (never symlinks) with 0700, and concurrent creation re-checks the
 // winner's directory instead of failing spuriously.
-priv fn ensure_private_parent_dirs(path: str) -> bool needs { std.sys.Fs } {
+priv fn ensure_private_parent_dirs(raw_path: str) -> bool needs { std.sys.Fs } {
+    let path = normalize_store_path(raw_path)
     if path.is_empty() || path == "." || path == "/" {
         return true
     }
@@ -94,7 +103,8 @@ priv fn ensure_private_parent_dirs(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn dir_is_private(path: str) -> bool needs { std.sys.Fs } {
+priv fn dir_is_private(raw_path: str) -> bool needs { std.sys.Fs } {
+    let path = normalize_store_path(raw_path)
     let st = try { std.sys.Fs.lstat(path)? } catch {
         std.sys.IoError { .. } => return false
     }
@@ -109,7 +119,8 @@ priv fn dir_is_private(path: str) -> bool needs { std.sys.Fs } {
 // R12 (REV2-M01): read paths must validate existing managed directories too. An
 // absent directory is a fresh store (ok); an existing one must be a real 0700
 // directory (never a symlink), so lstat rejects symlinked root/decisions/evidence.
-priv fn existing_private_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+priv fn existing_private_dir_ok(raw_path: str) -> bool needs { std.sys.Fs } {
+    let path = normalize_store_path(raw_path)
     if path.is_empty() || path == "." || path == "/" {
         return true
     }
@@ -135,7 +146,8 @@ priv fn require_private_store_dir(path: str, label: str) needs { std.sys.Fs } fa
     }
 }
 
-priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
+priv fn ensure_private_dir(raw_path: str) -> bool needs { std.sys.Fs } {
+    let path = normalize_store_path(raw_path)
     if path.is_empty() || path == "." || path == "/" {
         return true
     }
@@ -317,22 +329,26 @@ priv fn read_text_bounded_strict(path: str, max_bytes: u64) -> str needs { std.s
     read_text_bounded_impl(path, max_bytes, true)?
 }
 
-priv fn evidence_file_path(root: str, run_id: str) -> str {
+priv fn evidence_file_path(raw_root: str, run_id: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "evidence")
     std.path.join(dir, "$run_id.json")
 }
 
-priv fn evidence_digest_path(root: str, run_id: str) -> str {
+priv fn evidence_digest_path(raw_root: str, run_id: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "evidence")
     std.path.join(dir, "$run_id.digest")
 }
 
-priv fn evidence_lock_path(root: str) -> str {
+priv fn evidence_lock_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "evidence")
     std.path.join(dir, "evidence.lock")
 }
 
-priv fn evidence_run_ref_path(root: str, run_id: str) -> str {
+priv fn evidence_run_ref_path(raw_root: str, run_id: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "evidence")
     std.path.join(dir, "${run_id}.run.json")
 }
@@ -383,7 +399,8 @@ priv fn compute_bytes_digest_str(payload: str) -> str {
     "sha256:$len:$hex"
 }
 
-priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { std.sys.Fs } fails { StoreError } {
+priv fn store_put_evidence(raw_root: str, run_id: str, payload_json: str) needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     if !is_valid_id(run_id) {
         fail store_err(.InvalidId, "invalid run_id")
     }
@@ -479,7 +496,8 @@ priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { st
     let _ = unlock_and_close_fd(move lock_fd)
 }
 
-priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } fails { StoreError } {
+priv fn store_get_evidence(raw_root: str, run_id: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     if !is_valid_id(run_id) {
         fail store_err(.InvalidId, "invalid run_id")
     }
@@ -511,12 +529,14 @@ priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } f
 
 // Companion record reader (e.g. judgment metadata or reduction witnesses) stored apart
 // from the recording so recording/1 stays intact.
-priv fn evidence_side_path(root: str, run_id: str, suffix: str) -> str {
+priv fn evidence_side_path(raw_root: str, run_id: str, suffix: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "evidence")
     std.path.join(dir, "${run_id}${suffix}.json")
 }
 
-priv fn store_get_evidence_side(root: str, run_id: str, suffix: str) -> Option<str> needs { std.sys.Fs } {
+priv fn store_get_evidence_side(raw_root: str, run_id: str, suffix: str) -> Option<str> needs { std.sys.Fs } {
+    let root = normalize_store_path(raw_root)
     if !is_valid_id(run_id) {
         return .None
     }
@@ -540,10 +560,11 @@ priv fn store_get_evidence_side(root: str, run_id: str, suffix: str) -> Option<s
 // I/O error, size excess or invalid UTF-8 is a hard failure (never silently downgraded).
 priv fn store_get_evidence_side_checked(
 
-    root: str,
+    raw_root: str,
     run_id: str,
     suffix: str,
 ) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     if !is_valid_id(run_id) {
         fail store_err(.InvalidId, "invalid run_id")
     }
@@ -563,7 +584,8 @@ priv fn store_get_evidence_side_checked(
 // R9: a store must stay in one trust zone. Returns the reason when existing stored
 // evidence metadata belongs to the other environment (fixture-demo vs production).
 // Missing evidence directory is a fresh store and therefore compatible.
-pub fn evidence_store_env_mismatch(root: str, env: StoreEnvironment) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+pub fn evidence_store_env_mismatch(raw_root: str, env: StoreEnvironment) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     require_private_store_dir(root, "evidence store")?
     let dir = std.path.join(root, "evidence")
     require_private_store_dir(dir, "evidence store directory")?
@@ -605,10 +627,11 @@ pub struct EvidenceBundleInput {
 }
 
 priv fn store_put_evidence_bundle(
-    root: str,
+    raw_root: str,
     run_id: str,
     bundle: EvidenceBundleInput,
 ) needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     let payload_json = bundle.payload_json
     let meta_json = bundle.meta_json
     let witness_opt = bundle.witness_opt
@@ -827,10 +850,11 @@ priv fn store_put_evidence_bundle(
 // R6: persist the report's local run reference -> content-addressed evidence id so
 // `replay --store --run <report.run_id>` and `resolve --store --run <report.run_id>` work.
 priv fn store_put_run_reference(
-    root: str,
+    raw_root: str,
     run_id: str,
     evidence_id: str,
 ) needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     if !is_valid_id(run_id) || !is_valid_id(evidence_id) {
         fail store_err(.InvalidId, "invalid run reference id")
     }
@@ -884,7 +908,8 @@ priv fn store_put_run_reference(
     let _ = unlock_and_close_fd(move lock_fd)
 }
 
-priv fn resolve_evidence_reference(root: str, reference: str) -> str needs { std.sys.Fs } fails { StoreError } {
+priv fn resolve_evidence_reference(raw_root: str, reference: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     if !is_valid_id(reference) {
         fail store_err(.InvalidId, "invalid evidence reference")
     }

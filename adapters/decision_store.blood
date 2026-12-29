@@ -7,7 +7,8 @@ priv const FIXTURE_EVIDENCE_MARKER: str = "fixture-demo-evidence\n"
 // It shares the physical fixture isolation marker path with a decision store, but carries
 // distinct content so the loader can distinguish an evidence-only store from a store whose
 // decision log was lost (which stays Corrupted).
-priv fn ensure_fixture_evidence_store_marker(root: str) -> bool needs { std.sys.Fs } {
+priv fn ensure_fixture_evidence_store_marker(raw_root: str) -> bool needs { std.sys.Fs } {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "decisions")
     let marker_path = decision_fixture_marker_path(root)
     let present = try { std.sys.Fs.exists(marker_path)? } catch { std.sys.IoError { .. } => false }
@@ -27,34 +28,40 @@ priv fn ensure_fixture_evidence_store_marker(root: str) -> bool needs { std.sys.
     durable_write_private(marker_path, FIXTURE_EVIDENCE_MARKER)
 }
 
-priv fn decision_log_path(root: str) -> str {
+priv fn decision_log_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "decisions")
     std.path.join(dir, "events.json")
 }
 
-priv fn decision_prev_log_path(root: str) -> str {
+priv fn decision_prev_log_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "decisions")
     std.path.join(dir, "events.prev.json")
 }
 
-priv fn decision_lock_path(root: str) -> str {
+priv fn decision_lock_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "decisions")
     std.path.join(dir, "store.lock")
 }
 
-priv fn decision_fixture_marker_path(root: str) -> str {
+priv fn decision_fixture_marker_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "decisions")
     std.path.join(dir, ".fixture-demo")
 }
 
-priv fn decision_initialized_path(root: str) -> str {
+priv fn decision_initialized_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "decisions")
     std.path.join(dir, ".initialized")
 }
 
 // R8: read-only physical fixture marker check for replay --store (which does not load
 // the decision log). Returns true when the store is physically marked as fixture-demo.
-pub fn decision_store_fixture_marker_present(root: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+pub fn decision_store_fixture_marker_present(raw_root: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     // R12 (REV2-M01): read paths reject symlinked/permissive store directories.
     require_private_store_dir(root, "decision store")?
     require_private_store_dir(std.path.join(root, "decisions"), "decision store decisions directory")?
@@ -145,12 +152,13 @@ priv fn parse_decision_log_events(raw: str) -> Vec<DecisionEvent> fails { StoreE
 }
 
 priv fn decision_store_load_inner(
-    root: str,
+    raw_root: str,
     env: StoreEnvironment,
     approval_source: Option<ApprovalSource>,
     allow_missing_log: bool,
     allow_backfill: bool,
 ) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     // R12 (REV2-M01): reject symlinked/permissive store directories on every read.
     require_private_store_dir(root, "decision store")?
     require_private_store_dir(std.path.join(root, "decisions"), "decision store decisions directory")?
@@ -301,27 +309,30 @@ priv fn decision_store_load_inner(
 }
 
 priv fn decision_store_load_verified(
-    root: str,
+    raw_root: str,
     env: StoreEnvironment,
     approval_source: Option<ApprovalSource>,
 ) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     decision_store_load_inner(root, env, approval_source, false, true)?
 }
 
 priv fn decision_store_load_verified_read_only(
-    root: str,
+    raw_root: str,
     env: StoreEnvironment,
     approval_source: Option<ApprovalSource>,
 ) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     decision_store_load_inner(root, env, approval_source, false, false)?
 }
 
 priv fn decision_store_append_authorized(
-    root: str,
+    raw_root: str,
     ev: DecisionEvent,
     source: ApprovalSource,
     env: StoreEnvironment,
 ) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    let root = normalize_store_path(raw_root)
     // A11: ALL transitions (Confirm, Supersede, Revoke) MUST pass ApprovalSource verification!
     let _ = authorize_decision_event(ev, source, env)?
 
@@ -524,12 +535,13 @@ priv fn decision_store_append_authorized(
 // M08: explicit, isolated fixture confirmation flow for demonstrations and black-box tests.
 // It NEVER runs in production: the caller must pass env = .FixtureDemo explicitly.
 priv fn confirm_fixture_proposal(
-    root: str,
+    raw_root: str,
     prop: Proposal,
     event_id: str,
     approval_ref: str,
     env: StoreEnvironment,
 ) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    let root = normalize_store_path(raw_root)
     if env != .FixtureDemo {
         fail ApprovalError {
             kind: .FixtureNotAllowedInProduction
@@ -558,13 +570,14 @@ priv fn confirm_fixture_proposal(
 // whose proofs cover the proposal and every historical event; the agent/CLI never calls
 // this path (confirm-fixture is the only CLI confirmation and is fixture-only).
 priv fn confirm_proposal_to_store(
-    root: str,
+    raw_root: str,
     prop: Proposal,
     event_id: str,
     approval_ref: str,
     source: ApprovalSource,
     env: StoreEnvironment,
 ) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    let root = normalize_store_path(raw_root)
     let proof = authorize_proposal(prop, approval_ref, source, env)?
     let ev = DecisionEvent {
         event_id: event_id.clone()
