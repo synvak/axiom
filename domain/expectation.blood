@@ -1,0 +1,435 @@
+namespace axiom
+
+@derive(Eq, Show)
+pub struct RuleScope {
+    pub scope: str
+    pub domain: str
+    pub policy: str
+}
+
+@derive(Eq)
+pub struct ExpectationRule {
+    pub rule_id: str
+    pub identity: CaseIdentity
+    pub input_value: Value
+    pub expected_canonical: str
+    pub expected_value: Value
+}
+
+@derive(Eq)
+pub struct ExpectationTable {
+    pub rules: Vec<ExpectationRule>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubjectVerdictKind {
+    Matched
+    Violated
+    Unstable
+    Errored
+}
+
+@derive(Eq)
+pub struct SubjectVerdict {
+    pub subject: str
+    pub kind: SubjectVerdictKind
+    pub observed_canonical: Option<str>
+}
+
+@derive(Eq)
+pub struct EvaluatedCase {
+    pub outcome: CaseOutcome
+    pub applied_rule_id: Option<str>
+    pub expected_canonical: Option<str>
+    pub subject_verdicts: Vec<SubjectVerdict>
+}
+
+@derive(Eq)
+pub struct EvaluatedComparison {
+    pub comparison: ComparisonResult
+    pub details: Vec<EvaluatedCase>
+}
+
+@derive(Eq)
+pub struct ReplayJudgment {
+    pub comparison: ComparisonResult
+    pub details: Vec<EvaluatedCase>
+}
+
+priv fn expectation_rule_new(
+    rule_id: str,
+    rule_scope: RuleScope,
+    input: Value,
+    expected: Value,
+) -> ExpectationRule {
+    ExpectationRule {
+        rule_id: rule_id.clone()
+        identity: compute_case_identity(rule_scope, input)
+        input_value: input.clone()
+        expected_canonical: canonical_json(expected)
+        expected_value: expected.clone()
+    }
+}
+
+priv fn lookup_expectation(
+    table: ExpectationTable,
+    target: CaseIdentity,
+) -> Option<ExpectationRule> {
+    for r in table.rules {
+        if case_identity_matches(r.identity, target) {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+// M10 (A01): single expectation engine shared by compare, replay and verify.
+// A rule is looked up by the identity of the ORIGINAL case input; the verdicts and the
+// final category of the case derive exclusively from the observations of that same input.
+priv fn apply_rule_to_case(base: CaseOutcome, rule: ExpectationRule) -> EvaluatedCase {
+    let verdicts: Vec<SubjectVerdict> = []
+    let any_violated = false
+    let any_inconclusive = false
+
+    for p in base.partitions {
+        let matched = p.canonical == rule.expected_canonical
+        if !matched {
+            any_violated = true
+        }
+        for s in p.subjects {
+            // R5: an unstable subject gets a single Unstable verdict below, never a
+            // duplicate Matched/Violated verdict alongside it.
+            let is_unstable = for u in base.unstable_subjects {
+                if u == s { break true }
+            } else { false }
+            if !is_unstable {
+                verdicts.push(SubjectVerdict {
+                    subject: s.clone()
+                    kind: if matched { SubjectVerdictKind.Matched } else { SubjectVerdictKind.Violated }
+                    observed_canonical: .Some(p.canonical.clone())
+                })
+            }
+        }
+    }
+
+    for u in base.unstable_subjects {
+        any_inconclusive = true
+        verdicts.push(SubjectVerdict {
+            subject: u.clone()
+            kind: SubjectVerdictKind.Unstable
+            observed_canonical: .None
+        })
+    }
+
+    for e in base.error_subjects {
+        any_inconclusive = true
+        verdicts.push(SubjectVerdict {
+            subject: e.clone()
+            kind: SubjectVerdictKind.Errored
+            observed_canonical: .None
+        })
+    }
+
+    let new_category = if any_inconclusive || verdicts.is_empty() {
+        CaseCategory.Inconclusive
+    } else if any_violated {
+        CaseCategory.Violation
+    } else {
+        CaseCategory.ObservedOk
+    }
+
+    EvaluatedCase {
+        outcome: CaseOutcome {
+            case_id: base.case_id.clone()
+            input: base.input.clone()
+            category: new_category
+            partitions: base.partitions.clone()
+            unstable_subjects: base.unstable_subjects.clone()
+            error_subjects: base.error_subjects.clone()
+            attempts_count: base.attempts_count
+        }
+        applied_rule_id: .Some(rule.rule_id.clone())
+        expected_canonical: .Some(rule.expected_canonical.clone())
+        subject_verdicts: move verdicts
+    }
+}
+
+priv fn judge_outcome(
+    rule_scope: RuleScope,
+    base: CaseOutcome,
+    table: view ExpectationTable,
+) -> EvaluatedCase {
+    let target_id = compute_case_identity(rule_scope, base.input)
+    let .Some(rule) = lookup_expectation(table, target_id) else {
+        return EvaluatedCase {
+            outcome: base.clone()
+            applied_rule_id: .None
+            expected_canonical: .None
+            subject_verdicts: []
+        }
+    }
+    apply_rule_to_case(base, rule)
+}
+
+priv fn judge_case_with_rule(
+    rule_scope: RuleScope,
+    c: RecordedCase,
+    table: ExpectationTable,
+) -> EvaluatedCase {
+    judge_outcome(rule_scope, evaluate_case(c), table)
+}
+
+// Kept as the original name used by the tests and the compare path.
+priv fn evaluate_case_with_expectations(
+    rule_scope: RuleScope,
+    c: RecordedCase,
+    table: ExpectationTable,
+) -> EvaluatedCase {
+    judge_case_with_rule(rule_scope, c, table)
+}
+
+priv fn evaluate_recording_with_expectations_skipped(
+    rec: Recording,
+    table: ExpectationTable,
+    skipped: u64,
+) -> EvaluatedComparison {
+    // R3-M04/M10: single projection path for compare, verify and replay. Contradictions are
+    // detected first (base finalized comparison), then expectations are applied over the
+    // definitive outcomes so details and subject_verdicts match replay exactly.
+    let base = evaluate_recording_skipped(rec, skipped)
+    let judged = judge_evaluated_comparison(base, rec.cases, table)
+    EvaluatedComparison {
+        comparison: judged.comparison
+        details: judged.details
+    }
+}
+
+priv fn evaluate_recording_with_expectations(rec: Recording, table: ExpectationTable) -> EvaluatedComparison {
+    evaluate_recording_with_expectations_skipped(rec, table, rec.skipped)
+}
+
+// A01/M09: replay judgment applied over the definitive (post contradiction detection)
+// classification of each recorded case, so details and aggregate always agree.
+priv fn judge_evaluated_comparison(
+    comp: ComparisonResult,
+    cases: [RecordedCase],
+    table: ExpectationTable,
+) -> ReplayJudgment {
+    let rs = RuleScope {
+        scope: comp.scope.clone()
+        domain: comp.domain.clone()
+        policy: comp.policy.clone()
+    }
+    let details: Vec<EvaluatedCase> = []
+    for c in cases {
+        let base = find_case_outcome(comp.cases, c.id) ?? evaluate_case(c)
+        details.push(judge_outcome(rs, base, table))
+    }
+    let details = align_judgments_with_contradictions(comp, details)
+    let judged_outcomes: Vec<CaseOutcome> = [d.outcome.clone() for d in details]
+    let comparison = finalize_comparison(comp.scope, comp.domain, comp.policy, move judged_outcomes, comp.counts.skipped)
+    ReplayJudgment {
+        comparison: move comparison
+        details: move details
+    }
+}
+
+// An expectation verdict can only reclassify a case whose primary observations are
+// coherent; a case made Inconclusive by cross-case contradictions must stay so in every
+// detail projection.
+priv fn align_judgments_with_contradictions(
+    comp: ComparisonResult,
+    details: [EvaluatedCase],
+) -> Vec<EvaluatedCase> {
+    let out: Vec<EvaluatedCase> = []
+    for d in details {
+        let id = d.outcome.case_id.clone()
+        let primary = find_case_outcome(comp.cases, id)
+        let forced_inconclusive = match primary {
+            .Some(p) => p.category == .Inconclusive
+            .None => false
+        }
+        if forced_inconclusive && d.outcome.category != .Inconclusive {
+            out.push(EvaluatedCase {
+                outcome: CaseOutcome {
+                    case_id: d.outcome.case_id.clone()
+                    input: d.outcome.input.clone()
+                    category: .Inconclusive
+                    partitions: d.outcome.partitions.clone()
+                    unstable_subjects: d.outcome.unstable_subjects.clone()
+                    error_subjects: d.outcome.error_subjects.clone()
+                    attempts_count: d.outcome.attempts_count
+                }
+                applied_rule_id: d.applied_rule_id.clone()
+                expected_canonical: d.expected_canonical.clone()
+                subject_verdicts: d.subject_verdicts.clone()
+            })
+        } else {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn find_case_outcome(cases: [CaseOutcome], case_id: str) -> Option<CaseOutcome> {
+    for c in cases {
+        if c.case_id == case_id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+// Serialization of the active rules kept with a stored recording (meta companion record).
+pub const PROFILE_RECORDING_META: str = "recording_meta/1"
+
+priv fn store_env_tag(env: StoreEnvironment) -> str {
+    match env {
+        .Production => "production"
+        .FixtureDemo => "fixture-demo"
+    }
+}
+
+priv fn rule_to_value(r: ExpectationRule) -> Value {
+    Value.Object([
+        ObjectEntry { key: "rule_id", value: Value.Str(r.rule_id.clone()) }
+        ObjectEntry { key: "scope", value: Value.Str(r.identity.rule_scope.scope.clone()) }
+        ObjectEntry { key: "domain", value: Value.Str(r.identity.rule_scope.domain.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(r.identity.rule_scope.policy.clone()) }
+        ObjectEntry { key: "input", value: r.input_value.clone() }
+        ObjectEntry { key: "expected", value: r.expected_value.clone() }
+    ])
+}
+
+pub fn serialize_recording_meta(meta: RecordingMeta) -> str {
+    let rules_vals: Vec<Value> = [rule_to_value(r) for r in meta.active_rules]
+    let entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_RECORDING_META) }
+        ObjectEntry { key: "store_env", value: Value.Str(store_env_tag(meta.store_env)) }
+        ObjectEntry { key: "active_rules", value: Value.Array(move rules_vals) }
+    ]
+    if meta.skipped > 0 {
+        entries.push(ObjectEntry { key: "skipped", value: Value.Int(meta.skipped.to_i64()) })
+    }
+    canonical_json(Value.Object(move entries))
+}
+
+pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
+    let root = match try parse_strict_json_envelope(raw, MAX_RECORDING_BYTES) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    match root {
+        .Object(entries) => {
+            // B03/R3: the metadata format is closed: reject unknown keys and invalid identifiers.
+            for e in entries {
+                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" && e.key != "skipped" {
+                    return .None
+                }
+            }
+            let fmt = match obj_field(entries, "format") {
+                .Some(.Str(s)) => s
+                _ => return .None
+            }
+            if fmt != PROFILE_RECORDING_META {
+                return .None
+            }
+            let env = match obj_field(entries, "store_env") {
+                .Some(.Str(s)) if s == "production" => StoreEnvironment.Production
+                .Some(.Str(s)) if s == "fixture-demo" => StoreEnvironment.FixtureDemo
+                _ => return .None
+            }
+            let skipped: u64 = match obj_field(entries, "skipped") {
+                .None => 0
+                .Some(.Int(n)) => {
+                    if n < 0 {
+                        return .None
+                    }
+                    let u = n.to_u64()
+                    if u > MAX_REPORT_COUNT {
+                        return .None
+                    }
+                    u
+                }
+                _ => return .None
+            }
+            let .Some(.Array(rule_vals)) = obj_field(entries, "active_rules") else {
+                return .None
+            }
+            if rule_vals.len() > 100000 {
+                return .None
+            }
+            let rules: Vec<ExpectationRule> = []
+            let seen_rules: Set<str> = Set.new()
+            let seen_identities: Set<str> = Set.new()
+            for rv in rule_vals {
+                match rv {
+                    .Object(re) => {
+                        if re.len() != 6 {
+                            return .None
+                        }
+                        for e in re {
+                            if e.key != "rule_id"
+                                && e.key != "scope"
+                                && e.key != "domain"
+                                && e.key != "policy"
+                                && e.key != "input"
+                                && e.key != "expected"
+                            {
+                                return .None
+                            }
+                        }
+                        let rid = match obj_field(re, "rule_id") {
+                            .Some(.Str(s)) if is_valid_id(s) && s != "genesis" => s
+                            _ => return .None
+                        }
+                        let sc = match obj_field(re, "scope") {
+                            .Some(.Str(s)) if is_valid_id(s) => s
+                            _ => return .None
+                        }
+                        let dm = match obj_field(re, "domain") {
+                            .Some(.Str(s)) if is_valid_id(s) => s
+                            _ => return .None
+                        }
+                        let pol = match obj_field(re, "policy") {
+                            .Some(.Str(s)) if s == PROFILE_VALUE => s
+                            _ => return .None
+                        }
+                        let .Some(inp) = obj_field(re, "input") else {
+                            return .None
+                        }
+                        let .Some(exp) = obj_field(re, "expected") else {
+                            return .None
+                        }
+                        if !value_depth_ok(inp) || !value_depth_ok(exp) {
+                            return .None
+                        }
+                        if !value_nodes_ok(inp) || !value_nodes_ok(exp) {
+                            return .None
+                        }
+                        if canonical_json(inp).len() > MAX_JSON_BYTES || canonical_json(exp).len() > MAX_JSON_BYTES {
+                            return .None
+                        }
+                        if !seen_rules.insert(rid.clone()) {
+                            return .None
+                        }
+                        let rs = RuleScope { scope: move sc, domain: move dm, policy: move pol }
+                        let identity = compute_case_identity(rs, inp)
+                        let identity_key = "${rs.scope}|${rs.domain}|${rs.policy}|${identity.input_canonical}"
+                        if !seen_identities.insert(identity_key) {
+                            return .None
+                        }
+                        rules.push(expectation_rule_new(rid, rs, inp, exp))
+                    }
+                    _ => return .None
+                }
+            }
+            .Some(RecordingMeta {
+                store_env: env
+                active_rules: move rules
+                skipped: skipped
+            })
+        }
+        _ => .None
+    }
+}

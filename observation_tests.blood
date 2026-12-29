@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e009_and_e010_inventario_three_subject_partitions" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let raw = std.sys.Fs.read_text("tests/fixtures/inventario.json")?
         let rec = parse_recording(raw)?
         let res = evaluate_recording(rec)
@@ -37,7 +37,7 @@ test "e009_and_e010_inventario_three_subject_partitions" {
 }
 
 test "errores_fixture_errors_never_equal_values" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let raw = std.sys.Fs.read_text("tests/fixtures/errores.json")?
         let rec = parse_recording(raw)?
         let res = evaluate_recording(rec)
@@ -52,4 +52,141 @@ test "errores_fixture_errors_never_equal_values" {
         assert res.exit_code == 3
         assert res.status == "inconclusive"
     }
+}
+
+test "c05_contradictory_results_for_identical_input_across_cases_never_return_green" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"descuentos\",\"domain\":\"cents-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"line\",\"cart\"],\"cases\":[{\"id\":\"one\",\"input\":{\"cents\":[10],\"percent\":10},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]}]},{\"id\":\"two\",\"input\":{\"percent\":10,\"cents\":[10]},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]}]}]}"
+    let rec = parse_recording(rec_json)?
+    let res = evaluate_recording(rec)
+    assert res.exit_code == EXIT_INCONCLUSIVE
+    assert res.status == "inconclusive"
+    assert res.counts.ok == 0
+    assert res.counts.inconclusive == 2
+}
+
+
+test "r7_recording_parser_allows_16mib_document_with_1mib_case_cap" {
+    // Build a ~1.2 MiB recording spread over many small cases (each < 1 MiB).
+    let payload = "x"
+    for _ in 0..14 {
+        payload = "${payload}${payload}"
+    }
+    let cases: str = ""
+    for i in 0..70 {
+        let item = "{\"id\":\"c_$i\",\"input\":{\"blob\":\"$payload\"},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}"
+        if i > 0 {
+            cases = "${cases},"
+        }
+        cases = "${cases}${item}"
+    }
+    let rec_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${cases}]}"
+    assert rec_raw.len() > MAX_JSON_BYTES
+    let parsed = parse_recording(rec_raw)?
+    assert parsed.cases.len() == 70
+
+    // A single case above 1 MiB is still rejected even inside the 16 MiB document.
+    let huge = "x"
+    for _ in 0..20 {
+        huge = "${huge}${huge}"
+    }
+    let huge_case = "{\"id\":\"big\",\"input\":\"$huge\",\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]}"
+    let huge_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${huge_case}]}"
+    let rejected = try { let _ = parse_recording(huge_raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert rejected
+}
+
+
+
+test "r7_recording_envelope_accepts_depth32_value_and_rejects_depth33" {
+    let deep = "1"
+    for _ in 0..32 {
+        deep = "[${deep}]"
+    }
+    let ok_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":${deep}},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]}]}"
+    let parsed_ok = parse_recording(ok_raw)?
+    assert parsed_ok.cases.len() == 1
+
+    let deeper = "[${deep}]"
+    let bad_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":${deeper}},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]}]}"
+    let rejected = try { let _ = parse_recording(bad_raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert rejected
+}
+
+test "r8_recording_closed_schema_and_value_level_limits" {
+    // recording/1 is the closed contract from contratos/recording.schema.json:
+    // `skipped` lives in companion recording_meta/1, never in the recording itself.
+    let with_skipped = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"skipped\":1,\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+    let skipped_rejected = try { let _ = parse_recording(with_skipped)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert skipped_rejected
+
+    // R8: the 1 MiB limit is per input/attempt value, not per whole case.
+    // Six ~655 KiB attempt values make a case > 1 MiB, but each value is valid.
+    let blob = "x"
+    for _ in 0..15 {
+        blob = "${blob}${blob}"
+    }
+    let arr20 = "["
+    for i in 0..20 {
+        if i > 0 {
+            arr20 = "${arr20},"
+        }
+        arr20 = "${arr20}\"${blob}\""
+    }
+    arr20 = "${arr20}]"
+    let attempts = "{\"kind\":\"value\",\"value\":${arr20}},{\"kind\":\"value\",\"value\":${arr20}},{\"kind\":\"value\",\"value\":${arr20}}"
+    let series = "[{\"subject\":\"a\",\"attempts\":[${attempts}]},{\"subject\":\"b\",\"attempts\":[${attempts}]}]"
+    let ok_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":${series}}]}"
+    assert ok_raw.len() > MAX_JSON_BYTES
+    let ok_rec = parse_recording(ok_raw)?
+    assert ok_rec.cases.len() == 1
+
+    // A single embedded value above 1 MiB is still rejected.
+    let arr33 = "["
+    for i in 0..33 {
+        if i > 0 {
+            arr33 = "${arr33},"
+        }
+        arr33 = "${arr33}\"${blob}\""
+    }
+    arr33 = "${arr33}]"
+    let bad_attempt = "{\"kind\":\"value\",\"value\":${arr33}}"
+    let bad_series = "[{\"subject\":\"a\",\"attempts\":[${bad_attempt},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]"
+    let bad_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":1,\"series\":${bad_series}}]}"
+    let value_rejected = try { let _ = parse_recording(bad_raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert value_rejected
+}
+
+test "r9_recording_node_limit_is_per_embedded_value" {
+    // 4096 zeros joined by commas.
+    let chunk = "0"
+    for _ in 0..12 {
+        chunk = "${chunk},${chunk}"
+    }
+    // 8 * 4096 = 32768 zeros: input has 32769 nodes (< 65536 per value).
+    let inner32 = "${chunk},${chunk},${chunk},${chunk},${chunk},${chunk},${chunk},${chunk}"
+    let input32 = "[${inner32}]"
+    let series = "[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1},{\"kind\":\"value\",\"value\":1}]}]"
+    let c1 = "{\"id\":\"c1\",\"input\":${input32},\"series\":${series}}"
+    let c2 = "{\"id\":\"c2\",\"input\":${input32},\"series\":${series}}"
+    let ok_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${c1},${c2}]}"
+    assert ok_raw.len() > 65536
+    let parsed = parse_recording(ok_raw)?
+    assert parsed.cases.len() == 2
+
+    // 65536 zeros + array container = 65537 nodes in one embedded value -> rejected.
+    let input64 = "[${inner32},${inner32}]"
+    let bad_case = "{\"id\":\"big\",\"input\":${input64},\"series\":${series}}"
+    let bad_raw = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${bad_case}]}"
+    let rejected = try { let _ = parse_recording(bad_raw)?; false } catch {
+        RecordingError { .. } => true
+    }
+    assert rejected
 }

@@ -13,6 +13,7 @@ blood lint                     # reglas de solidez, estilo y código muerto
 blood test                     # suite completa de tests
 blood test -k <filtro>         # test selectivo
 blood build -o target/axiom    # compilar binario CLI local
+# Orden limpio: compilar subjects + target/axiom ANTES de blood test (el test E2E usa el binario)
 ```
 
 ## Invariantes (I01–I12)
@@ -29,7 +30,10 @@ blood build -o target/axiom    # compilar binario CLI local
 - **I11:** Cambios semánticos con rastro, migración y lectura/restauración previa.
 - **I12:** Toda capacidad anunciada tiene evidencia negra de extremo a extremo.
 
-## Fronteras
+## Fronteras y normas de equipo
 - Trabajo 100 % offline en ejecución normal (sin red, sin LLM, sin telemetría).
 - Ningún agente aprueba decisiones de negocio en nombre del usuario.
-- No publicar ni hacer `git push` sin autorización explícita del propietario.
+- **Flujo de equipo real con PRs:** todo trabajo nuevo o corrección se desarrolla en una rama dedicada (`feat/...`, `fix/...`), se somete a revisión adversarial y CI, se abre Pull Request hacia `main` y solo se fusiona tras verificar todos los controles.
+- **Puerta de calidad obligatoria antes de avanzar de hito/versión:** no se avanza a la siguiente fase ni se cierra un corte (ej. `0.2.0` → `0.2.1`) mientras queden hallazgos **CRÍTICOS**, **ALTOS** o **MEDIOS** sin corregir y sin test de regresión.
+- **Bucle continuo de auto-revisión adversarial ciega:** iterar sin parar (corregir → añadir tests de regresión → `blood check && blood lint && blood test` → hacerse una revisión adversarial ciega a sí mismo) hasta no encontrar más fallos críticos, altos ni medios. Tras esas iteraciones propias limpias, esperar/ejecutar la revisión adversarial ciega del modelo externo que indique el usuario antes de fusionar el PR a `main`.
+- **Punto de traspaso activo:** consultar `docs/HANDOFF.md` y `docs/progress/current.json` al retomar sesión.

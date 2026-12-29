@@ -1,0 +1,466 @@
+namespace axiom
+
+@derive(Eq)
+pub struct ReplayCaseSummary {
+    pub case_id: str
+    pub category: CaseCategory
+    pub signature: Option<CounterexampleSignature>
+    pub missing_attempts: u64
+    pub applied_rule_id: Option<str>
+}
+
+@derive(Eq)
+pub struct ReplayResult {
+    pub run_id: str
+    pub comparison: ComparisonResult
+    pub case_summaries: Vec<ReplayCaseSummary>
+    pub processes_spawned: u64
+    pub judgments_applied: u64
+    pub observation_only: bool
+    pub fixture_origin: bool
+    pub is_verification: bool
+}
+
+priv fn count_missing_attempts(c: RecordedCase) -> u64 {
+    let missing: u64 = 0
+    for ser in c.series {
+        for att in ser.attempts {
+            match att {
+                .Err(ek) => {
+                    if ek == .Missing {
+                        missing += 1
+                    }
+                }
+                .Val(_) => {}
+            }
+        }
+    }
+    missing
+}
+
+priv fn summarize_evaluated(
+    cases: [RecordedCase],
+    comparison: ComparisonResult,
+    details: [EvaluatedCase],
+) -> Vec<ReplayCaseSummary> {
+    let out: Vec<ReplayCaseSummary> = []
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let out_case = if i < details.len() {
+            details[i].outcome.clone()
+        } else {
+            evaluate_case(c)
+        }
+        let rule_id: Option<str> = if i < details.len() {
+            details[i].applied_rule_id.clone()
+        } else {
+            .None
+        }
+        out.push(ReplayCaseSummary {
+            case_id: out_case.case_id.clone()
+            category: out_case.category
+            signature: compute_signature(out_case, comparison.policy)
+            missing_attempts: count_missing_attempts(c)
+            applied_rule_id: rule_id
+        })
+    }
+    out
+}
+
+priv fn parse_any_evidence_recording(raw_json: str) -> Option<Recording> {
+    match try parse_recording(raw_json) {
+        .Ok(r) => .Some(move r)
+        .Err(_) => parse_verification_recording(raw_json)
+    }
+}
+
+@derive(Eq)
+priv struct LoadedRecordedEvidence {
+    pub raw: str
+    pub rec: Recording
+    pub meta: Option<RecordingMeta>
+    pub is_verification: bool
+}
+
+priv fn find_sibling_meta_path(path: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    if path.ends_with(".json") {
+        let base = path[0..path.len() - 5u64]
+        let candidate = "${base}.meta.json"
+        let ex = try { std.sys.Fs.exists(candidate)? } catch {
+            std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check judgment metadata")
+        }
+        if ex {
+            return .Some(candidate)
+        }
+    }
+    let candidate_b = "${path}.meta.json"
+    let ex_b = try { std.sys.Fs.exists(candidate_b)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check judgment metadata")
+    }
+    if ex_b {
+        return .Some(candidate_b)
+    }
+    .None
+}
+
+// Shared recorded-evidence loader for compare/replay/resolve: the primary file plus its
+// optional sibling judgment metadata (recording_meta/1). Corrupt or unreadable metadata
+// always fails closed; verification/1 is distinguished so callers never evaluate it as a
+// raw single-subject ObservedOk comparison.
+priv fn load_recorded_evidence_file(path: str) -> LoadedRecordedEvidence needs { std.sys.Fs } fails { StoreError, RecordingError } {
+    let raw = read_text_bounded(path, MAX_RECORDING_BYTES)?
+    let meta_opt: Option<RecordingMeta> = .None
+    match find_sibling_meta_path(path)? {
+        .Some(mp) => {
+            let meta_raw = try { read_text_bounded(mp, MAX_RECORDING_BYTES)? } catch {
+                StoreError { kind, message } => fail store_err(kind, "judgment metadata: $message")
+            }
+            let .Some(meta) = parse_recording_meta(meta_raw) else {
+                fail rec_err("stored judgment metadata is corrupted")
+            }
+            meta_opt = .Some(move meta)
+        }
+        .None => {}
+    }
+    let meta_skipped: u64 = match meta_opt {
+        .Some(m) => m.skipped
+        .None => 0
+    }
+    match try parse_recording(raw) {
+        .Ok(r) => {
+            if r.cases.len() + meta_skipped > MAX_REPORT_COUNT {
+                fail rec_err("recording planned count exceeds report/1 limit")
+            }
+            LoadedRecordedEvidence {
+                raw: raw.clone()
+                rec: recording_with_skipped(move r, meta_skipped)
+                meta: move meta_opt
+                is_verification: false
+            }
+        }
+        .Err(RecordingError { message }) => {
+            match parse_verification_recording(raw) {
+                .Some(v) => LoadedRecordedEvidence {
+                    raw: raw.clone()
+                    rec: move v
+                    meta: move meta_opt
+                    is_verification: true
+                }
+                .None => fail rec_err(message)
+            }
+        }
+    }
+}
+
+priv fn recording_is_verification_raw(raw: str) -> bool {
+    match try parse_recording(raw) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn all_recording_cases_have_rules(rec: Recording, table: ExpectationTable) -> bool {
+    let rs = RuleScope {
+        scope: rec.scope.clone()
+        domain: rec.domain.clone()
+        policy: rec.policy.clone()
+    }
+    for c in rec.cases {
+        let canon = canonical_json(c.input)
+        let h: u64 = 14695981039346656037u64
+        h = fnv1a_feed_bytes(mut h, rs.scope)
+        h = fnv1a_feed_bytes(mut h, rs.domain)
+        h = fnv1a_feed_bytes(mut h, rs.policy)
+        h = fnv1a_feed_bytes(mut h, canon)
+        let found = for r in table.rules {
+            if r.identity.index_hash == h
+                && r.identity.rule_scope == rs
+                && r.identity.input_canonical == canon
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+// Observation-only replay: reconstructs the raw classification from the recorded attempts.
+priv fn replay_from_raw_common(
+    run_id: str,
+    raw_json: str,
+    skipped_override: Option<u64>,
+    fixture_origin: bool,
+) -> ReplayResult fails { RecordingError } {
+    if !is_valid_id(run_id) {
+        fail rec_err("invalid run_id '$run_id'")
+    }
+    let parsed = try { parse_recording(raw_json)? } catch {
+        RecordingError { message } => {
+            match parse_verification_recording(raw_json) {
+                .Some(r) => r
+                .None => fail rec_err(message)
+            }
+        }
+    }
+    let skipped: u64 = match skipped_override {
+        .Some(s) => s
+        .None => parsed.skipped
+    }
+    if parsed.cases.len() + skipped > MAX_REPORT_COUNT {
+        fail rec_err("recording planned count exceeds report/1 limit")
+    }
+    let is_verification = parse_verification_recording(raw_json).is_some()
+    let rec = recording_with_skipped(move parsed, skipped)
+    let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
+    // A01/M09: finalize (contradictions included) BEFORE building summaries/details
+    let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, rec.skipped)
+    let details: Vec<EvaluatedCase> = []
+    for c in rec.cases {
+        let out = find_case_outcome(comparison.cases, c.id) ?? evaluate_case(c)
+        details.push(EvaluatedCase {
+            outcome: move out
+            applied_rule_id: .None
+            expected_canonical: .None
+            subject_verdicts: []
+        })
+    }
+    let summaries = summarize_evaluated(rec.cases, comparison, details)
+    ReplayResult {
+        run_id: run_id.clone()
+        comparison: move comparison
+        case_summaries: move summaries
+        processes_spawned: 0
+        judgments_applied: 0
+        observation_only: true
+        fixture_origin
+        is_verification
+    }
+}
+
+priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { RecordingError } {
+    replay_from_raw_common(run_id, raw_json, .None, false)?
+}
+
+// R8: a sibling recording_meta/1 next to an imported --recorded file is untrusted
+// metadata: it may carry coverage/fixture markers but its active_rules NEVER grant
+// expectation authority (I03/I07). Replay stays observation-only.
+priv fn replay_from_raw_observation_with_meta(
+    run_id: str,
+    raw_json: str,
+    meta: RecordingMeta,
+) -> ReplayResult fails { RecordingError } {
+    if parse_verification_recording(raw_json).is_some() {
+        fail rec_err("verification/1 evidence requires trusted decision-store rules")
+    }
+    let fixture = meta.store_env == .FixtureDemo
+    replay_from_raw_common(run_id, raw_json, .Some(meta.skipped), fixture)?
+}
+
+// Intent-aware replay: applies the active rules captured with the stored recording over
+// the definitive (post contradiction detection) classification of each case.
+priv fn replay_from_raw_with_table_env(
+    run_id: str,
+    raw_json: str,
+    table: ExpectationTable,
+    fixture_origin: bool,
+    skipped_override: Option<u64>,
+) -> ReplayResult fails { RecordingError } {
+    if !is_valid_id(run_id) {
+        fail rec_err("invalid run_id '$run_id'")
+    }
+    let .Some(rec_parsed) = parse_any_evidence_recording(raw_json) else {
+        fail rec_err("invalid recording")
+    }
+    let effective_skipped: u64 = match skipped_override {
+        .Some(s) => s
+        .None => rec_parsed.skipped
+    }
+    let is_verification = parse_verification_recording(raw_json).is_some()
+    let rec = recording_with_skipped(move rec_parsed, effective_skipped)
+    if rec.cases.len() + rec.skipped > MAX_REPORT_COUNT {
+        fail rec_err("recording planned count exceeds report/1 limit")
+    }
+    let base = evaluate_recording(rec)
+    let judged = judge_evaluated_comparison(base, rec.cases, table)
+    let summaries = summarize_evaluated(rec.cases, judged.comparison, judged.details)
+    let applied: u64 = 0
+    for d in judged.details {
+        if d.applied_rule_id is .Some(_) {
+            applied += 1
+        }
+    }
+    ReplayResult {
+        run_id: run_id.clone()
+        comparison: judged.comparison
+        case_summaries: move summaries
+        processes_spawned: 0
+        judgments_applied: applied
+        observation_only: false
+        fixture_origin
+        is_verification
+    }
+}
+
+priv fn replay_from_raw_with_table(
+    run_id: str,
+    raw_json: str,
+    table: ExpectationTable,
+) -> ReplayResult fails { RecordingError } {
+    replay_from_raw_with_table_env(run_id, raw_json, table, false, .None)?
+}
+
+priv fn replay_from_raw_with_meta(
+    run_id: str,
+    raw_json: str,
+    meta: RecordingMeta,
+) -> ReplayResult fails { RecordingError } {
+    let fixture_origin = match meta.store_env {
+        .FixtureDemo => true
+        .Production => false
+    }
+    let meta_skipped = meta.skipped
+    let table = ExpectationTable { rules: meta.active_rules.clone() }
+    if recording_is_verification_raw(raw_json) {
+        let .Some(ver_rec) = parse_any_evidence_recording(raw_json) else {
+            fail rec_err("invalid recording")
+        }
+        if !all_recording_cases_have_rules(ver_rec, table) {
+            fail rec_err("verification evidence has no applicable judgment rules")
+        }
+    }
+    let skipped_override: Option<u64> = if recording_is_verification_raw(raw_json) {
+        .None
+    } else {
+        .Some(meta_skipped)
+    }
+    replay_from_raw_with_table_env(run_id, raw_json, table, fixture_origin, skipped_override)?
+}
+
+// R3-C01: shared strict loader for any stored evidence item. The primary bytes must pass
+// their digest and the companion judgment metadata must exist, parse with the closed schema,
+// and match the immutable evidence id (which binds primary bytes + metadata bytes).
+priv fn load_store_evidence_bundle(
+    root: str,
+    run_id: str,
+) -> (str, RecordingMeta) needs { std.sys.Fs } fails { StoreError } {
+    // R6: accept either the content-addressed evidence id or the report's local run id.
+    let resolved = resolve_evidence_reference(root, run_id)?
+    let raw = store_get_evidence(root, resolved)?
+    let meta_opt = store_get_evidence_side_checked(root, resolved, EVIDENCE_META_SUFFIX)?
+    let .Some(meta_raw) = meta_opt else {
+        fail store_err(.Corrupted, "stored evidence is missing its judgment metadata")
+    }
+    let .Some(meta) = parse_recording_meta(meta_raw) else {
+        fail store_err(.Corrupted, "stored evidence judgment metadata is corrupted")
+    }
+    let witness_opt = store_get_evidence_side_checked(root, resolved, EVIDENCE_WITNESS_SUFFIX)?
+    let witness_tag = match witness_opt {
+        .Some(w) => w
+        .None => ""
+    }
+    let expected_id = make_bounded_id("ev", "$raw|$meta_raw|$witness_tag")
+    if expected_id != resolved {
+        fail store_err(.Corrupted, "stored evidence judgment metadata does not match its evidence id")
+    }
+    (raw, meta)
+}
+
+// Replay from store: every AXIOM-produced evidence item has companion judgment metadata whose
+// bytes are bound into the evidence_id. Missing, unreadable, malformed, or mismatched metadata
+// fails closed instead of silently downgrading to an observation-only result.
+priv fn replay_from_store(root: str, run_id: str) -> ReplayResult needs { std.sys.Fs } fails { StoreError, RecordingError } {
+    let (raw, meta) = load_store_evidence_bundle(root, run_id)?
+    replay_from_raw_with_meta(run_id, raw, meta)?
+}
+
+priv fn render_replay_text(rep: ReplayResult) -> str {
+    let out = std.bytes.Bytes.new()
+    // B02: single coherent header for replay (no duplicated 'AXIOM compare' header)
+    let judgment_note = if rep.observation_only { "observation_only" } else { "judgments_applied=${rep.judgments_applied}" }
+    let source_note = if rep.fixture_origin { " · source=fixture" } else { "" }
+    let safe_run = escape_terminal_text(rep.run_id)
+    let safe_scope = escape_terminal_text(rep.comparison.scope)
+    let safe_status = escape_terminal_text(rep.comparison.status)
+    out.push_str("AXIOM replay · run=$safe_run · scope=$safe_scope · status=$safe_status · exit=${rep.comparison.exit_code} · processes_spawned=${rep.processes_spawned} · $judgment_note$source_note\n")
+    out.push_str(render_report_counts_line(rep.comparison))
+    for c in rep.comparison.cases {
+        let safe_case = escape_terminal_text(c.case_id)
+        match c.category {
+            .NeedsDecision => {
+                out.push_str("case '$safe_case': needs_decision (no winner selected)\n")
+                out.push_str("  input: ${escape_terminal_text(canonical_json(c.input))}\n")
+                for p in c.partitions {
+                    let subjs = escape_terminal_text(std.text.join(p.subjects, ", "))
+                    out.push_str("  partition [$subjs] => ${escape_terminal_text(p.canonical)}\n")
+                }
+            }
+            .Violation => {
+                out.push_str("case '$safe_case': violation\n")
+            }
+            .Inconclusive => {
+                out.push_str("case '$safe_case': inconclusive\n")
+            }
+            .ObservedOk => {}
+            .Skipped => {}
+        }
+    }
+    for s in rep.case_summaries {
+        if s.missing_attempts > 0 {
+            out.push_str("  case '${s.case_id}': missing_attempts=${s.missing_attempts}\n")
+        }
+        if s.applied_rule_id is .Some(rid) {
+            let safe_rule = sanitize_diagnostic(rid)
+            out.push_str("  case '${s.case_id}': applied_rule=$safe_rule\n")
+        }
+        if s.signature is .Some(sig) {
+            let safe_path = sanitize_diagnostic(sig.first_diff_path)
+            out.push_str("  case '${s.case_id}': signature path=$safe_path groups=${sig.partition_groups.len()}\n")
+        }
+    }
+    bound_report_text(out.to_str() ?? "")
+}
+
+// L2: observation-only JSON must keep aggregate counts/status/case categories consistent
+// with the forced inconclusive outcome (never status=inconclusive with counts.ok>0 / ok cases).
+priv fn force_observation_only_comparison(comp: ComparisonResult) -> ComparisonResult {
+    let cases: Vec<CaseOutcome> = []
+    for c in comp.cases {
+        let category = match c.category {
+            .Skipped => CaseCategory.Skipped
+            _ => CaseCategory.Inconclusive
+        }
+        cases.push(CaseOutcome {
+            case_id: c.case_id.clone()
+            input: c.input.clone()
+            category
+            partitions: c.partitions.clone()
+            unstable_subjects: c.unstable_subjects.clone()
+            error_subjects: c.error_subjects.clone()
+            attempts_count: c.attempts_count
+        })
+    }
+    let skipped = comp.counts.skipped
+    let inconclusive = if comp.counts.planned > skipped { comp.counts.planned - skipped } else { 0 }
+    ComparisonResult {
+        scope: comp.scope.clone()
+        domain: comp.domain.clone()
+        policy: comp.policy.clone()
+        counts: ReportCounts {
+            planned: comp.counts.planned
+            ok: 0
+            needs_decision: 0
+            violation: 0
+            inconclusive
+            skipped
+        }
+        exit_code: EXIT_INCONCLUSIVE
+        status: "inconclusive"
+        attempts: comp.attempts
+        cases: move cases
+    }
+}

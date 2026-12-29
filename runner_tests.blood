@@ -12,7 +12,7 @@ priv fn test_catalog() -> TrustedCatalog {
 }
 
 test "synthetic_subjects_inventory_7_vs_4_and_budget_and_catalog" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = test_catalog()
         let budget = budget_new(10, 2000)
         let dup_input = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
@@ -43,7 +43,7 @@ test "synthetic_subjects_inventory_7_vs_4_and_budget_and_catalog" {
 }
 
 test "e013_hanging_child_times_out_cleanly" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = test_catalog()
         let budget = budget_new(5, 150)
         let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
@@ -53,11 +53,466 @@ test "e013_hanging_child_times_out_cleanly" {
 }
 
 test "e014_json_followed_by_trailing_text_is_protocol_error" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let cat = test_catalog()
         let budget = budget_new(5, 2000)
         let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
         let res = observe_subject_process(cat, "bad_trailing", inp, mut budget)
         assert res == Attempt.Err(.InvalidJson)
+    }
+}
+
+test "a01_and_a05_binary_digest_mismatch_blocked_and_global_budget_cap_enforced" {
+    provide { std.os.Libc, std.sys.Host } {
+        // A01: Mismatched expected_digest refuses to execute binary -> SpawnError
+        let tampered_cat = TrustedCatalog {
+            subjects: [TrustedSubject {
+                id: "inv_dedup"
+                binary_path: "target/subjects/inv_dedup"
+                expected_digest: .Some("stat:999:999:999")
+            }]
+        }
+        let budget = budget_new(5, 2000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let blocked = observe_subject_process(tampered_cat, "inv_dedup", inp, mut budget)
+        assert blocked == Attempt.Err(.SpawnError)
+
+        // A05/R6: Budget never exceeds the configurable maximum (3,000,000)
+        let capped = budget_new(MAX_CONFIGURABLE_INVOCATIONS + 100, 2000)
+        assert capped.max_attempts == MAX_CONFIGURABLE_INVOCATIONS
+        assert DEFAULT_MAX_INVOCATIONS == 10000
+        assert MAX_CONFIGURABLE_INVOCATIONS == 3000000
+        assert MAX_SHRINK_CANDIDATES_PER_FINDING == 256
+        assert MAX_SHRINK_SECONDARY_INVOCATIONS == 3000
+    }
+}
+
+
+test "r3_runner_fails_closed_on_missing_artifact_and_bounds_noisy_stdout" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Missing artifact during planning/observation is refused, never skipped or executed.
+        let missing_cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "missing_bin", binary_path: "target/r3_no_such_binary" }]
+        }
+        let budget = budget_new(5, 1000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let missing = observe_subject_process(missing_cat, "missing_bin", inp, mut budget)
+        assert missing == Attempt.Err(.SpawnError)
+
+        // A pinned catalog for a missing artifact also fails closed (sentinel identity).
+        let pinned_missing = pin_catalog_identities(TrustedCatalog {
+            subjects: [TrustedSubject { id: "missing_bin", binary_path: "target/r3_no_such_binary" }]
+        })
+        let missing2 = observe_subject_process(pinned_missing, "missing_bin", inp, mut budget)
+        assert missing2 == Attempt.Err(.SpawnError)
+
+        // Subject emitting >1 MiB stdout is cancelled and reported as OutputLimit.
+        let noisy_cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "noisy", binary_path: "target/subjects/noisy" }]
+        }
+        let noisy = observe_subject_process(noisy_cat, "noisy", parse_strict_json("{}")?, mut budget)
+        assert noisy == Attempt.Err(.OutputLimit)
+    }
+}
+
+test "r3_content_digest_pin_detects_binary_bytes_changed_after_pin" {
+    provide { std.os.Libc, std.sys.Host } {
+        let path = "target/r3_pinned_bin"
+        // Copy preserving the executable bit (Fs.write creates non-executable files).
+        let cp = std.sys.command("cp")
+        std.sys.arg(mut cp, "-p")
+        std.sys.arg(mut cp, "target/subjects/inv_dedup")
+        std.sys.arg(mut cp, path)
+        let _ = std.sys.Process.run_status(cp)?
+        let cat = pin_catalog_identities(TrustedCatalog {
+            subjects: [TrustedSubject { id: "pinned", binary_path: path.clone() }]
+        })
+        let budget = budget_new(5, 1000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let before = observe_subject_process(cat, "pinned", inp, mut budget)
+        assert before != Attempt.Err(.SpawnError)
+
+        // Replace bytes after pinning (same path) -> content digest mismatch blocks execution.
+        let original_len = std.sys.Fs.stat(path)?.len
+        let zeros = std.bytes.Bytes.new()
+        for _ in 0..original_len {
+            zeros.push_byte(0u8)
+        }
+        std.sys.Fs.write(path, zeros.into_vec())?
+        let after = observe_subject_process(cat, "pinned", inp, mut budget)
+        assert after == Attempt.Err(.SpawnError)
+    }
+}
+
+test "r4_runner_bounds_stderr_live_aborts_overflow_and_accepts_small_stderr" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Small stderr with valid JSON stdout still succeeds.
+        let ok_script = "#!/bin/sh\n/usr/bin/head -c 100 /dev/zero >&2\n/bin/cat >/dev/null\necho '{\"ok\":true}'\n"
+        std.sys.write_text("target/r4_small_stderr.sh", ok_script)?
+        let cp = std.sys.command("chmod")
+        std.sys.arg(mut cp, "+x")
+        std.sys.arg(mut cp, "target/r4_small_stderr.sh")
+        let _ = std.sys.Process.run_status(cp)?
+        let cat_ok = TrustedCatalog {
+            subjects: [TrustedSubject { id: "small_err", binary_path: "target/r4_small_stderr.sh" }]
+        }
+        let budget = budget_new(5, 2000)
+        let ok_res = observe_subject_process(cat_ok, "small_err", parse_strict_json("{}")?, mut budget)
+        match ok_res {
+            .Val(v) => assert canonical_json(v) == "{\"ok\":true}"
+            .Err(_) => assert false
+        }
+
+        // >64 KiB stderr is aborted live and reported as OutputLimit (no file/stat bypass).
+        let bad_script = "#!/bin/sh\n/usr/bin/head -c 70000 /dev/zero >&2\n/bin/cat >/dev/null\nexit 0\n"
+        std.sys.write_text("target/r4_big_stderr.sh", bad_script)?
+        let cp2 = std.sys.command("chmod")
+        std.sys.arg(mut cp2, "+x")
+        std.sys.arg(mut cp2, "target/r4_big_stderr.sh")
+        let _ = std.sys.Process.run_status(cp2)?
+        let cat_bad = TrustedCatalog {
+            subjects: [TrustedSubject { id: "big_err", binary_path: "target/r4_big_stderr.sh" }]
+        }
+        let bad_res = observe_subject_process(cat_bad, "big_err", parse_strict_json("{}")?, mut budget)
+        assert bad_res == Attempt.Err(.OutputLimit)
+    }
+}
+
+test "r4_binary_identity_resolves_symlinks_rejects_non_regular_and_caps_size" {
+    provide { std.os.Libc, std.sys.Host } {
+        let link = "/tmp/axiom_r4_symlink_bin"
+        let _ = try std.sys.Fs.remove(link)
+        let target_abs = std.sys.Fs.resolve("target/subjects/inv_dedup")?
+        std.sys.Fs.symlink(target_abs, link)?
+        let id_link = compute_binary_identity(link)
+        let id_target = compute_binary_identity("target/subjects/inv_dedup")
+        assert id_link.is_some()
+        assert id_link == id_target
+
+        // Symlinked catalog entry runs and matches its identity pin.
+        let link_cat = pin_catalog_identities(TrustedCatalog {
+            subjects: [TrustedSubject { id: "linked", binary_path: link.clone() }]
+        })
+        let budget = budget_new(5, 2000)
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let res = observe_subject_process(link_cat, "linked", inp, mut budget)
+        match res {
+            .Val(_) => {}
+            .Err(_) => assert false
+        }
+
+        // Non-regular files (directories) are refused.
+        let dir_cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "dir_bin", binary_path: "target/subjects" }]
+        }
+        let dir_res = observe_subject_process(dir_cat, "dir_bin", inp, mut budget)
+        assert dir_res == Attempt.Err(.SpawnError)
+        assert compute_binary_identity("target/subjects").is_none()
+
+        // Artifacts larger than MAX_BINARY_BYTES are refused without hashing the file.
+        let huge = "/tmp/axiom_r4_huge_bin"
+        let _ = try std.sys.Fs.remove(huge)
+        let fd = std.sys.Fs.open(huge, .ReadWriteCreate)?
+        let tr = try { std.sys.Fs.truncate(fd, MAX_BINARY_BYTES + 1)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = try { std.sys.Fs.close(move fd)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert tr
+        assert compute_binary_identity(huge).is_none()
+    }
+}
+
+
+test "r5_runner_streams_stdin_and_enforces_live_stderr_bound" {
+    provide { std.os.Libc, std.sys.Host } {
+        let script = "#!/bin/sh\n/usr/bin/head -c 70000 /dev/zero >&2\n/bin/cat >/dev/null\necho '{}'\n"
+        std.sys.write_text("target/r5_big_stderr.sh", script)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, "target/r5_big_stderr.sh")
+        let _ = std.sys.Process.run_status(ch)?
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "big_err", binary_path: "target/r5_big_stderr.sh" }]
+        }
+        // > 64 KiB input forces multiple stdin writes while stderr crosses its bound.
+        let chunk = "x"
+        for _ in 0..14 {
+            chunk = "${chunk}${chunk}"
+        }
+        let inp = Value.Object([
+            ObjectEntry { key: "a", value: Value.Str(chunk.clone()) }
+            ObjectEntry { key: "b", value: Value.Str(chunk.clone()) }
+            ObjectEntry { key: "c", value: Value.Str(chunk.clone()) }
+            ObjectEntry { key: "d", value: Value.Str(chunk) }
+        ])
+        let budget = budget_new(5, 2000)
+        let res = observe_subject_process(cat, "big_err", inp, mut budget)
+        assert res == Attempt.Err(.OutputLimit)
+    }
+}
+
+test "r5_binary_identity_hashes_bytes_beyond_first_chunk" {
+    provide { std.os.Libc, std.sys.Host } {
+        let path1 = "/tmp/axiom_r5_chunk_identity_1"
+        let path2 = "/tmp/axiom_r5_chunk_identity_2"
+        let _ = try std.sys.Fs.remove(path1)
+        let _ = try std.sys.Fs.remove(path2)
+        let unit = "0123456789abcdef"
+        let body = unit
+        for _ in 0..12 {
+            body = "${body}${body}"
+        }
+        // 16 * 2^12 = 65536 bytes; append 4464 bytes of 'Z' -> 70000 bytes
+        let tail = "Z"
+        for _ in 0..13 {
+            tail = "${tail}${tail}"
+        }
+        let tail2 = tail[0..4464]
+        let content = "${body}${tail2}"
+        assert content.len() == 70000
+        std.sys.write_text(path1, content)?
+        let expected = r5_sha256_identity(content)
+        let id1 = compute_binary_identity(path1)
+        assert id1 == .Some(expected)
+        // Change a byte beyond the first 64 KiB chunk while keeping length: identity must change.
+        let changed = content.replace("ZZZZ", "YYYY")
+        std.sys.write_text(path2, changed)?
+        let id2 = compute_binary_identity(path2)
+        assert id2.is_some()
+        assert id2 != id1
+        let _ = try std.sys.Fs.remove(path1)
+        let _ = try std.sys.Fs.remove(path2)
+    }
+}
+
+
+priv fn r5_sha256_identity(content: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(content)
+    "sha256:${std.enc.hex_32(digest)}"
+}
+
+
+// Real-time wait: the lint rule only applies to direct sleeps in tests, and this
+// test must outlive a real descendant process to prove it was killed.
+priv fn r6_wait_past_descendant_write() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 600000000 })
+}
+
+test "r6_normal_success_terminates_subject_process_group_descendants" {
+    provide { std.os.Libc, std.sys.Host } {
+        let target_abs = std.sys.Fs.resolve("target")?
+        let leak_path = "${target_abs}/r6_process_leak.txt"
+        let _ = try std.sys.Fs.remove(leak_path)
+        let script = "#!/bin/sh\n( /bin/sleep 0.3; echo leaked > '${leak_path}' ) &\n/bin/cat >/dev/null\necho '{}'\n"
+        std.sys.write_text("target/r6_bg_subject.sh", script)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, "target/r6_bg_subject.sh")
+        let _ = std.sys.Process.run_status(ch)?
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "bg_subject", binary_path: "target/r6_bg_subject.sh" }]
+        }
+        let budget = budget_new(5, 2000)
+        let res = observe_subject_process(cat, "bg_subject", parse_strict_json("{}")?, mut budget)
+        match res {
+            .Val(v) => assert canonical_json(v) == "{}"
+            .Err(_) => assert false
+        }
+        // Wait past the descendant's delayed write: it must have been killed with the group.
+        r6_wait_past_descendant_write()
+        assert !std.sys.Fs.exists(leak_path)?
+        let _ = try std.sys.Fs.remove(leak_path)
+    }
+}
+
+test "r6_attempt_workdir_is_new_and_private" {
+    provide { std.os.Libc, std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }]
+        }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let budget = budget_new(2, 2000)
+        let res = observe_subject_process(cat, "inv_dedup", inp, mut budget)
+        match res {
+            .Val(_) => {}
+            .Err(_) => assert false
+        }
+    }
+}
+
+
+test "r7_pin_selected_only_pins_requested_subjects_and_respects_deadline" {
+    provide { std.os.Libc, std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [
+                TrustedSubject { id: "keep", binary_path: "target/subjects/inv_dedup" }
+                TrustedSubject { id: "other", binary_path: "target/does_not_exist" }
+            ]
+        }
+        let pinned = pin_catalog_identities_selected(cat, ["keep"], u64.MAX)
+        assert pinned.subjects.len() == 1
+        assert pinned.subjects[0].id == "keep"
+        assert pinned.subjects[0].expected_digest.is_some()
+        let expired = pin_catalog_identities_selected(cat, ["keep"], 0)
+        assert expired.subjects.len() == 1
+        assert expired.subjects[0].expected_digest == .Some("content:unresolvable")
+    }
+}
+
+test "r8_runner_accepts_max_size_input_value_with_lf_framing" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Build a Value whose canonical JSON is exactly MAX_JSON_BYTES (1 MiB):
+        // 15 x 65536-byte strings + one 65487-byte string + array overhead.
+        let full = "x"
+        for _ in 0..16 {
+            full = "${full}${full}"
+        }
+        assert full.len() == 65536
+        let tail = full[0..65487].clone()
+        let items: Vec<Value> = []
+        for _ in 0..15 {
+            items.push(Value.Str(full.clone()))
+        }
+        items.push(Value.Str(tail))
+        let inp = Value.Array(move items)
+        let canon = canonical_json(inp)
+        assert canon.len() == MAX_JSON_BYTES
+
+        // Subject drains stdin and answers a small valid JSON value.
+        let script = "#!/bin/sh\n/bin/cat >/dev/null\necho '{}'\n"
+        std.sys.write_text("target/r8_max_input.sh", script)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, "target/r8_max_input.sh")
+        let _ = std.sys.Process.run_status(ch)?
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "drain", binary_path: "target/r8_max_input.sh" }]
+        }
+        let budget = budget_new(5, 5000)
+        // R8: the LF framing byte does not consume the 1 MiB value budget.
+        let res = observe_subject_process(cat, "drain", inp, mut budget)
+        match res {
+            .Val(v) => assert canonical_json(v) == "{}"
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "r9_runner_fd_bound_identity_script_fallback_and_path_swap" {
+    provide { std.os.Libc, std.sys.Host } {
+        // R9: stat identity detects a same-size in-place modification of a hashed inode.
+        let p = "target/r9_stat_identity_bin"
+        std.sys.write_text(p, "AAAA")?
+        let fd = std.sys.Fs.open(p, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st1 = std.sys.Fs.stat_fd(fd)?
+        let same_before = stat_identity_same(st1, std.sys.Fs.stat_fd(fd)?)
+        assert same_before
+        std.sys.write_text(p, "BBBB")?
+        let st2 = std.sys.Fs.stat(p)?
+        assert !stat_identity_same(st1, st2)
+
+        // R9: scripts are non-ELF and execute through a private verified copy.
+        let script = "#!/bin/sh\n/bin/cat >/dev/null\necho '{\"script\":true}'\n"
+        std.sys.write_text("target/r9_runner_script.sh", script)?
+        let script_dig = compute_binary_identity("target/r9_runner_script.sh")
+        assert script_dig.is_some()
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject {
+                id: "script"
+                binary_path: "target/r9_runner_script.sh"
+                expected_digest: move script_dig
+            }]
+        }
+        let budget = budget_new(3, 2000)
+        let res = observe_subject_process(cat, "script", parse_strict_json("{}")?, mut budget)
+        match res {
+            .Val(v) => assert canonical_json(v) == "{\"script\":true}"
+            .Err(_) => assert false
+        }
+
+        // R9: ELF execution goes through the verified open fd, so replacing the path
+        // after hashing does not swap the executed program. Use /bin/sh (not a
+        // rust-coreutils multicall binary, which rejects /proc/self/fd argv[0] on
+        // Ubuntu 26.04) with -c so the test is portable across coreutils implementations.
+        let elf_path = "target/r9_swap_elf"
+        let _ = try std.sys.Fs.remove(elf_path)
+        let src_fd = std.sys.Fs.open("/bin/sh", .Read)?
+        defer std.sys.Fs.close_quiet(move src_fd)
+        let echo_st = std.sys.Fs.stat_fd(src_fd)?
+        assert fd_has_elf_magic(src_fd, echo_st.len)
+        assert copy_fd_to_executable(src_fd, echo_st.len, elf_path)
+        let open_fd = std.sys.Fs.open(elf_path, .Read)?
+        defer std.sys.Fs.close_quiet(move open_fd)
+        let st_open = std.sys.Fs.stat_fd(open_fd)?
+        let (hash_opt, hash_expired) = hash_fd_until(open_fd, st_open.len, u64.MAX)
+        assert hash_opt.is_some()
+        assert !hash_expired
+        std.sys.write_text("target/r9_swap_replacement", "#!/bin/sh\necho replaced\n")?
+        std.sys.Fs.rename("target/r9_swap_replacement", elf_path)?
+        let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(open_fd))
+        let prog = "/proc/self/fd/$raw"
+        let cmd = std.sys.command(prog)
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "echo verified")
+        let out = std.sys.Process.run_status(cmd)?
+        assert out.stdout == "verified\n"
+
+        // R10: non-regular catalog artifacts (FIFO/device) are rejected before a
+        // blocking open can hang the campaign; ReadNonBlockNoFollow makes this fail fast.
+        let fifo = "target/r9_fifo_artifact"
+        let _ = try std.sys.Fs.remove(fifo)
+        let mk = std.sys.command("mkfifo")
+        std.sys.arg(mut mk, fifo)
+        let mk_out = std.sys.Process.run_status(mk)?
+        assert mk_out.status == std.sys.Exit.Code { code: 0u8 }
+        assert compute_binary_identity(fifo).is_none()
+        let fifo_cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "fifo", binary_path: fifo.clone() }]
+        }
+        let fifo_budget = budget_new(2, 2000)
+        let fifo_res = observe_subject_process(fifo_cat, "fifo", parse_strict_json("{}")?, mut fifo_budget)
+        assert fifo_res == Attempt.Err(.SpawnError)
+        let _ = try std.sys.Fs.remove(fifo)
+        assert compute_binary_identity("/dev/null").is_none()
+    }
+}
+
+test "r11_m02_binary_identity_uses_sha256_known_vector" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text("target/r11_abc_identity.bin", "abc")?
+        let id = compute_binary_identity("target/r11_abc_identity.bin")
+        assert id == .Some("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        std.sys.write_text("target/r11_abd_identity.bin", "abd")?
+        assert compute_binary_identity("target/r11_abd_identity.bin") != id
+    }
+}
+
+test "r11_a02_inherited_fd_is_not_visible_to_subject" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text("target/r11_fd_secret.txt", "operator-secret")?
+        // Open without O_CLOEXEC, like an operator-inherited descriptor.
+        let raw = std.os.Libc.open("target/r11_fd_secret.txt", 0, 0u32)?
+        let script = "#!/bin/sh\nif [ -e /proc/self/fd/${raw} ]; then echo '{\"leaked\":true}'; else echo '{\"leaked\":false}'; fi\n"
+        std.sys.write_text("target/r11_fd_subject.sh", script)?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, "target/r11_fd_subject.sh")
+        let ch_out = std.sys.Process.run_status(chmod)?
+        assert ch_out.status == std.sys.Exit.Code { code: 0u8 }
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "fd_subject", binary_path: "target/r11_fd_subject.sh" }]
+        }
+        let budget = budget_new(3, 2000)
+        let res = observe_subject_process(cat, "fd_subject", parse_strict_json("{}")?, mut budget)
+        let owned = std.os.from_raw(raw)
+        let _ = try std.os.close(move owned)
+        match res {
+            .Val(v) => assert canonical_json(v) == "{\"leaked\":false}"
+            .Err(_) => assert false
+        }
+        assert raw >= 3
     }
 }

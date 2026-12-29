@@ -1,0 +1,838 @@
+namespace axiom
+
+priv fn make_confirm_event(eid: str, stock_val: i64) -> DecisionEvent {
+    DecisionEvent {
+        event_id: eid.clone()
+        rule_scope: RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        base_head: "genesis"
+        case_id: "duplicate"
+        input: Value.Object([ObjectEntry { key: "initial_stock", value: Value.Int(10) }])
+        approval_ref: "demo_review_01"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(Value.Object([ObjectEntry { key: "stock", value: Value.Int(stock_val) }]))
+    }
+}
+
+test "e035_idempotent_retry_produces_single_active_rule_and_supports_supersede_revoke" {
+    let log = event_log_new()
+    let e1 = make_confirm_event("e1", 7)
+
+    // Append twice (retry after crash) -> exactly 1 event and 1 active rule
+    event_log_append(mut log, e1, .FixtureDemo)?
+    event_log_append(mut log, e1, .FixtureDemo)?
+    assert log.events.len() == 1
+
+    let active1 = event_log_fold_active(log)
+    assert active1.rules.len() == 1
+    assert active1.rules[0].rule_id == "e1"
+    assert active1.rules[0].expected_canonical == "{\"stock\":7}"
+
+    // Supersede e1 -> e2 with {"stock":6}
+    let e2 = DecisionEvent {
+        event_id: "e2"
+        rule_scope: e1.rule_scope.clone()
+        base_head: "e1"
+        case_id: "duplicate"
+        input: e1.input.clone()
+        approval_ref: "demo_review_02"
+        origin: .Fixture
+        action: .Supersede
+        previous: .Some("e1")
+        expected: .Some(Value.Object([ObjectEntry { key: "stock", value: Value.Int(6) }]))
+    }
+    event_log_append(mut log, e2, .FixtureDemo)?
+    let active2 = event_log_fold_active(log)
+    assert active2.rules.len() == 1
+    assert active2.rules[0].rule_id == "e2"
+    assert active2.rules[0].expected_canonical == "{\"stock\":6}"
+
+    // Revoke e2 -> e3 -> 0 active rules
+    let e3 = DecisionEvent {
+        event_id: "e3"
+        rule_scope: e1.rule_scope.clone()
+        base_head: "e2"
+        case_id: "duplicate"
+        input: e1.input.clone()
+        approval_ref: "demo_review_03"
+        origin: .Fixture
+        action: .Revoke
+        previous: .Some("e2")
+        expected: .None
+    }
+    event_log_append(mut log, e3, .FixtureDemo)?
+    let active3 = event_log_fold_active(log)
+    assert active3.rules.len() == 0
+}
+
+test "e036_same_event_id_different_body_conflicts_without_overwriting_and_detects_bifurcation" {
+    let log = event_log_new()
+    let e1 = make_confirm_event("e1", 7)
+    let e1_tampered = make_confirm_event("e1", 4)
+
+    event_log_append(mut log, e1, .FixtureDemo)?
+
+    // E036: Same event_id with different body -> IdConflict, original preserved
+    let conflict = try event_log_append(mut log, e1_tampered, .FixtureDemo)
+    match conflict {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .IdConflict
+    }
+    assert log.events.len() == 1
+    assert event_log_fold_active(log).rules[0].expected_canonical == "{\"stock\":7}"
+
+    // Bifurcation: second confirm on same CaseIdentity while e1 is active -> Bifurcation
+    let e_fork = DecisionEvent {
+        event_id: "e_fork"
+        rule_scope: e1.rule_scope.clone()
+        base_head: "e1"
+        case_id: "duplicate"
+        input: e1.input.clone()
+        approval_ref: "demo_review_fork"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(Value.Object([ObjectEntry { key: "stock", value: Value.Int(4) }]))
+    }
+    let fork_res = try event_log_append(mut log, e_fork, .FixtureDemo)
+    match fork_res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .Bifurcation
+    }
+
+    // C03 regression: second confirm on a DIFFERENT input still citing stale base_head="genesis" -> StaleBaseHead
+    let e_stale = DecisionEvent {
+        event_id: "e_stale"
+        rule_scope: e1.rule_scope.clone()
+        base_head: "genesis"
+        case_id: "other_case"
+        input: Value.Object([ObjectEntry { key: "initial_stock", value: Value.Int(99) }])
+        approval_ref: "demo_review_stale"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(Value.Object([ObjectEntry { key: "stock", value: Value.Int(99) }]))
+    }
+    let stale_res = try event_log_append(mut log, e_stale, .FixtureDemo)
+    match stale_res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .StaleBaseHead
+    }
+
+    // Fixture event rejected in Production
+    let prod_log = event_log_new()
+    let prod_res = try event_log_append(mut prod_log, e1, .Production)
+    match prod_res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .FixtureNotAllowedInProduction
+    }
+}
+
+test "e035_parse_official_decision_demo_fixture_and_roundtrip" {
+    provide { std.os.Libc, std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/decision-demo.json")?
+        let ev = parse_decision_event(raw)?
+        assert ev.event_id == "e1"
+        assert ev.rule_scope.scope == "inventario"
+        assert ev.origin == .Fixture
+        assert ev.action == .Confirm
+        assert ev.previous.is_none()
+
+        let encoded = render_decision_event_json(ev)
+        let reparsed = parse_decision_event(encoded)?
+        assert reparsed == ev
+    }
+}
+
+test "m04_idempotent_retry_preserves_physical_previous_generation" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/test_m04_store"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10}")?
+        let inp2 = parse_strict_json("{\"initial_stock\":20}")?
+
+        let e1 = DecisionEvent {
+            event_id: "e1"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp1.clone()
+            approval_ref: "demo_m04_1"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":7}")?)
+        }
+        let e2 = DecisionEvent {
+            event_id: "e2"
+            rule_scope: rs
+            base_head: "e1"
+            case_id: "c2"
+            input: inp2.clone()
+            approval_ref: "demo_m04_2"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":17}")?)
+        }
+        let _ = confirm_fixture_proposal(root, Proposal { proposal_id: "p1", rule_scope: e1.rule_scope.clone(), base_head: "genesis", case_id: "c1", input: inp1.clone(), expected: parse_strict_json("{\"stock\":7}")?, status: "proposed" }, "e1", "demo_m04_1", .FixtureDemo)?
+        let _ = confirm_fixture_proposal(root, Proposal { proposal_id: "p2", rule_scope: e2.rule_scope.clone(), base_head: "e1", case_id: "c2", input: inp2.clone(), expected: parse_strict_json("{\"stock\":17}")?, status: "proposed" }, "e2", "demo_m04_2", .FixtureDemo)?
+        let log_path = decision_log_path(root)
+        let prev_path = decision_prev_log_path(root)
+        // After e2: current has e1+e2; previous generation is e1 only
+        let after_e2 = std.sys.Fs.read_text(log_path)?
+        let prev_after_e2 = std.sys.Fs.read_text(prev_path)?
+        assert prev_after_e2.contains("\"e1\"")
+        assert !prev_after_e2.contains("\"e2\"")
+
+        // M04: Retry e2 with exactly the same content -> no-op, neither current nor
+        // previous generation changes (the e1 generation must remain recoverable)
+        let retry_log = confirm_fixture_proposal(root, Proposal { proposal_id: "p2", rule_scope: e2.rule_scope.clone(), base_head: "e1", case_id: "c2", input: inp2.clone(), expected: parse_strict_json("{\"stock\":17}")?, status: "proposed" }, "e2", "demo_m04_2", .FixtureDemo)?
+        assert retry_log.events.len() == 2
+        let after_retry = std.sys.Fs.read_text(log_path)?
+        let prev_after_retry = std.sys.Fs.read_text(prev_path)?
+        assert after_retry == after_e2
+        assert prev_after_retry == prev_after_e2
+        assert prev_after_retry == prev_after_e2
+    }
+}
+
+test "m05_genesis_is_forbidden_as_a_real_event_id" {
+    let log = event_log_new()
+    let e = make_confirm_event("genesis", 7)
+    let res = try event_log_append(mut log, e, .FixtureDemo)
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .InvalidEvent
+    }
+}
+
+test "m03_backup_generation_failure_aborts_without_publishing" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/test_m03_store"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10}")?
+        let _ = confirm_fixture_proposal(
+            root,
+            Proposal { proposal_id: "p1", rule_scope: rs.clone(), base_head: "genesis", case_id: "c1", input: inp1.clone(), expected: parse_strict_json("{\"stock\":7}")?, status: "proposed" },
+            "e1",
+            "demo_m03_1",
+            .FixtureDemo,
+        )?
+        let log_path = decision_log_path(root)
+        let before = std.sys.Fs.read_text(log_path)?
+        // Occupy the backup path with a directory so preserving the previous generation fails
+        let prev_path = decision_prev_log_path(root)
+        std.sys.Fs.make_dir_all(prev_path)?
+        let inp2 = parse_strict_json("{\"initial_stock\":20}")?
+        let exp2 = parse_strict_json("{\"stock\":17}")?
+        let prop2 = Proposal { proposal_id: "p2", rule_scope: rs.clone(), base_head: "e1", case_id: "c2", input: inp2.clone(), expected: exp2, status: "proposed" }
+        let res: Result<EventLog, StoreError> = try { .Ok(confirm_fixture_proposal(
+            root,
+            prop2,
+            "e2",
+            "demo_m03_2",
+            .FixtureDemo,
+        )?) } catch {
+            ApprovalError { .. } => .Err(store_err(.Unauthorized, "unexpected approval error"))
+            EventLogError { .. } => .Err(store_err(.Corrupted, "unexpected event log error"))
+            StoreError { message, .. } => .Err(store_err(.IoFailure, message))
+        }
+        // M03: the operation must abort rather than publish without a recovery copy
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("previous") || e.message.contains("preserve")
+        }
+        // The previous generation must be untouched
+        let after = std.sys.Fs.read_text(log_path)?
+        assert after == before
+    }
+}
+
+test "r3_decision_log_missing_empty_or_duplicated_fails_closed" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/test_r3_log_integrity"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10}")?
+        let prop = Proposal {
+            proposal_id: "p_r3"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(root, prop, "e_r3", "demo_r3", .FixtureDemo)?
+        let log_path = decision_log_path(root)
+        let log_json = std.sys.Fs.read_text(log_path)?
+
+        // Missing events.json with lock/marker present must be corruption, not empty.
+        std.sys.Fs.remove(log_path)?
+        let missing = try decision_store_load_verified(root, .FixtureDemo, .None)
+        match missing {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+
+        // Replacing events.json with an empty log while the store has a lock is corruption.
+        std.sys.write_text(log_path, "{\"format\":\"decision_log/1\",\"events\":[]}")?
+        let emptied = try decision_store_load_verified(root, .FixtureDemo, .None)
+        match emptied {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+
+        // Duplicate identical physical event in events.json is corruption (not silent dedupe).
+        let ev = DecisionEvent {
+            event_id: "e_dup"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp
+            approval_ref: "demo_dup"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":7}")?)
+        }
+        let ej = render_decision_event_json(ev)
+        std.sys.write_text(log_path, "{\"format\":\"decision_log/1\",\"events\":[${ej},${ej}]}")?
+        let duplicated = try decision_store_load_verified(root, .FixtureDemo, .None)
+        match duplicated {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+        // Sanity: the original single-event generation is still valid bytes.
+        assert log_json.contains("\"e_r3\"")
+    }
+}
+
+test "r3_decision_previous_generation_must_be_prefix_of_current" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/test_r3_prev_prefix"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10}")?
+        let inp2 = parse_strict_json("{\"initial_stock\":20}")?
+        let e1_prop = Proposal { proposal_id: "p1", rule_scope: rs.clone(), base_head: "genesis", case_id: "c1", input: inp1.clone(), expected: parse_strict_json("{\"stock\":7}")?, status: "proposed" }
+        let _ = confirm_fixture_proposal(root, e1_prop, "e1", "demo_prev_1", .FixtureDemo)?
+        let e2_prop = Proposal { proposal_id: "p2", rule_scope: rs.clone(), base_head: "e1", case_id: "c2", input: inp2.clone(), expected: parse_strict_json("{\"stock\":17}")?, status: "proposed" }
+        let _ = confirm_fixture_proposal(root, e2_prop, "e2", "demo_prev_2", .FixtureDemo)?
+
+        // Valid state loads with previous generation as prefix.
+        let ok = decision_store_load_verified(root, .FixtureDemo, .None)?
+        assert ok.events.len() == 2
+
+        // Tamper previous generation so it is no longer a prefix of current.
+        let e2 = DecisionEvent {
+            event_id: "e2"
+            rule_scope: rs
+            base_head: "e1"
+            case_id: "c2"
+            input: inp2
+            approval_ref: "demo_prev_2"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":17}")?)
+        }
+        let ej2 = render_decision_event_json(e2)
+        std.sys.write_text(decision_prev_log_path(root), "{\"format\":\"decision_log/1\",\"events\":[${ej2}]}")?
+        let tampered = try decision_store_load_verified(root, .FixtureDemo, .None)
+        match tampered {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "r4_confirm_fixture_failure_never_poisons_store_and_missing_log_signs_fail_closed" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+
+        // Fresh store: an event that fails pre-flight validation creates no lock/marker.
+        let fresh = "target/test_r4_fixture_rollback"
+        let _ = try std.sys.Fs.remove_tree(fresh)
+        let bad_prop = Proposal {
+            proposal_id: "p_bad"
+            rule_scope: rs.clone()
+            base_head: "not_genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let failed = try { let _ = confirm_fixture_proposal(fresh, bad_prop, "e_bad", "demo_bad", .FixtureDemo)?; false } catch {
+            ApprovalError { .. } => true
+            StoreError { .. } => true
+            EventLogError { .. } => true
+        }
+        assert failed
+        assert !std.sys.Fs.exists(decision_fixture_marker_path(fresh))?
+        assert !std.sys.Fs.exists(decision_lock_path(fresh))?
+        assert !std.sys.Fs.exists(decision_log_path(fresh))?
+
+        // The same store is still usable for a valid fixture confirmation.
+        let good_prop = Proposal {
+            proposal_id: "p_good"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(fresh, good_prop, "e_good", "demo_good", .FixtureDemo)?
+        assert decision_store_load_verified(fresh, .FixtureDemo, .None)?.events.len() == 1
+
+        // Production store: a failed fixture confirmation must never leave a fixture marker.
+        let prod = "target/test_r4_prod_not_poisoned"
+        let _ = try std.sys.Fs.remove_tree(prod)
+        let prod_prop = Proposal {
+            proposal_id: "p_prod_r4"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_prod_r4"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let prod_proof = issue_approval_proof(prod_prop, "review_r4", .Reviewed)?
+        let _ = confirm_proposal_to_store(
+            prod,
+            prod_prop,
+            "e_prod_r4",
+            "review_r4",
+            ApprovalSource { proofs: [prod_proof] },
+            .Production,
+        )?
+        let bad_fix = Proposal {
+            proposal_id: "p_bad_fix"
+            rule_scope: rs.clone()
+            base_head: "stale_head"
+            case_id: "c_other"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let fix_failed = try { let _ = confirm_fixture_proposal(prod, bad_fix, "e_bad_fix", "demo_bad_fix", .FixtureDemo)?; false } catch {
+            ApprovalError { .. } => true
+            StoreError { .. } => true
+            EventLogError { .. } => true
+        }
+        assert fix_failed
+        assert !std.sys.Fs.exists(decision_fixture_marker_path(prod))?
+
+        // Production load still succeeds with its independent event proof (store not poisoned).
+        let prod_ev = DecisionEvent {
+            event_id: "e_prod_r4"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_prod_r4"
+            input: inp.clone()
+            approval_ref: "review_r4"
+            origin: .Reviewed
+            action: .Confirm
+            previous: .None
+            expected: .Some(exp.clone())
+        }
+        let prod_event_proof = issue_event_approval_proof(prod_ev, .Reviewed)?
+        let reloaded = decision_store_load_verified(
+            prod,
+            .Production,
+            .Some(ApprovalSource { proofs: [prod_event_proof] }),
+        )?
+        assert reloaded.events.len() == 1
+
+        // Missing events.json with any single history sign fails closed.
+        let signs = "target/test_r4_missing_log_signs"
+        let _ = try std.sys.Fs.remove_tree(signs)
+        std.sys.Fs.create_dir_mode(signs, 448u32)?
+        std.sys.Fs.create_dir_mode("${signs}/decisions", 448u32)?
+        std.sys.write_text(decision_fixture_marker_path(signs), "fixture-demo\n")?
+        let m = try decision_store_load_verified(signs, .FixtureDemo, .None)
+        match m {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+        std.sys.Fs.remove(decision_fixture_marker_path(signs))?
+        // R5: an orphan lock file alone (e.g. failed fresh append) must NOT poison the store.
+        std.sys.write_text(decision_lock_path(signs), "")?
+        let l = try decision_store_load_verified(signs, .FixtureDemo, .None)
+        match l {
+            .Ok(loaded) => assert loaded.events.len() == 0
+            .Err(_) => assert false
+        }
+        std.sys.Fs.remove(decision_lock_path(signs))?
+        std.sys.write_text(decision_initialized_path(signs), "decision-store/1\n")?
+        let i = try decision_store_load_verified(signs, .FixtureDemo, .None)
+        match i {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+        std.sys.Fs.remove(decision_initialized_path(signs))?
+        std.sys.write_text(decision_prev_log_path(signs), "{\"format\":\"decision_log/1\",\"events\":[]}")?
+        let p = try decision_store_load_verified(signs, .FixtureDemo, .None)
+        match p {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+
+test "r5_missing_previous_generation_after_multi_event_log_fails_closed" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r5_prev_required"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r5_1", .FixtureDemo)?
+        let p2 = Proposal {
+            proposal_id: "p2"
+            rule_scope: rs
+            base_head: "e1"
+            case_id: "c2"
+            input: parse_strict_json("{\"initial\":20}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p2, "e2", "demo_r5_2", .FixtureDemo)?
+        assert std.sys.Fs.exists(decision_prev_log_path(store))?
+        std.sys.Fs.remove(decision_prev_log_path(store))?
+        let loaded = try decision_store_load_verified(store, .FixtureDemo, .None)
+        match loaded {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "r5_lock_only_fresh_store_is_usable_and_lock_is_never_unlinked" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r5_lock_only"
+        let _ = try std.sys.Fs.remove_tree(store)
+        std.sys.Fs.create_dir_mode(store, 448u32)?
+        std.sys.Fs.create_dir_mode("${store}/decisions", 448u32)?
+        let lock_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(decision_lock_path(store)), .ReadWriteCreate, 384u32)?
+        std.sys.Fs.close(move lock_fd)?
+        for i in 0..3 {
+            let prop = Proposal {
+                proposal_id: "p_${i}"
+                rule_scope: rs.clone()
+                base_head: if i == 0 { "genesis" } else { "e${i - 1}" }
+                case_id: "c${i}"
+                input: parse_strict_json("{\"initial\":${10 + i}}")?
+                expected: exp.clone()
+                status: "proposed"
+            }
+            let _ = confirm_fixture_proposal(store, prop, "e${i}", "demo_r5_${i}", .FixtureDemo)?
+            assert std.sys.Fs.exists(decision_lock_path(store))?
+        }
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 3
+    }
+}
+
+
+test "r5_post_lock_validation_failure_leaves_fresh_store_usable" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let store = "target/test_r5_post_lock_fail"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let big = "x"
+        for _ in 0..16 {
+            big = "${big}${big}"
+        }
+        let huge_entries: Vec<ObjectEntry> = []
+        for i in 0..16 {
+            huge_entries.push(ObjectEntry { key: "k${i}", value: Value.Str(big.clone()) })
+        }
+        let huge_prop = Proposal {
+            proposal_id: "p_huge"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_huge"
+            input: Value.Object(move huge_entries)
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let failed = try {
+            let _ = confirm_fixture_proposal(store, huge_prop, "e_huge", "demo_huge", .FixtureDemo)?
+            false
+        } catch {
+            StoreError { .. } => true
+            EventLogError { .. } => true
+            ApprovalError { .. } => true
+        }
+        assert failed
+        assert !std.sys.Fs.exists(decision_fixture_marker_path(store))?
+        assert !std.sys.Fs.exists(decision_initialized_path(store))?
+        assert !std.sys.Fs.exists(decision_log_path(store))?
+
+        // The same fresh store is still usable after the failed attempt (orphan lock tolerated).
+        let good_prop = Proposal {
+            proposal_id: "p_after_fail"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c_after"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, good_prop, "e_after", "demo_after", .FixtureDemo)?
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+    }
+}
+
+
+test "r6_prev_equal_current_is_accepted_as_interrupted_backup_and_store_remains_usable" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r6_prev_equal"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r6_1", .FixtureDemo)?
+        // Simulate a crash after writing events.prev.json and before publishing events.json:
+        // both files contain the same single-event generation.
+        let raw = std.sys.Fs.read_text(decision_log_path(store))?
+        std.sys.write_text(decision_prev_log_path(store), raw)?
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+        // A subsequent append still succeeds starting from that valid state.
+        let p2 = Proposal {
+            proposal_id: "p2"
+            rule_scope: rs
+            base_head: "e1"
+            case_id: "c2"
+            input: parse_strict_json("{\"initial\":20}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p2, "e2", "demo_r6_2", .FixtureDemo)?
+        let loaded2 = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded2.events.len() == 2
+    }
+}
+
+test "r6_empty_current_with_nonempty_prev_and_no_lock_fails_closed_without_trap" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r6_empty_prev"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r6_empty", .FixtureDemo)?
+        let raw = std.sys.Fs.read_text(decision_log_path(store))?
+        std.sys.write_text(decision_prev_log_path(store), raw)?
+        std.sys.write_text(decision_log_path(store), "{\"format\":\"decision_log/1\",\"events\":[]}")?
+        let _ = try std.sys.Fs.remove(decision_lock_path(store))
+        let loaded = try decision_store_load_verified(store, .FixtureDemo, .None)
+        match loaded {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "r6_legacy_store_backfills_initialize_marker_and_detects_later_log_loss" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r6_legacy_backfill"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r6_legacy", .FixtureDemo)?
+        // Simulate a pre-R5 store: only events.json/lock exist, no .initialized.
+        let _ = try std.sys.Fs.remove(decision_initialized_path(store))
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+        assert std.sys.Fs.exists(decision_initialized_path(store))?
+        // Losing the single-event log is now detected as corruption.
+        let _ = try std.sys.Fs.remove(decision_log_path(store))
+        let missing = try decision_store_load_verified(store, .FixtureDemo, .None)
+        match missing {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "r6_log_without_markers_is_valid_and_backfills_markers_but_stays_isolated_in_production" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r6_log_no_markers"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r6_markers", .FixtureDemo)?
+        // Simulate a crash after publishing the log but before markers.
+        let _ = try std.sys.Fs.remove(decision_initialized_path(store))
+        let _ = try std.sys.Fs.remove(decision_fixture_marker_path(store))
+        // Production refuses fixture-origin events even without the physical marker.
+        let prod = try decision_store_load_verified(store, .Production, .None)
+        match prod {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Unauthorized
+        }
+        // Fixture load works and backfills both markers.
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+        assert std.sys.Fs.exists(decision_initialized_path(store))?
+        assert std.sys.Fs.exists(decision_fixture_marker_path(store))?
+    }
+}
+
+test "r6_fixture_evidence_only_marker_allows_empty_fixture_load_and_blocks_production" {
+    provide { std.os.Libc, std.sys.Host } {
+        let store = "target/test_r6_fixture_evidence_marker"
+        let _ = try std.sys.Fs.remove_tree(store)
+        assert ensure_fixture_evidence_store_marker(store)
+        assert std.sys.Fs.exists(decision_fixture_marker_path(store))?
+        let fix = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert fix.events.len() == 0
+        let prod = try decision_store_load_verified(store, .Production, .None)
+        match prod {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Unauthorized
+        }
+    }
+}
+
+
+test "r7_decision_event_envelope_accepts_depth32_value" {
+    let deep_str = "1"
+    for _ in 0..32 {
+        deep_str = "[${deep_str}]"
+    }
+    let deep = parse_strict_json(deep_str)?
+    let ev = DecisionEvent {
+        event_id: "e_deep_r7"
+        rule_scope: RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        base_head: "genesis"
+        case_id: "c_deep_r7"
+        input: deep.clone()
+        approval_ref: "a_deep_r7"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(Value.Null)
+    }
+    let raw = render_decision_event_json(ev)
+    let parsed = parse_decision_event(raw)?
+    assert canonical_json(parsed.input) == canonical_json(deep)
+}
+
+test "r7_fixture_evidence_marker_upgrades_to_decision_marker" {
+    provide { std.os.Libc, std.sys.Host } {
+        let store = "target/test_r7_marker_upgrade"
+        let _ = try std.sys.Fs.remove_tree(store)
+        assert ensure_fixture_evidence_store_marker(store)
+        assert std.sys.Fs.read_text(decision_fixture_marker_path(store))? == "fixture-demo-evidence\n"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let prop = Proposal {
+            proposal_id: "p_r7_upgrade"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c_r7_upgrade"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, prop, "e_r7_upgrade", "demo_r7_upgrade", .FixtureDemo)?
+        assert std.sys.Fs.read_text(decision_fixture_marker_path(store))? == "fixture-demo\n"
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+    }
+}
+
+test "r9_decision_log_aggregate_allows_multiple_valid_large_node_values" {
+    provide { std.os.Libc, std.sys.Host } {
+        let store = "target/test_r9_decision_log_nodes"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let chunk = "0"
+        for _ in 0..12 {
+            chunk = "${chunk},${chunk}"
+        }
+        let inner32 = "${chunk},${chunk},${chunk},${chunk},${chunk},${chunk},${chunk},${chunk}"
+        let input1 = parse_strict_json("[${inner32}]")?
+        let input2 = parse_strict_json("[${inner32},1]")?
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let p1 = Proposal {
+            proposal_id: "p_r9_1"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_r9_1"
+            input: input1.clone()
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let p2 = Proposal {
+            proposal_id: "p_r9_2"
+            rule_scope: rs
+            base_head: "e_r9_1"
+            case_id: "c_r9_2"
+            input: input2.clone()
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e_r9_1", "demo_r9_1", .FixtureDemo)?
+        let _ = confirm_fixture_proposal(store, p2, "e_r9_2", "demo_r9_2", .FixtureDemo)?
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 2
+    }
+}

@@ -1,9 +1,22 @@
 namespace axiom
 
+pub const MAX_STDERR_BYTES: u64 = 65536
+// Guide 05 initial budgets: 10000 essential invocations by default, operator-configurable
+// up to 3000000 via --max-invocations; 120 s campaign deadline via --deadline-ms.
+pub const DEFAULT_MAX_INVOCATIONS: u64 = 10000
+pub const MAX_CONFIGURABLE_INVOCATIONS: u64 = 3000000
+pub const MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS: u64 = MAX_CONFIGURABLE_INVOCATIONS
+pub const MAX_SHRINK_CANDIDATES_PER_FINDING: u64 = 256
+pub const MAX_SHRINK_SECONDARY_INVOCATIONS: u64 = 3000
+pub const MAX_BINARY_BYTES: u64 = 33554432
+pub const MAX_CATALOG_SUBJECTS: u64 = 256
+pub const MAX_CAMPAIGN_DEADLINE_MS: u64 = 120000
+
 @derive(Eq)
 pub struct TrustedSubject {
     pub id: str
     pub binary_path: str
+    pub expected_digest: Option<str> = .None
 }
 
 @derive(Eq)
@@ -20,8 +33,13 @@ pub struct Budget {
 }
 
 priv fn budget_new(max_attempts: u64, attempt_timeout_ms: u64) -> Budget {
-    Budget {
+    let capped = if max_attempts > MAX_CONFIGURABLE_INVOCATIONS {
+        MAX_CONFIGURABLE_INVOCATIONS
+    } else {
         max_attempts
+    }
+    Budget {
+        max_attempts: capped
         used_attempts: 0
         rejected_attempts: 0
         attempt_timeout_ms
@@ -37,13 +55,277 @@ priv fn budget_reserve(mut b: Budget) -> bool {
     true
 }
 
-priv fn catalog_lookup(cat: TrustedCatalog, subject_id: str) -> Option<str> {
+priv fn catalog_lookup_subject(cat: TrustedCatalog, subject_id: str) -> Option<TrustedSubject> {
     for s in cat.subjects {
         if s.id == subject_id {
-            return .Some(s.binary_path.clone())
+            return .Some(s.clone())
         }
     }
     .None
+}
+
+priv fn catalog_lookup(cat: TrustedCatalog, subject_id: str) -> Option<str> {
+    match catalog_lookup_subject(cat, subject_id) {
+        .Some(s) => .Some(s.binary_path)
+        .None => .None
+    }
+}
+
+// R9: a frozen identity covers inode identity and metadata so in-place modification of
+// the hashed inode (same path, same size, different bytes) is detected.
+priv fn stat_identity_same(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind &&
+    a.len == b.len &&
+    a.inode == b.inode &&
+    a.inode_hi == b.inode_hi &&
+    a.dev == b.dev &&
+    a.modified.ns == b.modified.ns &&
+    a.changed.ns == b.changed.ns
+}
+
+// R9: stream-hash an already-open artifact fd through read_at chunks. The caller keeps
+// ownership of the fd (it is borrowed, not closed) so it can be executed via
+// /proc/self/fd/<raw> after the identity check without a path-based TOCTOU.
+@overflow(wrap)
+priv fn hash_fd_until(fd: std.os.Fd, len: u64, deadline_ns: u64) -> (Option<str>, bool) needs { std.sys.Fs } {
+    // R11/M02: stream the artifact through SHA-256 (cryptographic 256-bit identity).
+    let hasher = std.crypto.Sha256.new()
+    let at: u64 = 0
+    let read_total: u64 = 0
+    let ok = true
+    let expired = false
+    let chunk: u64 = 65536
+    while at < len && ok {
+        if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
+            expired = true
+            break
+        }
+        let want = if len - at < chunk { len - at } else { chunk }
+        let buf = std.bytes.Bytes.new()
+        let n = match try std.sys.Fs.read_at(fd, at, want, mut buf) {
+            .Ok(n) => n
+            .Err(_) => 0
+        }
+        if n == 0 || n > want {
+            ok = false
+            break
+        }
+        hasher.update(std.bytes.Bytes.view_of(buf))
+        at += n
+        read_total += n
+    }
+    if expired {
+        return (.None, true)
+    }
+    if !ok || read_total != len {
+        return (.None, false)
+    }
+    let digest = hasher.finish()
+    (.Some("sha256:${std.enc.hex_32(digest)}"), false)
+}
+
+priv fn fd_has_elf_magic(fd: std.os.Fd, len: u64) -> bool needs { std.sys.Fs } {
+    if len < 4 {
+        return false
+    }
+    let buf = std.bytes.Bytes.new()
+    let n = match try std.sys.Fs.read_at(fd, 0, 4, mut buf) {
+        .Ok(n) => n
+        .Err(_) => 0
+    }
+    if n != 4 {
+        return false
+    }
+    buf.byte(0) == 127u8 && buf.byte(1) == 69u8 && buf.byte(2) == 76u8 && buf.byte(3) == 70u8
+}
+
+// R9: scripts (non-ELF) cannot be executed through /proc/self/fd/N because the kernel
+// passes that path to the interpreter after CLOEXEC closes the fd. Copy the verified
+// bytes from the open fd into the private attempt directory and execute that copy.
+priv fn copy_fd_to_executable(fd: std.os.Fd, len: u64, dest: str) -> bool needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .ReadWriteCreateNew, 448u32)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(out_fd) = opened else {
+        return false
+    }
+    let ok = true
+    let at: u64 = 0
+    let chunk: u64 = 65536
+    while at < len && ok {
+        let want = if len - at < chunk { len - at } else { chunk }
+        let buf = std.bytes.Bytes.new()
+        let n = match try std.sys.Fs.read_at(fd, at, want, mut buf) {
+            .Ok(n) => n
+            .Err(_) => 0
+        }
+        if n == 0 || n > want {
+            ok = false
+            break
+        }
+        let wrote = try {
+            std.sys.Fs.write_all(out_fd, std.bytes.Bytes.view_of(buf))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            ok = false
+            break
+        }
+        at += n
+    }
+    std.sys.Fs.close_quiet(move out_fd)
+    ok && at == len
+}
+
+// R3-A04 / R4: identity pins the artifact content, resolves symlinks to the real target,
+// requires a regular file, caps artifact size and streams the hash through read_at chunks
+// so a huge or replaced artifact can never exhaust memory or bypass the identity check.
+// R9: stat_fd is taken from the same open fd that is hashed (no path/stat race).
+priv fn compute_binary_identity_until(path: str, deadline_ns: u64) -> (Option<str>, bool) needs { std.sys.Fs } {
+    let resolved = match try std.sys.Fs.resolve(path) {
+        .Ok(p) => p
+        .Err(_) => return (.None, false)
+    }
+    // R10: open non-blocking and without following a freshly swapped symlink, then
+    // validate regular-file kind on the fd. Opening a FIFO/device path with blocking
+    // open could hang before the kind check; O_NONBLOCK makes it fail closed fast.
+    let fd = match try std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) {
+        .Ok(f) => f
+        .Err(_) => return (.None, false)
+    }
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            return (.None, false)
+        }
+    }
+    if st.kind != .File || st.len > MAX_BINARY_BYTES {
+        std.sys.Fs.close_quiet(move fd)
+        return (.None, false)
+    }
+    let (dig, expired) = hash_fd_until(fd, st.len, deadline_ns)
+    std.sys.Fs.close_quiet(move fd)
+    (dig, expired)
+}
+
+priv fn compute_binary_identity(path: str) -> Option<str> needs { std.sys.Fs } {
+    let (dig, _expired) = compute_binary_identity_until(path, u64.MAX)
+    dig
+}
+
+priv fn pin_catalog_identities(cat: TrustedCatalog) -> TrustedCatalog needs { std.sys.Fs } {
+    let pinned: Vec<TrustedSubject> = []
+    for s in cat.subjects {
+        let dig: Option<str> = match s.expected_digest {
+            .Some(d) => .Some(d.clone())
+            // Fail closed sentinel if the artifact cannot be pinned now.
+            .None => match compute_binary_identity(s.binary_path) {
+                .Some(d) => .Some(d)
+                .None => .Some("content:unresolvable")
+            }
+        }
+        pinned.push(TrustedSubject {
+            id: s.id.clone()
+            binary_path: s.binary_path.clone()
+            expected_digest: move dig
+        })
+    }
+    TrustedCatalog { subjects: move pinned }
+}
+
+// R7: pin only the subjects actually used by the campaign, with deadline checks so a
+// large catalog cannot force unbounded hashing before the first case.
+priv fn pin_catalog_identities_selected(
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    deadline_ns: u64,
+) -> TrustedCatalog needs { std.sys.Fs } {
+    let pinned: Vec<TrustedSubject> = []
+    for sid in subject_ids {
+        let .Some(s) = catalog_lookup_subject(cat, sid) else {
+            continue
+        }
+        let dig: Option<str> = match s.expected_digest {
+            .Some(d) => .Some(d.clone())
+            .None => {
+                let expired = deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns
+                if expired {
+                    .Some("content:unresolvable")
+                } else {
+                    let (dig, hash_expired) = compute_binary_identity_until(s.binary_path, deadline_ns)
+                    if hash_expired {
+                        .Some("content:unresolvable")
+                    } else {
+                        match dig {
+                            .Some(d) => .Some(d)
+                            .None => .Some("content:unresolvable")
+                        }
+                    }
+                }
+            }
+        }
+        pinned.push(TrustedSubject {
+            id: s.id.clone()
+            binary_path: s.binary_path.clone()
+            expected_digest: move dig
+        })
+    }
+    TrustedCatalog { subjects: move pinned }
+}
+
+// R11/A02: never leak inherited descriptors (fd >= 3) to untrusted subjects. Mark every
+// open descriptor close-on-exec in the parent right before spawn: the child keeps only
+// stdin/stdout/stderr, while /proc/self/fd/N execution still resolves the ELF before the
+// kernel closes CLOEXEC descriptors. /proc/self/fd is authoritative on Linux; the bounded
+// fallback keeps MemFs/unit tests (and unusual environments) covered.
+priv fn mark_open_fds_close_on_exec() needs { std.sys.Fs, std.os.Libc } {
+    let listed_any = false
+    match try std.sys.Fs.list("/proc/self/fd") {
+        .Ok(entries) => {
+            let saw_numeric = false
+            for e in entries {
+                let num_opt: Option<u64> = try {
+                    .Some(std.num.parse_u64(e.name)?)
+                } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                match num_opt {
+                    .Some(n) => {
+                        saw_numeric = true
+                        if n >= 3u64 && n <= 4294967295u64 {
+                            let _ = try {
+                                std.sys.close_on_exec(n.to_i32())?
+                                true
+                            } catch {
+                                std.os.Errno { .. } => false
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            listed_any = saw_numeric
+        }
+        .Err(_) => {}
+    }
+    if !listed_any {
+        let raw: i32 = 3
+        while raw < 4096 {
+            let _ = try {
+                std.sys.close_on_exec(raw)?
+                true
+            } catch {
+                std.os.Errno { .. } => false
+            }
+            raw += 1
+        }
+    }
 }
 
 priv fn observe_subject_process(
@@ -51,59 +333,378 @@ priv fn observe_subject_process(
     subject_id: str,
     input: Value,
     mut budget: Budget,
-) -> Attempt needs { std.sys.Process } {
-    if !budget_reserve(mut budget) {
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    observe_subject_process_until(cat, subject_id, input, mut budget, u64.MAX)
+}
+
+priv fn observe_subject_process_until(
+    cat: TrustedCatalog,
+    subject_id: str,
+    input: Value,
+    mut budget: Budget,
+    deadline_ns: u64,
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    // R6-L2: reject already-expired work before reserving budget, hashing binaries or
+    // creating a temporary directory.
+    if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
         return Attempt.Err(.Cancelled)
     }
-    let .Some(bin_path) = catalog_lookup(cat, subject_id) else {
+    let .Some(subj) = catalog_lookup_subject(cat, subject_id) else {
         return Attempt.Err(.SpawnError)
     }
 
-    let payload = "${canonical_json(input)}\n"
+    // A01/R3-A04/R7/R8: resolve once, stream-hash the resolved artifact once (deadline-
+    // aware so an expired campaign stops mid-hash), and compare with the pinned content
+    // identity before spawn. The attempt budget is reserved only after expiry checks.
+    if budget.used_attempts >= budget.max_attempts {
+        let _ = budget_reserve(mut budget)
+        return Attempt.Err(.Cancelled)
+    }
+    let resolved_bin = match try std.sys.Fs.resolve(subj.binary_path) {
+        .Ok(p) => p
+        .Err(_) => return Attempt.Err(.SpawnError)
+    }
+    // R9: open the resolved artifact once, stat and hash that same fd, then execute
+    // the verified inode (ELF via /proc/self/fd/<raw>, scripts via a private verified
+    // copy). Replacing the path after the identity check can no longer swap the binary.
+    // R10: non-blocking, no-follow open prevents FIFO hangs and swapped-symlink races
+    // before the regular-file kind check on the opened fd.
+    let bin_fd = match try std.sys.Fs.open(resolved_bin, .ReadNonBlockNoFollow) {
+        .Ok(f) => f
+        .Err(_) => return Attempt.Err(.SpawnError)
+    }
+    let pre_stat = match try std.sys.Fs.stat_fd(bin_fd) {
+        .Ok(s) => s
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move bin_fd)
+            return Attempt.Err(.SpawnError)
+        }
+    }
+    if pre_stat.kind != .File || pre_stat.len > MAX_BINARY_BYTES {
+        std.sys.Fs.close_quiet(move bin_fd)
+        return Attempt.Err(.SpawnError)
+    }
+    let (actual_opt, hash_expired) = hash_fd_until(bin_fd, pre_stat.len, deadline_ns)
+    if hash_expired {
+        std.sys.Fs.close_quiet(move bin_fd)
+        return Attempt.Err(.Cancelled)
+    }
+    let actual_id = match actual_opt {
+        .Some(a) => a
+        .None => {
+            std.sys.Fs.close_quiet(move bin_fd)
+            return Attempt.Err(.SpawnError)
+        }
+    }
+    if subj.expected_digest is .Some(expected_id) {
+        if actual_id != expected_id {
+            std.sys.Fs.close_quiet(move bin_fd)
+            return Attempt.Err(.SpawnError)
+        }
+    }
+
+    if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
+        std.sys.Fs.close_quiet(move bin_fd)
+        return Attempt.Err(.Cancelled)
+    }
+    if !budget_reserve(mut budget) {
+        std.sys.Fs.close_quiet(move bin_fd)
+        return Attempt.Err(.Cancelled)
+    }
+    let input_json = canonical_json(input)
+    // A07: never send a value that exceeds the strict profile limit to a subject;
+    // the protocol LF is framing and does not consume the 1 MiB value budget (R8).
+    if input_json.len() > MAX_JSON_BYTES {
+        std.sys.Fs.close_quiet(move bin_fd)
+        return Attempt.Err(.OutputLimit)
+    }
+    let payload = "${input_json}\n"
     let payload_bytes = std.bytes.of_str(payload)
 
-    let cmd = std.sys.command(bin_path)
+    // A02/R3-A05/R6: isolate each attempt in a NEW private 0700 temporary working
+    // directory (create_dir_mode fails if the path already exists); if it cannot be
+    // created, never fall back to running in AXIOM's cwd.
+    let (seed_pid, seed_seq) = std.sys.Fs.temp_seed(subject_id)
+    let uniq = std.sync.next_unique_id()
+    let work_dir = "/tmp/axiom_attempt_${seed_pid}_${seed_seq}_${budget.used_attempts}_${uniq}_${subject_id}"
+    let made_dir = try {
+        std.sys.Fs.create_dir_mode(work_dir, 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !made_dir {
+        std.sys.Fs.close_quiet(move bin_fd)
+        return Attempt.Err(.SpawnError)
+    }
+    let now_ns = std.perf.now_ns()
+    if deadline_ns != u64.MAX && now_ns >= deadline_ns {
+        std.sys.Fs.close_quiet(move bin_fd)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Attempt.Err(.Cancelled)
+    }
+    let is_elf = fd_has_elf_magic(bin_fd, pre_stat.len)
+    let script_copy = "${work_dir}/subject_script"
+    let program_path = if is_elf {
+        let raw_bin = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(bin_fd))
+        // Execute the verified open inode through an inherited-fd path while keeping
+        // the original basename: Ubuntu 26.04 rust-coreutils rejects any argv[0] whose
+        // basename differs from /proc/self/exe (e.g. "/proc/self/fd/5"), which broke
+        // ordinary /bin/cat and /bin/echo subjects in CI. A private 0700 workdir symlink
+        // named after the resolved binary preserves argv[0] semantics without copying.
+        let name_opt: Option<str> = match try std.path.file_name(resolved_bin) {
+            .Ok(n) => .Some(n)
+            .Err(_) => .None
+        }
+        let .Some(elf_name) = name_opt else {
+            std.sys.Fs.close_quiet(move bin_fd)
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+            return Attempt.Err(.SpawnError)
+        }
+        let elf_link = "${work_dir}/${elf_name}"
+        let linked = try {
+            std.sys.Fs.symlink("/proc/self/fd/$raw_bin", elf_link)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !linked {
+            std.sys.Fs.close_quiet(move bin_fd)
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+            return Attempt.Err(.SpawnError)
+        }
+        elf_link
+    } else {
+        let copied = copy_fd_to_executable(bin_fd, pre_stat.len, script_copy)
+        let copy_ok = copied && match compute_binary_identity(script_copy) {
+            .Some(cid) => cid == actual_id
+            .None => false
+        }
+        if !copy_ok {
+            std.sys.Fs.close_quiet(move bin_fd)
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+            return Attempt.Err(.SpawnError)
+        }
+        script_copy
+    }
+    let cmd = std.sys.command(program_path)
     cmd.env = .Some([])
-    std.sys.timeout(mut cmd, budget.attempt_timeout_ms * 1000000)
+    cmd.cwd = work_dir.clone()
+    let attempt_ns = budget.attempt_timeout_ms * 1000000
+    let remaining_budget_ns = if deadline_ns == u64.MAX { attempt_ns } else { deadline_ns - now_ns }
+    let effective_timeout_ns = if remaining_budget_ns < attempt_ns { remaining_budget_ns } else { attempt_ns }
+    std.sys.timeout(mut cmd, effective_timeout_ns)
 
-    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+    let opts = std.sys.SpawnOptions.piped()
+    // R11/A02: inherited operator descriptors must never reach the subject process.
+    mark_open_fds_close_on_exec()
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
         std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move bin_fd)
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
             if kind == .TimedOut {
                 return Attempt.Err(.Timeout)
             }
             return Attempt.Err(.SpawnError)
         }
     }
-
-    let write_err: Option<std.sys.IoKind> = try {
-        child.write_all(payload_bytes)?
-        .None
-    } catch {
-        std.sys.IoError { kind, .. } => .Some(kind)
+    // R9: the path was replaced after hashing only if the opened inode itself changed
+    // in place; detect that via stat_fd and abort before trusting any output.
+    let post_stat_ok = if is_elf {
+        let ps: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_fd(bin_fd)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match ps {
+            .Some(s) => stat_identity_same(pre_stat, s)
+            .None => false
+        }
+    } else {
+        true
+    }
+    std.sys.Fs.close_quiet(move bin_fd)
+    if !post_stat_ok {
+        std.sys.IoChild.abort(move child)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Attempt.Err(.SpawnError)
     }
 
-    if write_err is .Some(kind) {
-        std.sys.PipeChild.abort(move child)
+    // R5: stream stdin with non-blocking write_some while draining stdout/stderr under
+    // live byte bounds in the SAME loop. write_all would drain pipes internally without
+    // enforcing MAX_JSON_BYTES/MAX_STDERR_BYTES until stdin finished.
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let write_off: u64 = 0
+    let stdin_done = false
+    let read_err: Option<std.sys.IoKind> = .None
+    let over_limit = false
+    let exited = false
+    let exit_status: Option<std.sys.Exit> = .None
+    // R7: anchor the attempt loop deadline to the pre-spawn timestamp so spawn/mkdir
+    // setup time cannot extend a campaign deadline.
+    let deadline_ns_local = now_ns + effective_timeout_ns
+    let timed_out = false
+    while !exited && !over_limit && !timed_out && read_err.is_none() {
+        let progressed = false
+        if !stdin_done {
+            if write_off >= payload_bytes.len() {
+                child.close_stdin()
+                stdin_done = true
+                progressed = true
+            } else {
+                let remaining = payload_bytes.len() - write_off
+                let want = if remaining > 65536u64 { 65536u64 } else { remaining }
+                let chunk = payload_bytes[write_off..write_off + want]
+                let nw = try { child.write_some(chunk)? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind == .WouldBlock {
+                            0
+                        } else if kind == .BrokenPipe {
+                            child.close_stdin()
+                            stdin_done = true
+                            0
+                        } else if kind == .TimedOut {
+                            timed_out = true
+                            0
+                        } else {
+                            read_err = .Some(kind)
+                            0
+                        }
+                    }
+                }
+                if nw > 0 {
+                    write_off += nw
+                    progressed = true
+                }
+            }
+        }
+        let n_out = try { child.read_stdout_within(mut out_buf, 0)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .TimedOut {
+                    read_err = .Some(kind)
+                }
+                0
+            }
+        }
+        if n_out > 0 {
+            progressed = true
+        }
+        if out_buf.len() > MAX_JSON_BYTES {
+            over_limit = true
+            break
+        }
+        let n_err = try { child.read_stderr_within(mut err_buf, 0)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .TimedOut {
+                    read_err = .Some(kind)
+                }
+                0
+            }
+        }
+        if n_err > 0 {
+            progressed = true
+        }
+        if err_buf.len() > MAX_STDERR_BYTES {
+            over_limit = true
+            break
+        }
+        let st_opt = try { child.try_wait()? } catch {
+            std.sys.IoError { kind, .. } => {
+                read_err = .Some(kind)
+                .None
+            }
+        }
+        if st_opt is .Some(ex) {
+            exited = true
+            exit_status = .Some(ex)
+            progressed = true
+        } else if std.perf.now_ns() > deadline_ns_local {
+            timed_out = true
+        }
+        if !progressed && !exited && !timed_out {
+            // Avoid a 100% CPU spin while waiting for a quiet child; still poll within 1 ms.
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+    }
+    if !stdin_done {
+        child.close_stdin()
+        stdin_done = true
+    }
+    if !over_limit && !timed_out && read_err.is_none() && exited {
+        // Drain any bytes still buffered in either pipe after child exit.
+        let drain_out = true
+        while drain_out && !over_limit && !timed_out {
+            let n = try { child.read_stdout_within(mut out_buf, 0)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != .TimedOut {
+                        read_err = .Some(kind)
+                    }
+                    0
+                }
+            }
+            if out_buf.len() > MAX_JSON_BYTES {
+                over_limit = true
+                break
+            }
+            if n == 0 {
+                drain_out = false
+            }
+            if std.perf.now_ns() > deadline_ns_local {
+                timed_out = true
+            }
+        }
+        let drain_err = true
+        while drain_err && !over_limit && !timed_out {
+            let n = try { child.read_stderr_within(mut err_buf, 0)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != .TimedOut {
+                        read_err = .Some(kind)
+                    }
+                    0
+                }
+            }
+            if err_buf.len() > MAX_STDERR_BYTES {
+                over_limit = true
+                break
+            }
+            if n == 0 {
+                drain_err = false
+            }
+            if std.perf.now_ns() > deadline_ns_local {
+                timed_out = true
+            }
+        }
+    }
+    if over_limit {
+        std.sys.IoChild.abort(move child)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Attempt.Err(.OutputLimit)
+    }
+    if timed_out {
+        std.sys.IoChild.abort(move child)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Attempt.Err(.Timeout)
+    }
+    if read_err is .Some(kind) {
+        std.sys.IoChild.abort(move child)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
         if kind == .TimedOut {
             return Attempt.Err(.Timeout)
         }
         return Attempt.Err(.SpawnError)
     }
 
-    let out = try { std.sys.PipeChild.close(move child)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .TimedOut {
-                return Attempt.Err(.Timeout)
-            }
-            return Attempt.Err(.SpawnError)
-        }
-    }
+    // R6: normal completion must ALSO terminate remaining descendants of the subject's
+    // process group. The leader was reaped via try_wait above, and abort still signals
+    // -pgid when descendants remain. We use the cached Exit status from try_wait.
+    std.sys.IoChild.abort(move child)
+    let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
 
-    if out.timed_out {
-        return Attempt.Err(.Timeout)
+    let .Some(exit_status_val) = exit_status else {
+        return Attempt.Err(.SpawnError)
     }
-
-    match out.status {
+    match exit_status_val {
         .Code { code } => {
             if code != 0u8 {
                 return Attempt.Err(.Nonzero)
@@ -113,11 +714,15 @@ priv fn observe_subject_process(
         .Unknown => return Attempt.Err(.Nonzero)
     }
 
-    if out.stdout.len() > MAX_JSON_BYTES {
+    if out_buf.len() > MAX_JSON_BYTES || err_buf.len() > MAX_STDERR_BYTES {
         return Attempt.Err(.OutputLimit)
     }
 
-    match try parse_strict_json(out.stdout) {
+    let stdout_str = match try out_buf.to_str() {
+        .Ok(s) => s
+        .Err(_) => return Attempt.Err(.InvalidJson)
+    }
+    match try parse_strict_json(stdout_str) {
         .Ok(val) => Attempt.Val(move val)
         .Err(_) => Attempt.Err(.InvalidJson)
     }

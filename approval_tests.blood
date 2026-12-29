@@ -1,0 +1,338 @@
+namespace axiom
+
+priv fn sample_proposal_7() -> Proposal {
+    Proposal {
+        proposal_id: "p1"
+        rule_scope: RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        base_head: "genesis"
+        case_id: "duplicate"
+        input: Value.Object([ObjectEntry { key: "initial_stock", value: Value.Int(10) }])
+        expected: Value.Object([ObjectEntry { key: "stock", value: Value.Int(7) }])
+        status: "proposed"
+    }
+}
+
+test "e033_imported_human_confirmed_text_has_no_authority_and_fixture_blocked_in_prod" {
+    let prop = sample_proposal_7()
+    // Empty external ApprovalSource: an agent/import claiming "human_confirmed" has ZERO authority
+    let empty_source = ApprovalSource { proofs: [] }
+    let attempt = try authorize_proposal(prop, "human_confirmed", empty_source, .Production)
+    match attempt {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .UnverifiedClaim
+    }
+
+    // Fixture approval works ONLY in FixtureDemo, and is strictly rejected in Production
+    let fix_proof = issue_fixture_approval(prop, "demo_review_01")?
+    let fix_source = ApprovalSource { proofs: [fix_proof.clone()] }
+
+    let demo_ok = authorize_proposal(prop, "demo_review_01", fix_source, .FixtureDemo)?
+    assert demo_ok.origin == .Fixture
+
+    let prod_blocked = try authorize_proposal(prop, "demo_review_01", fix_source, .Production)
+    match prod_blocked {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .FixtureNotAllowedInProduction
+    }
+}
+
+test "e034_tampered_digit_after_review_invalidates_approval_proof" {
+    let original_prop = sample_proposal_7()
+    let proof = issue_fixture_approval(original_prop, "demo_review_02")?
+    let source = ApprovalSource { proofs: [move proof] }
+
+    // Tamper expected stock from 7 to 6 after review
+    let tampered_prop = Proposal {
+        proposal_id: original_prop.proposal_id.clone()
+        rule_scope: original_prop.rule_scope.clone()
+        base_head: original_prop.base_head.clone()
+        case_id: original_prop.case_id.clone()
+        input: original_prop.input.clone()
+        expected: Value.Object([ObjectEntry { key: "stock", value: Value.Int(6) }])
+        status: "proposed"
+    }
+
+    let res = try authorize_proposal(tampered_prop, "demo_review_02", source, .FixtureDemo)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .ContentTampered
+    }
+
+    // Also verify head mismatch is rejected
+    let moved_head_prop = Proposal {
+        proposal_id: original_prop.proposal_id.clone()
+        rule_scope: original_prop.rule_scope.clone()
+        base_head: "head_v2"
+        case_id: original_prop.case_id.clone()
+        input: original_prop.input.clone()
+        expected: original_prop.expected.clone()
+        status: "proposed"
+    }
+    let res_head = try authorize_proposal(moved_head_prop, "demo_review_02", source, .FixtureDemo)
+    match res_head {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .HeadMismatch
+    }
+
+    // M10 regression: modifying proposal_id or case_id after approval invalidates proof
+    let tampered_id_prop = Proposal {
+        proposal_id: "p_different"
+        rule_scope: original_prop.rule_scope.clone()
+        base_head: original_prop.base_head.clone()
+        case_id: original_prop.case_id.clone()
+        input: original_prop.input.clone()
+        expected: original_prop.expected.clone()
+        status: "proposed"
+    }
+    let res_pid = try authorize_proposal(tampered_id_prop, "demo_review_02", source, .FixtureDemo)
+    match res_pid {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .ContentTampered
+    }
+}
+
+test "r3_event_approval_proof_is_bound_to_exact_event_id" {
+    let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+    let inp = parse_strict_json("{\"initial_stock\":10}")?
+    let ev1 = DecisionEvent {
+        event_id: "e_bound_1"
+        rule_scope: rs.clone()
+        base_head: "genesis"
+        case_id: "duplicate"
+        input: inp.clone()
+        approval_ref: "demo_bound"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(parse_strict_json("{\"stock\":7}")?)
+    }
+    let proof = issue_event_approval_proof(ev1, .Fixture)?
+    let source = ApprovalSource { proofs: [proof] }
+    let ok = authorize_decision_event(ev1, source, .FixtureDemo)?
+    assert ok.bound_proposal_id == "e_bound_1"
+
+    // Same content and approval_ref, different event_id: previous proof cannot be reused.
+    let ev2 = DecisionEvent {
+        event_id: "e_bound_2"
+        rule_scope: rs
+        base_head: "genesis"
+        case_id: "duplicate"
+        input: inp
+        approval_ref: "demo_bound"
+        origin: .Fixture
+        action: .Confirm
+        previous: .None
+        expected: .Some(parse_strict_json("{\"stock\":7}")?)
+    }
+    let reused = try authorize_decision_event(ev2, source, .FixtureDemo)
+    match reused {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .ContentTampered
+    }
+}
+
+test "r4_approval_source_roundtrip_and_cli_production_store_access" {
+    provide { std.os.Libc, std.sys.Host } {
+        let prod_store = "target/test_r4_prod_cli_store"
+        let _ = try std.sys.Fs.remove_tree(prod_store)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let prop = Proposal {
+            proposal_id: "p_prod_cli"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c_prod_cli"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let proof = issue_approval_proof(prop, "review_cli_1", .Reviewed)?
+        let log = confirm_proposal_to_store(
+            prod_store,
+            prop,
+            "e_prod_cli",
+            "review_cli_1",
+            ApprovalSource { proofs: [proof] },
+            .Production,
+        )?
+        assert log.events.len() == 1
+        let ev = DecisionEvent {
+            event_id: "e_prod_cli"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c_prod_cli"
+            input: inp
+            approval_ref: "review_cli_1"
+            origin: .Reviewed
+            action: .Confirm
+            previous: .None
+            expected: .Some(exp)
+        }
+        let event_proof = issue_event_approval_proof(ev, .Reviewed)?
+        let source = ApprovalSource { proofs: [event_proof] }
+        let seed: [u8; 32] = [7u8; 32]
+        let pubkey = std.crypto.ed25519_public(seed)
+        let source_raw = serialize_approval_source(source, seed)
+        let .Some(parsed_source) = parse_approval_source(source_raw, pubkey) else {
+            assert false
+            return ()
+        }
+        assert parsed_source == source
+        // R5: a proof file signed by a different key is rejected.
+        let wrong_seed: [u8; 32] = [9u8; 32]
+        let wrong_pubkey = std.crypto.ed25519_public(wrong_seed)
+        assert parse_approval_source(source_raw, wrong_pubkey).is_none()
+        // Closed format: extra field is rejected.
+        let extra = source_raw.replace("\"format\":", "\"extra\":1,\"format\":")
+        assert parse_approval_source(extra, pubkey).is_none()
+        std.sys.write_text("target/r4_approval_source.json", source_raw)?
+        std.sys.write_text("target/r4_approval_pub.txt", std.enc.hex_32(pubkey))?
+
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c_prod_cli\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("target/r4_prod_cli_rec.json", rec)?
+
+        // Production CLI access without approval source fails closed.
+        let no_src = dispatch_cli([
+            "compare", "--recorded", "target/r4_prod_cli_rec.json",
+            "--store", prod_store.clone(), "--format", "json",
+        ])
+        assert no_src.exit_code == EXIT_REJECTED
+        assert no_src.stderr.contains("decision store error")
+
+        // With an external approval_source/1 file, the read-only CLI loads the store and judges.
+        let with_src = dispatch_cli([
+            "compare", "--recorded", "target/r4_prod_cli_rec.json",
+            "--store", prod_store.clone(), "--approval-source", "target/r4_approval_source.json",
+            "--approval-public-key", "target/r4_approval_pub.txt",
+            "--format", "json",
+        ])
+        assert with_src.exit_code == EXIT_VIOLATION
+        assert with_src.stdout.contains("\"status\":\"violation\"")
+        assert with_src.stderr.is_empty()
+        // R5: approval-source read access is strictly read-only (no evidence/lock files).
+        assert with_src.stdout.contains("\"evidence_id\":\"none\"")
+        assert !std.sys.Fs.exists("${prod_store}/evidence")?
+
+        // Missing public key is rejected before touching the store.
+        let no_key = dispatch_cli([
+            "compare", "--recorded", "target/r4_prod_cli_rec.json",
+            "--store", prod_store.clone(), "--approval-source", "target/r4_approval_source.json",
+            "--format", "json",
+        ])
+        assert no_key.exit_code == EXIT_REJECTED
+        assert no_key.stderr.contains("approval-public-key")
+
+        // Invalid approval source file fails before touching the store.
+        std.sys.write_text("target/r4_approval_source.json", "{\"format\":\"approval_source/2\"}")?
+        let bad_src = dispatch_cli([
+            "compare", "--recorded", "target/r4_prod_cli_rec.json",
+            "--store", "target/test_r4_prod_cli_store", "--approval-source", "target/r4_approval_source.json",
+            "--approval-public-key", "target/r4_approval_pub.txt",
+            "--format", "json",
+        ])
+        assert bad_src.exit_code == EXIT_REJECTED
+        assert bad_src.stderr.contains("approval source")
+    }
+}
+
+
+test "r5_approval_source_roundtrips_large_canonical_values" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let big = "x"
+        for _ in 0..16 {
+            big = "${big}${big}"
+        }
+        assert big.len() == 65536
+        let inp = Value.Object([ObjectEntry { key: "blob", value: Value.Str(big) }])
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let ev = DecisionEvent {
+            event_id: "e_big_proof"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c_big"
+            input: inp
+            approval_ref: "review_big"
+            origin: .Reviewed
+            action: .Confirm
+            previous: .None
+            expected: .Some(exp)
+        }
+        let proof = issue_event_approval_proof(ev, .Reviewed)?
+        let source = ApprovalSource { proofs: [proof] }
+        let seed: [u8; 32] = [11u8; 32]
+        let pubkey = std.crypto.ed25519_public(seed)
+        let raw = serialize_approval_source(source, seed)
+        assert raw.len() > 65536
+        let .Some(parsed) = parse_approval_source(raw, pubkey) else {
+            assert false
+            return ()
+        }
+        assert parsed == source
+    }
+}
+
+
+test "r5_approval_source_verify_is_read_only" {
+    provide { std.os.Libc, std.sys.Host } {
+        let store = "target/test_r5_prod_verify"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let prop = Proposal {
+            proposal_id: "p_verify_prod"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "duplicate"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let proof = issue_approval_proof(prop, "review_verify_prod", .Reviewed)?
+        let _ = confirm_proposal_to_store(
+            store,
+            prop,
+            "e_verify_prod",
+            "review_verify_prod",
+            ApprovalSource { proofs: [proof] },
+            .Production,
+        )?
+        let ev = DecisionEvent {
+            event_id: "e_verify_prod"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "duplicate"
+            input: inp
+            approval_ref: "review_verify_prod"
+            origin: .Reviewed
+            action: .Confirm
+            previous: .None
+            expected: .Some(exp)
+        }
+        let event_proof = issue_event_approval_proof(ev, .Reviewed)?
+        let source = ApprovalSource { proofs: [event_proof] }
+        let seed: [u8; 32] = [13u8; 32]
+        let pubkey = std.crypto.ed25519_public(seed)
+        std.sys.write_text("target/r5_verify_src.json", serialize_approval_source(source, seed))?
+        std.sys.write_text("target/r5_verify_pub.txt", std.enc.hex_32(pubkey))?
+        std.sys.write_text(
+            "target/r5_verify_cat.json",
+            "{\"subjects\":[{\"id\":\"inv_apply_all\",\"path\":\"target/subjects/inv_apply_all\"}]}",
+        )?
+        let ver = dispatch_cli([
+            "verify", "--store", store.clone(),
+            "--scope", "inventario", "--domain", "orders-1",
+            "--subject", "inv_apply_all",
+            "--catalog", "target/r5_verify_cat.json",
+            "--approval-source", "target/r5_verify_src.json",
+            "--approval-public-key", "target/r5_verify_pub.txt",
+            "--format", "json",
+        ])
+        assert ver.exit_code == EXIT_VIOLATION
+        assert ver.stdout.contains("\"evidence_id\":\"none\"")
+        assert !std.sys.Fs.exists("${store}/evidence")?
+        assert !std.sys.Fs.exists("${store}/evidence/evidence.lock")?
+    }
+}

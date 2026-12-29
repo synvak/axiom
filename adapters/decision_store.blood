@@ -1,0 +1,605 @@
+namespace axiom
+
+priv const FIXTURE_DECISION_MARKER: str = "fixture-demo\n"
+priv const FIXTURE_EVIDENCE_MARKER: str = "fixture-demo-evidence\n"
+
+// R6: mark a store that only contains fixture-origin evidence (no decision history yet).
+// It shares the physical fixture isolation marker path with a decision store, but carries
+// distinct content so the loader can distinguish an evidence-only store from a store whose
+// decision log was lost (which stays Corrupted).
+priv fn ensure_fixture_evidence_store_marker(raw_root: str) -> bool needs { std.sys.Fs } {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "decisions")
+    let marker_path = decision_fixture_marker_path(root)
+    let present = try { std.sys.Fs.exists(marker_path)? } catch { std.sys.IoError { .. } => false }
+    if present {
+        return true
+    }
+    let mismatch = try { evidence_store_env_mismatch(root, .FixtureDemo)? } catch {
+        StoreError { .. } => return false
+    }
+    match mismatch {
+        .Some(_) => return false
+        .None => {}
+    }
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        return false
+    }
+    durable_write_private(marker_path, FIXTURE_EVIDENCE_MARKER)
+}
+
+priv fn decision_log_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, "events.json")
+}
+
+priv fn decision_prev_log_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, "events.prev.json")
+}
+
+priv fn decision_lock_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, "store.lock")
+}
+
+priv fn decision_fixture_marker_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, ".fixture-demo")
+}
+
+priv fn decision_initialized_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "decisions")
+    std.path.join(dir, ".initialized")
+}
+
+// R8: read-only physical fixture marker check for replay --store (which does not load
+// the decision log). Returns true when the store is physically marked as fixture-demo.
+pub fn decision_store_fixture_marker_present(raw_root: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    // R12 (REV2-M01): read paths reject symlinked/permissive store directories.
+    require_private_store_dir(root, "decision store")?
+    require_private_store_dir(std.path.join(root, "decisions"), "decision store decisions directory")?
+    let marker_path = decision_fixture_marker_path(root)
+    try { std.sys.Fs.exists(marker_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check fixture store marker")
+    }
+}
+
+priv fn decision_event_to_value(ev: DecisionEvent) -> Value {
+    let origin_str = match ev.origin {
+        .Fixture => "fixture"
+        .Reviewed => "reviewed"
+    }
+    let action_str = match ev.action {
+        .Confirm => "confirm"
+        .Supersede => "supersede"
+        .Revoke => "revoke"
+    }
+    let entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_DECISION) }
+        ObjectEntry { key: "event_id", value: Value.Str(ev.event_id.clone()) }
+        ObjectEntry { key: "scope", value: Value.Str(ev.rule_scope.scope.clone()) }
+        ObjectEntry { key: "domain", value: Value.Str(ev.rule_scope.domain.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(ev.rule_scope.policy.clone()) }
+        ObjectEntry { key: "base_head", value: Value.Str(ev.base_head.clone()) }
+        ObjectEntry { key: "case_id", value: Value.Str(ev.case_id.clone()) }
+        ObjectEntry { key: "input", value: ev.input.clone() }
+        ObjectEntry { key: "approval_ref", value: Value.Str(ev.approval_ref.clone()) }
+        ObjectEntry { key: "origin", value: Value.Str(origin_str) }
+        ObjectEntry { key: "action", value: Value.Str(action_str) }
+    ]
+    if ev.previous is .Some(prev) {
+        entries.push(ObjectEntry { key: "previous", value: Value.Str(prev.clone()) })
+    }
+    if ev.expected is .Some(exp) {
+        entries.push(ObjectEntry { key: "expected", value: exp.clone() })
+    }
+    Value.Object(move entries)
+}
+
+priv fn serialize_event_log_json(log: EventLog) -> str {
+    // Build Value tree directly — never re-parse with silent Value.Null fallback (M11)
+    let items: Vec<Value> = [decision_event_to_value(ev) for ev in log.events]
+    let root = Value.Object([
+        ObjectEntry { key: "format", value: Value.Str("decision_log/1") }
+        ObjectEntry { key: "events", value: Value.Array(move items) }
+    ])
+    canonical_json(root)
+}
+
+priv fn parse_decision_log_events(raw: str) -> Vec<DecisionEvent> fails { StoreError } {
+    let root_val = try { parse_strict_json_envelope(raw, MAX_RECORDING_BYTES)? } catch {
+        ParseError { message, .. } => fail store_err(.Corrupted, "invalid decision log JSON: $message")
+    }
+    match root_val {
+        .Object(entries) => {
+            for e in entries {
+                if e.key != "format" && e.key != "events" {
+                    fail store_err(.Corrupted, "unexpected field in decision log")
+                }
+            }
+            let fmt = match obj_field(entries, "format") {
+                .Some(.Str(s)) => s
+                _ => fail store_err(.Corrupted, "decision log missing 'format'")
+            }
+            if fmt != "decision_log/1" {
+                fail store_err(.Corrupted, "unsupported decision log format")
+            }
+            let .Some(.Array(ev_vals)) = obj_field(entries, "events") else {
+                fail store_err(.Corrupted, "decision log missing 'events' array")
+            }
+            if ev_vals.len() > 100000 {
+                fail store_err(.Corrupted, "decision log exceeds maximum event count")
+            }
+            let out: Vec<DecisionEvent> = []
+            for v in ev_vals {
+                let ev_json = canonical_json(v)
+                let ev = try { parse_decision_event(ev_json)? } catch {
+                    RecordingError { message } => fail store_err(.Corrupted, "invalid decision event in log: $message")
+                }
+                out.push(move ev)
+            }
+            out
+        }
+        _ => fail store_err(.Corrupted, "decision log root must be an object")
+    }
+}
+
+priv fn decision_store_load_inner(
+    raw_root: str,
+    env: StoreEnvironment,
+    approval_source: Option<ApprovalSource>,
+    allow_missing_log: bool,
+    allow_backfill: bool,
+) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    // R12 (REV2-M01): reject symlinked/permissive store directories on every read.
+    require_private_store_dir(root, "decision store")?
+    require_private_store_dir(std.path.join(root, "decisions"), "decision store decisions directory")?
+    let path = decision_log_path(root)
+    let prev_path = decision_prev_log_path(root)
+    let lock_path = decision_lock_path(root)
+    let marker_path = decision_fixture_marker_path(root)
+    let init_path = decision_initialized_path(root)
+
+    // R3-A03: physical isolation marker. Fixture stores are marked and can never be
+    // loaded in Production mode, even if they contain no events yet.
+    let marker_present = try { std.sys.Fs.exists(marker_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check fixture store marker")
+    }
+    if env == .Production && marker_present {
+        fail store_err(.Unauthorized, "fixture-demo store cannot be loaded in production mode")
+    }
+
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
+    }
+    let init_present = try { std.sys.Fs.exists(init_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision store initialization marker")
+    }
+    if !present {
+        let prev_present = try { std.sys.Fs.exists(prev_path)? } catch {
+            std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check previous decision log generation")
+        }
+        // R3-A02/R5/R6: a persisted history without events.json is corruption. The lock file
+        // alone is NOT a history sign: an interrupted/failed acquisition may leave it behind
+        // and must never poison an otherwise fresh store. An evidence-only fixture store has
+        // the dedicated fixture-evidence marker content and represents an empty decision log.
+        if prev_present || init_present {
+            fail store_err(.Corrupted, "decision log is missing while previous generation or initialization marker exists")
+        }
+        if marker_present {
+            if env == .FixtureDemo {
+                let marker_raw = try {
+                    read_text_bounded_strict(marker_path, 256)?
+                } catch {
+                    StoreError { .. } => fail store_err(.Corrupted, "fixture store marker is unreadable")
+                }
+                if marker_raw == FIXTURE_EVIDENCE_MARKER {
+                    let _ = allow_missing_log
+                    let _ = allow_backfill
+                    return event_log_new()
+                }
+            }
+            fail store_err(.Corrupted, "decision log is missing while fixture marker exists")
+        }
+        let _ = allow_missing_log
+        let _ = allow_backfill
+        return event_log_new()
+    }
+
+    let raw = read_text_bounded_strict(path, MAX_RECORDING_BYTES)?
+    let events = parse_decision_log_events(raw)?
+    let lock_present_empty_check = try { std.sys.Fs.exists(lock_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision store lock")
+    }
+    if events.len() == 0 && lock_present_empty_check {
+        fail store_err(.Corrupted, "decision log is empty while store lock exists")
+    }
+    let load_state = event_log_load_state_new()
+    for ev in events {
+        // C01: In Production, EVERY event MUST be independently authorized by ApprovalSource!
+        // Self-declared "origin": "reviewed" in JSON NEVER grants authority on its own.
+        match env {
+            .Production => {
+                let .Some(src) = approval_source else {
+                    fail store_err(.Unauthorized, "production decision load requires an independent ApprovalSource")
+                }
+                try {
+                    let _ = authorize_decision_event(ev, src, .Production)?
+                } catch {
+                    ApprovalError { message, .. } => fail store_err(.Unauthorized, "unauthorized decision event in log: $message")
+                }
+            }
+            .FixtureDemo => {
+                if approval_source is .Some(src) {
+                    try {
+                        let _ = authorize_decision_event(ev, src, .FixtureDemo)?
+                    } catch {
+                        ApprovalError { message, .. } => fail store_err(.Unauthorized, "unauthorized fixture event in log: $message")
+                    }
+                } else if ev.origin != .Fixture {
+                    fail store_err(.Unauthorized, "reviewed event requires independent ApprovalSource even in fixture mode")
+                }
+            }
+        }
+        // R8: O(n) incremental validation/fold instead of re-folding the whole prefix.
+        let changed = try {
+            event_log_load_state_append(mut load_state, ev, env)?
+        } catch {
+            EventLogError { message, .. } => fail store_err(.Corrupted, "event log integrity violation: $message")
+        }
+        // B-02: duplicate identical physical events are corruption, not silently deduped.
+        if !changed {
+            fail store_err(.Corrupted, "duplicate event_id found in stored decision log")
+        }
+    }
+    let log = load_state.log
+
+    // R3-A02/R6: a previous generation must be a prefix of the current generation, or
+    // identical to it. Equality is a valid interrupted-backup state: the backup was
+    // written and the process failed before publishing the new generation, so the
+    // confirmed current log is still the previous (valid) state and must remain usable.
+    let prev_present = try { std.sys.Fs.exists(prev_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check previous decision log generation")
+    }
+    if log.events.len() > 1 && !prev_present {
+        fail store_err(.Corrupted, "previous decision generation is missing for a multi-event log")
+    }
+    if prev_present {
+        let prev_raw = try { read_text_bounded_strict(prev_path, MAX_RECORDING_BYTES)? } catch {
+            StoreError { message, .. } => fail store_err(.Corrupted, "invalid previous decision log generation: $message")
+        }
+        let prev_events = parse_decision_log_events(prev_raw)?
+        if prev_events.len() > log.events.len() {
+            fail store_err(.Corrupted, "previous decision generation is longer than current log")
+        }
+        if log.events.len() > 0 && prev_events.len() == 0 {
+            fail store_err(.Corrupted, "previous decision generation is empty for a non-empty log")
+        }
+        for i in 0..prev_events.len() {
+            if render_decision_event_json(prev_events[i]) != render_decision_event_json(log.events[i]) {
+                fail store_err(.Corrupted, "previous decision generation is not a prefix of current log")
+            }
+        }
+    }
+    // R6-M3: backfill the initialization marker for legacy pre-R5 stores once their log
+    // has been verified, so later loss of a single-event log is still detected. Skip on
+    // explicitly read-only production access.
+    if allow_backfill && !init_present {
+        let _ = durable_write_private(init_path, "decision-store/1\n")
+    }
+    if allow_backfill && !marker_present && env == .FixtureDemo {
+        let any_fixture = for ev in log.events {
+            if ev.origin == .Fixture { break true }
+        } else {
+            false
+        }
+        if any_fixture {
+            let _ = durable_write_private(marker_path, FIXTURE_DECISION_MARKER)
+        }
+    }
+    log
+}
+
+priv fn decision_store_load_verified(
+    raw_root: str,
+    env: StoreEnvironment,
+    approval_source: Option<ApprovalSource>,
+) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    decision_store_load_inner(root, env, approval_source, false, true)?
+}
+
+priv fn decision_store_load_verified_read_only(
+    raw_root: str,
+    env: StoreEnvironment,
+    approval_source: Option<ApprovalSource>,
+) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    decision_store_load_inner(root, env, approval_source, false, false)?
+}
+
+priv fn decision_store_append_authorized(
+    raw_root: str,
+    ev: DecisionEvent,
+    source: ApprovalSource,
+    env: StoreEnvironment,
+) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    let root = normalize_store_path(raw_root)
+    // A11: ALL transitions (Confirm, Supersede, Revoke) MUST pass ApprovalSource verification!
+    let _ = authorize_decision_event(ev, source, env)?
+
+    let dir = std.path.join(root, "decisions")
+    let path = decision_log_path(root)
+    let prev_path = decision_prev_log_path(root)
+    let lock_path = decision_lock_path(root)
+    let marker_path = decision_fixture_marker_path(root)
+    let init_path = decision_initialized_path(root)
+
+    // Pre-flight WITHOUT mutating the store: detect history signs and validate the event
+    // against the current (or empty) log before creating any lock/marker/directory.
+    let had_log = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision log")
+    }
+    let had_prev = try { std.sys.Fs.exists(prev_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check previous decision generation")
+    }
+    let had_marker = try { std.sys.Fs.exists(marker_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check fixture store marker")
+    }
+    let had_init = try { std.sys.Fs.exists(init_path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check decision store initialization marker")
+    }
+    let load_src: Option<ApprovalSource> = match env {
+        .Production => .Some(source.clone())
+        .FixtureDemo => .None
+    }
+
+    let pre_log = if had_log {
+        try { decision_store_load_inner(root, env, load_src, false, false)? } catch {
+            StoreError { kind, message } => fail store_err(kind, message)
+        }
+    } else if had_prev || had_marker || had_init {
+        // Existing history signs with missing events.json fail closed through the standard
+        // loader (marker isolation included). The only accepted case is a dedicated
+        // fixture-evidence-only marker, which the loader maps to an empty decision log.
+        try { decision_store_load_inner(root, env, load_src, false, false)? } catch {
+            StoreError { kind, message } => fail store_err(kind, message)
+        }
+    } else {
+        event_log_new()
+    }
+    let pre_copy = pre_log.clone()
+    let _ = try { event_log_append_status(mut pre_copy, ev, env)? } catch {
+        EventLogError { kind, message } => fail ev_err(kind, message)
+    }
+    let env_mismatch = try { evidence_store_env_mismatch(root, env)? } catch {
+        StoreError { kind, message } => fail store_err(kind, message)
+    }
+    match env_mismatch {
+        .Some(reason) => fail store_err(.Conflict, reason)
+        .None => {}
+    }
+
+    // Pre-flight passed: only now create the private store directory/lock.
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        fail store_err(.IoFailure, "failed to create decisions directory")
+    }
+
+    // C02: Exclusive lock prevents lost updates across concurrent writers. The lock file is
+    // durable and NEVER unlinked (R5): unlinking a lock inode while other writers wait lets
+    // two writers enter the critical section through different inodes.
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384u32)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open decision store lock")
+    }
+    if !lock_fd_is_private(lock_fd) {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "existing decision store lock is not a private 0600 regular file")
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "failed to acquire exclusive decision store lock")
+    }
+
+    // R5: reload ALL state inside the lock (the pre-lock snapshot may be stale). Missing
+    // events.json is only accepted when no history marker/prev/initialization exists.
+    let log = try { decision_store_load_inner(root, env, load_src, true, false)? } catch {
+        StoreError { kind, message } => {
+            let _ = unlock_and_close_fd(move lock_fd)
+            fail store_err(kind, message)
+        }
+    }
+
+    // Append with strict base_head & predecessor validation (C03)
+    let changed = try {
+        event_log_append_status(mut log, ev, env)?
+    } catch {
+        EventLogError { kind, message } => {
+            let _ = unlock_and_close_fd(move lock_fd)
+            fail ev_err(kind, message)
+        }
+    }
+
+    let marker_present = try { std.sys.Fs.exists(marker_path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check fixture store marker")
+        }
+    }
+    let init_present = try { std.sys.Fs.exists(init_path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check decision store initialization marker")
+        }
+    }
+
+    // M04: an idempotent retry (event already present with identical body) is a no-op
+    // and must not rewrite events.json nor displace the previous recovery generation.
+    if !changed {
+        if env == .FixtureDemo && !marker_present {
+            if !durable_write_private(marker_path, FIXTURE_DECISION_MARKER) {
+                let _ = unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to write fixture-demo store marker")
+            }
+        }
+        if !init_present {
+            if !durable_write_private(init_path, "decision-store/1\n") {
+                let _ = unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to write decision store initialization marker")
+            }
+        }
+        let _ = unlock_and_close_fd(move lock_fd)
+        return log
+    }
+
+    // C04: Pre-publish validation — guarantee serialized aggregate is readable under strict limits!
+    let payload = serialize_event_log_json(log)
+    if payload.len() > MAX_RECORDING_BYTES {
+        let _ = unlock_and_close_fd(move lock_fd)
+        fail store_err(.Corrupted, "aggregate decision log exceeds 16 MiB limit; previous generation preserved")
+    }
+    // R8: validate with the exact same loader parser before publishing, so a confirmed
+    // event can never leave the store unreadable on the next load.
+    let parse_ok = try {
+        let parsed = parse_decision_log_events(payload)?
+        parsed.len() == log.events.len()
+    } catch {
+        StoreError { .. } => false
+    }
+    if !parse_ok {
+        let _ = unlock_and_close_fd(move lock_fd)
+        fail store_err(.Corrupted, "aggregate decision log exceeds strict parser limits; previous generation preserved")
+    }
+
+    // R6: publish the log FIRST and markers only AFTER it is live. A crash between them
+    // leaves a valid log (and a later load backfills .initialized); it can never leave
+    // markers without a log, which used to poison a fresh store.
+    // Preserve previous generation before publishing new generation (ADR-022, C04).
+    let has_prev = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check previous decision log generation")
+        }
+    }
+    if has_prev {
+        // M03: if a previous generation exists but cannot be read/preserved, abort
+        // instead of publishing without a recovery copy.
+        let prev_text = try { read_text_bounded_strict(path, MAX_RECORDING_BYTES)? } catch {
+            StoreError { message, .. } => {
+                let _ = unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to read previous decision log generation: $message")
+            }
+        }
+        let backed_up = durable_write_private(prev_path, prev_text)
+        if !backed_up {
+            let _ = unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to preserve previous decision log generation")
+        }
+    }
+
+    let wrote = durable_write_private(path, payload)
+    if !wrote {
+        // Nothing was published: the old generation stays valid. If the backup step
+        // already wrote prev == current, the loader accepts that interrupted-backup state.
+        let _ = unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to durably persist decision log")
+    }
+
+    // Publish is durable/live now. Markers are idempotent metadata: failure here cannot
+    // roll back the committed event, and the loader can backfill .initialized on read.
+    if env == .FixtureDemo {
+        // R7: upgrade an evidence-only fixture marker to the decision marker so a later
+        // lost events.json is still detected as corruption.
+        let _ = durable_write_private(marker_path, FIXTURE_DECISION_MARKER)
+    }
+    if !init_present {
+        let _ = durable_write_private(init_path, "decision-store/1\n")
+    }
+    let _ = unlock_and_close_fd(move lock_fd)
+    log
+}
+
+// M08: explicit, isolated fixture confirmation flow for demonstrations and black-box tests.
+// It NEVER runs in production: the caller must pass env = .FixtureDemo explicitly.
+priv fn confirm_fixture_proposal(
+    raw_root: str,
+    prop: Proposal,
+    event_id: str,
+    approval_ref: str,
+    env: StoreEnvironment,
+) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    let root = normalize_store_path(raw_root)
+    if env != .FixtureDemo {
+        fail ApprovalError {
+            kind: .FixtureNotAllowedInProduction
+            message: "fixture confirmation is only allowed in fixture-demo mode"
+        }
+    }
+    let prop_proof = issue_fixture_approval(prop, approval_ref)?
+    let ev = DecisionEvent {
+        event_id: event_id.clone()
+        rule_scope: prop.rule_scope.clone()
+        base_head: prop.base_head.clone()
+        case_id: prop.case_id.clone()
+        input: prop.input.clone()
+        approval_ref: prop_proof.approval_ref.clone()
+        origin: prop_proof.origin
+        action: .Confirm
+        previous: .None
+        expected: .Some(prop.expected.clone())
+    }
+    // M-05: the persisted event carries an approval proof bound to its exact event_id.
+    let event_proof = issue_event_approval_proof(ev, .Fixture)?
+    decision_store_append_authorized(root, ev, ApprovalSource { proofs: [move event_proof] }, env)?
+}
+
+// R3-A03: real production approval port. The external approver supplies an ApprovalSource
+// whose proofs cover the proposal and every historical event; the agent/CLI never calls
+// this path (confirm-fixture is the only CLI confirmation and is fixture-only).
+priv fn confirm_proposal_to_store(
+    raw_root: str,
+    prop: Proposal,
+    event_id: str,
+    approval_ref: str,
+    source: ApprovalSource,
+    env: StoreEnvironment,
+) -> EventLog needs { std.sys.Fs } fails { ApprovalError, StoreError, EventLogError } {
+    let root = normalize_store_path(raw_root)
+    let proof = authorize_proposal(prop, approval_ref, source, env)?
+    let ev = DecisionEvent {
+        event_id: event_id.clone()
+        rule_scope: prop.rule_scope.clone()
+        base_head: prop.base_head.clone()
+        case_id: prop.case_id.clone()
+        input: prop.input.clone()
+        approval_ref: proof.approval_ref.clone()
+        origin: proof.origin
+        action: .Confirm
+        previous: .None
+        expected: .Some(prop.expected.clone())
+    }
+    let event_proof = issue_event_approval_proof(ev, proof.origin)?
+    // Replace the proposal-scoped proof for this ref with the event-bound proof, keeping
+    // any historical proofs supplied by the external authority source.
+    let merged: Vec<ApprovalProof> = []
+    for p in source.proofs {
+        if p.approval_ref != ev.approval_ref {
+            merged.push(p.clone())
+        }
+    }
+    merged.push(event_proof)
+    decision_store_append_authorized(root, ev, ApprovalSource { proofs: move merged }, env)?
+}

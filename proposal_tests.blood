@@ -1,0 +1,83 @@
+namespace axiom
+
+priv fn sample_inv_question() -> DecisionQuestion {
+    let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+    let inp = Value.Object([ObjectEntry { key: "initial_stock", value: Value.Int(10) }])
+    let v4 = Value.Object([ObjectEntry { key: "stock", value: Value.Int(4) }])
+    let v7 = Value.Object([ObjectEntry { key: "stock", value: Value.Int(7) }])
+    DecisionQuestion {
+        question_id: "q_1"
+        identity: compute_case_identity(rs, inp)
+        source: "imported"
+        input: move inp
+        options: [
+            NeutralOption { number: 1, canonical: canonical_json(v4), value: move v4 }
+            NeutralOption { number: 2, canonical: canonical_json(v7), value: move v7 }
+        ]
+        case_refs: ["duplicate"]
+        signature_key: "/stock|value|2"
+    }
+}
+
+test "e031_eof_or_missing_tty_never_produces_approval_or_proposal" {
+    let q = sample_inv_question()
+
+    // Missing TTY -> NoDecision even if an option was passed
+    let no_tty = resolve_question_draft(q, "p_notty", "genesis", false, .OptionNumber(1))
+    match no_tty {
+        .NoDecision { .. } => {}
+        _ => assert false
+    }
+
+    // Empty EOF on stdin -> NoDecision
+    let eof = resolve_question_draft(q, "p_eof", "genesis", true, .EmptyEof)
+    match eof {
+        .NoDecision { .. } => {}
+        _ => assert false
+    }
+
+    // Defer and NeedsContext produce no proposal
+    assert resolve_question_draft(q, "p_def", "genesis", true, .Defer) == .Deferred
+    assert resolve_question_draft(q, "p_ctx", "genesis", true, .NeedsContext) == .ContextRequested
+}
+
+test "e032_custom_output_6_against_4_and_7_creates_valid_proposal_1_draft" {
+    let q = sample_inv_question()
+
+    let out = resolve_question_draft(q, "p_custom_6", "genesis", true, .CustomJson("{\"stock\":6}"))
+    match out {
+        .Proposed(prop) => {
+            assert prop.proposal_id == "p_custom_6"
+            assert prop.base_head == "genesis"
+            assert prop.status == "proposed"
+            assert canonical_json(prop.expected) == "{\"stock\":6}"
+
+            // Roundtrip proposal/1 serialization and parsing
+            let json = render_proposal_json(prop)
+            let reparsed = parse_proposal(json)?
+            assert reparsed == prop
+        }
+        _ => assert false
+    }
+
+    // Negative control: invalid strict-int-v1 custom JSON (float or > 2^53-1) rejected -> NoDecision
+    let bad_custom = resolve_question_draft(q, "p_bad", "genesis", true, .CustomJson("{\"stock\":1.5}"))
+    match bad_custom {
+        .NoDecision { .. } => {}
+        _ => assert false
+    }
+}
+
+test "e032_parse_official_propuesta_fixture" {
+    provide { std.os.Libc, std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/propuesta.json")?
+        let prop = parse_proposal(raw)?
+        assert prop.proposal_id == "p1"
+        assert prop.rule_scope.scope == "inventario"
+        assert prop.rule_scope.domain == "orders-1"
+        assert prop.base_head == "genesis"
+        assert prop.case_id == "duplicate"
+        assert prop.status == "proposed"
+        assert canonical_json(prop.expected) == "{\"stock\":7}"
+    }
+}

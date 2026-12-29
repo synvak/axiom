@@ -1,5 +1,58 @@
 namespace axiom
 
+@derive(Eq)
+pub struct LiveObservedCase {
+    pub recorded: RecordedCase
+    pub outcome: CaseOutcome
+}
+
+@derive(Eq)
+pub struct LiveCampaignOutput {
+    pub comparison: ComparisonResult
+    pub recording_json: Option<str>
+    pub witnesses_json: Option<str>
+    pub secondary_attempts: u64
+    pub witness_error: Option<str>
+    // R11/M04 (ax-gen-1): sampled-plan accounting for exhaustion and incomplete draws.
+    pub generation_requested: u64
+    pub generation_target: u64
+    pub generation_attempts: u64
+    pub generation_exhausted: bool
+    pub generation_incomplete: bool
+}
+
+// R4/R6: cumulative retained-value budget for a live campaign (guide 05 campaign
+// evidence limit: 256 MiB). Once exceeded the campaign stops starting new cases and
+// reports the remaining planned cases as skipped instead of discarding completed work.
+pub const MAX_CAMPAIGN_RETAINED_BYTES: u64 = 268435456
+
+priv fn retained_value_bytes(v: Value) -> u64 {
+    canonical_json(v).len()
+}
+
+priv fn retained_outcome_bytes(outcome: CaseOutcome) -> u64 {
+    let total: u64 = 0
+    for p in outcome.partitions {
+        total += p.canonical.len() * 2
+    }
+    total
+}
+
+priv fn retained_recorded_bytes(rec: RecordedCase) -> u64 {
+    let total: u64 = 0
+    for ser in rec.series {
+        for att in ser.attempts {
+            match att {
+                .Val(v) => {
+                    total += retained_value_bytes(v)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
 priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError } {
     let root = try { parse_strict_json(raw)? } catch {
         ParseError { message, .. } => fail rec_err("invalid catalog JSON: $message")
@@ -14,19 +67,27 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
             let seen: Set<str> = Set.new()
             match sv {
                 .Array(items) => {
+                    if items.len() > MAX_CATALOG_SUBJECTS {
+                        fail rec_err("catalog exceeds maximum subject count ($MAX_CATALOG_SUBJECTS)")
+                    }
                     for it in items {
                         match it {
                             .Object(se) => {
-                                check_allowed_keys(se, ["id", "path"], "catalog subject")?
+                                check_allowed_keys(se, ["id", "path", "digest"], "catalog subject")?
                                 let sid = expect_id_field(se, "id")?
                                 let spath = expect_str_field(se, "path")?
                                 if spath.is_empty() {
                                     fail rec_err("catalog subject '$sid' has empty path")
                                 }
+                                let sdig: Option<str> = match obj_field(se, "digest") {
+                                    .Some(.Str(d)) => .Some(d)
+                                    .Some(_) => fail rec_err("catalog subject '$sid' digest must be a string")
+                                    .None => .None
+                                }
                                 if !seen.insert(sid.clone()) {
                                     fail rec_err("duplicate catalog subject '$sid'")
                                 }
-                                out.push(TrustedSubject { id: move sid, binary_path: move spath })
+                                out.push(TrustedSubject { id: move sid, binary_path: move spath, expected_digest: move sdig })
                             }
                             _ => fail rec_err("catalog subject entry must be an object")
                         }
@@ -40,18 +101,141 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
     }
 }
 
-priv fn observe_case_live(
+priv fn attempt_to_value(att: Attempt) -> Value {
+    match att {
+        .Val(v) => Value.Object([
+            ObjectEntry { key: "kind", value: Value.Str("value") }
+            ObjectEntry { key: "value", value: v.clone() }
+        ])
+        .Err(ek) => {
+            let tag = match ek {
+                .Timeout => "timeout"
+                .SpawnError => "spawn_error"
+                .Nonzero => "nonzero"
+                .Signal => "signal"
+                .OutputLimit => "output_limit"
+                .InvalidJson => "invalid_json"
+                .Cancelled => "cancelled"
+                .Missing => "missing"
+            }
+            Value.Object([ObjectEntry { key: "kind", value: Value.Str(tag) }])
+        }
+    }
+}
+
+priv fn recorded_case_value(c: RecordedCase) -> Value {
+    let ser_vals: Vec<Value> = []
+    for ser in c.series {
+        let att_vals: Vec<Value> = [attempt_to_value(a) for a in ser.attempts]
+        ser_vals.push(Value.Object([
+            ObjectEntry { key: "subject", value: Value.Str(ser.subject.clone()) }
+            ObjectEntry { key: "attempts", value: Value.Array(move att_vals) }
+        ]))
+    }
+    Value.Object([
+        ObjectEntry { key: "id", value: Value.Str(c.id.clone()) }
+        ObjectEntry { key: "input", value: c.input.clone() }
+        ObjectEntry { key: "series", value: Value.Array(move ser_vals) }
+    ])
+}
+
+priv fn recorded_case_json_len(c: RecordedCase) -> u64 {
+    canonical_json(recorded_case_value(c)).len() + 1
+}
+
+// recording/1 is the closed contract from contratos/recording.schema.json; partial
+// campaign coverage (`skipped`) lives in the companion recording_meta/1 record.
+pub fn serialize_recording_json(
+    scope: str,
+    domain: str,
+    policy: str,
+    subjects: [str],
+    cases: [RecordedCase],
+) -> str {
+    let subj_vals: Vec<Value> = [Value.Str(s.clone()) for s in subjects]
+    let case_vals: Vec<Value> = [recorded_case_value(c) for c in cases]
+    let root_entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_RECORDING) }
+        ObjectEntry { key: "scope", value: Value.Str(scope.clone()) }
+        ObjectEntry { key: "domain", value: Value.Str(domain.clone()) }
+        ObjectEntry { key: "policy", value: Value.Str(policy.clone()) }
+        ObjectEntry { key: "subjects", value: Value.Array(move subj_vals) }
+        ObjectEntry { key: "cases", value: Value.Array(move case_vals) }
+    ]
+    canonical_json(Value.Object(move root_entries))
+}
+
+priv fn category_tag(cat: CaseCategory) -> str {
+    match cat {
+        .ObservedOk => "observed_ok"
+        .NeedsDecision => "needs_decision"
+        .Violation => "violation"
+        .Inconclusive => "inconclusive"
+        .Skipped => "skipped"
+    }
+}
+
+priv fn shrink_degree_tag(d: ShrinkDegree) -> str {
+    match d {
+        .None => "none"
+        .Partial => "partial"
+        .OneMinimal => "one_minimal"
+    }
+}
+
+priv fn serialize_witnesses_json(witnesses: [ReducedWitness], secondary_attempts: u64) -> Option<str> fails { VerifyError } {
+    if witnesses.is_empty() {
+        return .None
+    }
+    let items: Vec<Value> = []
+    for w in witnesses {
+        let ser_vals: Vec<Value> = []
+        for ser in w.recorded.series {
+            let att_vals: Vec<Value> = [attempt_to_value(a) for a in ser.attempts]
+            ser_vals.push(Value.Object([
+                ObjectEntry { key: "subject", value: Value.Str(ser.subject.clone()) }
+                ObjectEntry { key: "attempts", value: Value.Array(move att_vals) }
+            ]))
+        }
+        items.push(Value.Object([
+            ObjectEntry { key: "format", value: Value.Str("reduction_witness/1") }
+            ObjectEntry { key: "original_case_id", value: Value.Str(w.original_case_id.clone()) }
+            ObjectEntry { key: "id", value: Value.Str(w.recorded.id.clone()) }
+            ObjectEntry { key: "input", value: w.recorded.input.clone() }
+            ObjectEntry { key: "outcome_category", value: Value.Str(category_tag(w.outcome.category)) }
+            ObjectEntry { key: "steps_tried", value: Value.Int(w.steps_tried.to_i64()) }
+            ObjectEntry { key: "accepted_steps", value: Value.Int(w.accepted_steps.to_i64()) }
+            ObjectEntry { key: "rejected_steps", value: Value.Int(w.rejected_steps.to_i64()) }
+            ObjectEntry { key: "degree", value: Value.Str(shrink_degree_tag(w.degree)) }
+            ObjectEntry { key: "series", value: Value.Array(move ser_vals) }
+        ]))
+    }
+    let root = Value.Object([
+        ObjectEntry { key: "format", value: Value.Str("reduction_witnesses/1") }
+        ObjectEntry { key: "secondary_attempts", value: Value.Int(secondary_attempts.to_i64()) }
+        ObjectEntry { key: "witnesses", value: Value.Array(move items) }
+    ])
+    let json = canonical_json(root)
+    if json.len() > MAX_RECORDING_BYTES {
+        // R3-M03/R8: never drop witnesses silently; fail the campaign evidence step.
+        fail VerifyError { message: "reduction witnesses exceed 16 MiB byte limit" }
+    }
+    .Some(move json)
+}
+
+priv fn observe_case_live_recorded(
     cat: TrustedCatalog,
     subject_ids: [str],
     case_id: str,
     input: Value,
     mut budget: Budget,
-) -> CaseOutcome needs { std.sys.Process } {
+    deadline_ns: u64,
+) -> LiveObservedCase needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let series: Vec<SubjectSeries> = []
     for sid in subject_ids {
         let attempts: Vec<Attempt> = []
         for _ in 0..3 {
-            attempts.push(observe_subject_process(cat, sid, input, mut budget))
+            attempts.push(observe_subject_process_until(cat, sid, input, mut budget, deadline_ns))
         }
         series.push(SubjectSeries { subject: sid.clone(), attempts: move attempts })
     }
@@ -60,7 +244,277 @@ priv fn observe_case_live(
         input: input.clone()
         series: move series
     }
-    evaluate_case(rc)
+    let outcome = evaluate_case(rc)
+    LiveObservedCase {
+        recorded: move rc
+        outcome: move outcome
+    }
+}
+
+priv fn observe_case_live(
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    case_id: str,
+    input: Value,
+    mut budget: Budget,
+) -> CaseOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    observe_case_live_recorded(cat, subject_ids, case_id, input, mut budget, u64.MAX).outcome
+}
+
+priv fn run_live_campaign_with_evidence(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    run_live_campaign_with_evidence_configured(
+        spec, cat, subject_ids, num_cases, seed, collect_evidence,
+        DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
+    )?
+}
+
+priv fn run_live_campaign_with_evidence_configured(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+    max_invocations: u64,
+    deadline_ms: u64,
+    retained_budget: u64,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    let deadline_ns = std.perf.now_ns() + deadline_ms * 1000000
+    run_live_campaign_with_evidence_full(
+        spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns, max_invocations, retained_budget,
+    )?
+}
+
+priv fn run_live_campaign_with_evidence_deadline(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+    deadline_ns: u64,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    run_live_campaign_with_evidence_full(
+        spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns,
+        DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_RETAINED_BYTES,
+    )?
+}
+
+priv fn run_live_campaign_with_evidence_full(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+    deadline_ns: u64,
+    max_invocations: u64,
+    retained_budget: u64,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    // R11/M04 (ax-gen-1): exact cardinality up to the saturation cap. A finite domain
+    // with fewer values than requested adjusts the target and proves exhaustion.
+    let target_info = effective_generation_target(spec, num_cases)
+    let target = target_info.0
+    let proven_exhausted = target_info.1
+    let per_case = subject_ids.len() * 3
+    let essential_cap = target * per_case
+    if max_invocations > MAX_CONFIGURABLE_INVOCATIONS {
+        fail VerifyError { message: "max-invocations exceeds configurable maximum ($MAX_CONFIGURABLE_INVOCATIONS)" }
+    }
+    if essential_cap > max_invocations {
+        fail VerifyError { message: "campaign requires $essential_cap essential invocations, exceeding configured budget ($max_invocations)" }
+    }
+    if essential_cap == 0 {
+        fail VerifyError { message: "campaign requires at least one subject and one case" }
+    }
+    let pinned_cat = pin_catalog_identities_selected(cat, subject_ids, deadline_ns)
+    let essential_budget = budget_new(essential_cap, 2000)
+    let shrink_budget = budget_new(MAX_SHRINK_SECONDARY_INVOCATIONS, 2000)
+    let outcomes: Vec<CaseOutcome> = []
+    let recorded_cases: Vec<RecordedCase> = []
+    let witnesses: Vec<ReducedWitness> = []
+    let retained_bytes: u64 = 0
+    let witness_error: Option<str> = .None
+    let skipped: u64 = 0
+    // R8: 16 MiB recording/evidence document cap is tracked before executing a case so
+    // the report and completed observations are never discarded after the campaign.
+    let evidence_bytes: u64 = 1024
+    // R11/M04: one sequential ax-gen-1 stream produces unique inputs by canonical bytes;
+    // 20 * target + 100 sampling attempts is the default limit (guide 04).
+    let gen = ax_gen_new(seed)
+    let seen_inputs: Set<str> = Set.new()
+    let generation_attempts: u64 = 0
+    let generation_incomplete = false
+    let attempt_limit = 20u64 * target + 100u64
+
+    for idx in 0..target {
+        if std.perf.now_ns() >= deadline_ns {
+            skipped = target - idx
+            break
+        }
+        let cid = "case_$idx"
+        // R3-M01/B-02 / R11-M04: bounded, deduplicated sampling from the ax-gen-1 stream.
+        // First two candidates are the structural minimum and maximum exemplars; later
+        // draws come from the seeded stream. Failure leaves the campaign incomplete.
+        let input = Value.Null
+        let got_input = false
+        while generation_attempts < attempt_limit && !got_input {
+            let ordinal = if generation_attempts == 0 {
+                0u64
+            } else if generation_attempts == 1 {
+                1u64
+            } else {
+                2u64
+            }
+            let raw_cand = generate_candidate(spec, mut gen, ordinal)
+            generation_attempts += 1
+            let cand = if canonical_json(raw_cand).len() <= MAX_JSON_BYTES {
+                raw_cand
+            } else {
+                gen_node(spec, mut gen, 0)
+            }
+            let key = canonical_json(cand)
+            if key.len() > MAX_JSON_BYTES {
+                generation_incomplete = true
+                break
+            }
+            if seen_inputs.insert(key) {
+                input = cand
+                got_input = true
+            }
+        }
+        if !got_input {
+            generation_incomplete = true
+            skipped = target - idx
+            break
+        }
+        let input_bytes = retained_value_bytes(input)
+        if retained_bytes + input_bytes > retained_budget {
+            skipped = target - idx
+            break
+        }
+        // R11/B01: only stop before a case when even its minimal recorded form cannot fit
+        // the 16 MiB document cap. A worst-case per-attempt estimate blocked idx 0 for
+        // 5..8 subjects; the real case size is charged after observation.
+        if collect_evidence && evidence_bytes + input_bytes + 256u64 > MAX_RECORDING_BYTES {
+            skipped = target - idx
+            break
+        }
+        let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns)
+        let outcome = obs.outcome
+        let rec_case = obs.recorded
+        let case_extra = retained_outcome_bytes(outcome)
+        let recorded_extra = if collect_evidence { retained_recorded_bytes(rec_case) } else { 0 }
+        let over_after_case = retained_bytes + input_bytes + case_extra + recorded_extra > retained_budget
+        retained_bytes += input_bytes + case_extra + recorded_extra
+        if collect_evidence {
+            evidence_bytes += recorded_case_json_len(rec_case)
+        }
+        let evidence_over_after = collect_evidence && evidence_bytes > MAX_RECORDING_BYTES
+
+        // A02/A03/A04: the reduction is purely diagnostic. The primary case keeps its
+        // original input, identity, category and attempts; the accepted witness comes from
+        // the exact evaluation that justified it (no re-execution) and is stored apart.
+        // R4: witnesses are only generated when evidence was requested; any witness error
+        // is diagnostic and never aborts the campaign or loses the primary comparison.
+        if !over_after_case && !evidence_over_after && collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
+            if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
+                let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, MAX_SHRINK_CANDIDATES_PER_FINDING) { cand =>
+                    let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget, deadline_ns)
+                    let red_out = red_obs.outcome.clone()
+                    (move red_out, .Some(red_obs.recorded))
+                }
+                if shrunk.accepted_steps > 0 {
+                    if shrunk.reduced_recorded is .Some(red_rec) {
+                        let witness_outcome = evaluate_case(red_rec)
+                        let w_bytes = retained_value_bytes(red_rec.input) + retained_recorded_bytes(red_rec) + retained_outcome_bytes(witness_outcome)
+                        if retained_bytes + w_bytes > retained_budget {
+                            witness_error = .Some("reduction witness exceeds retained-value byte budget")
+                        } else {
+                            retained_bytes += w_bytes
+                            witnesses.push(ReducedWitness {
+                                original_case_id: cid.clone()
+                                reduced_input: shrunk.reduced.clone()
+                                outcome: move witness_outcome
+                                recorded: move red_rec
+                                steps_tried: shrunk.steps_tried
+                                accepted_steps: shrunk.accepted_steps
+                                rejected_steps: shrunk.rejected_steps
+                                degree: shrunk.degree
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if evidence_over_after {
+            // R12 (REV2-B01): the current case would overflow the 16 MiB evidence document.
+            // Drop it from report+evidence so the previously retained prefix survives, and
+            // count it plus never-started cases as skipped (replay preserves this count via
+            // recording_meta/1, keeping planned/cases consistent).
+            if witness_error.is_none() {
+                witness_error = .Some("campaign evidence reached the 16 MiB document limit; remaining cases skipped")
+            }
+            skipped = target - idx
+            break
+        }
+        if collect_evidence {
+            recorded_cases.push(move rec_case)
+        }
+        outcomes.push(move outcome)
+        if over_after_case {
+            // The executed case remains in the report/evidence; only cases that will
+            // never start are counted as skipped (never relabel an executed case).
+            skipped = if idx + 1 < target { target - idx - 1 } else { 0 }
+            break
+        }
+    }
+
+    let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, skipped)
+    let recording_json: Option<str> = if collect_evidence && !recorded_cases.is_empty() {
+        let rj = serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases)
+        if rj.len() > MAX_RECORDING_BYTES {
+            if witness_error.is_none() {
+                witness_error = .Some("campaign recording exceeds the 16 MiB document limit")
+            }
+            .None
+        } else {
+            .Some(move rj)
+        }
+    } else {
+        .None
+    }
+    let witnesses_json: Option<str> = if collect_evidence {
+        try { serialize_witnesses_json(witnesses, shrink_budget.used_attempts)? } catch {
+            VerifyError { message } => {
+                if witness_error.is_none() {
+                    witness_error = .Some(message)
+                }
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    LiveCampaignOutput {
+        comparison: move comparison
+        recording_json: move recording_json
+        witnesses_json: move witnesses_json
+        secondary_attempts: shrink_budget.used_attempts
+        witness_error: move witness_error
+        generation_requested: num_cases
+        generation_target: target
+        generation_attempts: generation_attempts
+        generation_exhausted: proven_exhausted
+        generation_incomplete: generation_incomplete
+    }
 }
 
 priv fn run_live_campaign(
@@ -69,37 +523,6 @@ priv fn run_live_campaign(
     subject_ids: [str],
     num_cases: u64,
     seed: u64,
-) -> ComparisonResult needs { std.sys.Process } {
-    let essential_cap = num_cases * subject_ids.len() * 3
-    let essential_budget = budget_new(essential_cap, 2000)
-    let shrink_budget = budget_new(36, 2000)
-    let outcomes: Vec<CaseOutcome> = []
-
-    for idx in 0..num_cases {
-        let cid = "case_$idx"
-        let input = generate_case_value(spec, seed, idx)
-        let outcome = observe_case_live(cat, subject_ids, cid, input, mut essential_budget)
-
-        if outcome.category == .NeedsDecision {
-            if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
-                let shrunk = shrink_case_events(spec, outcome.input, sig, 6) { cand =>
-                    observe_case_live(cat, subject_ids, cid, cand, mut shrink_budget)
-                }
-                if shrunk.accepted_steps > 0 {
-                    outcome = CaseOutcome {
-                        case_id: outcome.case_id.clone()
-                        input: shrunk.reduced
-                        category: outcome.category
-                        partitions: outcome.partitions.clone()
-                        unstable_subjects: outcome.unstable_subjects.clone()
-                        error_subjects: outcome.error_subjects.clone()
-                        attempts_count: outcome.attempts_count
-                    }
-                }
-            }
-        }
-        outcomes.push(move outcome)
-    }
-
-    finalize_comparison("live", "ax-domain-1", PROFILE_VALUE, move outcomes, 0)
+) -> ComparisonResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    run_live_campaign_with_evidence(spec, cat, subject_ids, num_cases, seed, false)?.comparison
 }

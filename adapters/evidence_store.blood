@@ -7,6 +7,7 @@ pub enum StoreErrorKind {
     NotFound
     IoFailure
     Corrupted
+    Unauthorized
 }
 
 @derive(Eq, Show)
@@ -19,63 +20,918 @@ priv fn store_err(kind: StoreErrorKind, message: str) -> StoreError {
     StoreError { kind, message: message.clone() }
 }
 
-priv fn evidence_file_path(root: str, run_id: str) -> str {
+priv fn close_fd_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn unlock_and_close_fd(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let unlocked = try {
+        std.sys.Fs.lock(fd, .Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let closed = close_fd_quiet(move fd)
+    unlocked && closed
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// R14 (REV3-M01): collapse trailing slashes, '.' and '..' lexically before validating or
+// joining store paths. Without this, lstat("<store>/") resolves a symlink to its target and
+// validates the target directory; using the normalized path everywhere also prevents a
+// symlink + '..' component from validating one directory while operating on another.
+priv fn normalize_store_path(path: str) -> str {
+    std.path.normalize(path)
+}
+
+// R6: robust private durable write. A failed parent-directory flush after rename leaves
+// the new file published; the std helper reports failure anyway, which previously made
+// callers roll back metadata while the primary file was already live. This helper only
+// returns false when the target was NOT replaced (failure before rename). It also uses
+// mode 0600 for private store records instead of the helper's 0644 default.
+// R7/R8: create private directories with explicit 0700; existing managed dirs must be
+// real directories (never symlinks) with 0700, and concurrent creation re-checks the
+// winner's directory instead of failing spuriously.
+priv fn ensure_private_parent_dirs(raw_path: str) -> bool needs { std.sys.Fs } {
+    let path = normalize_store_path(raw_path)
+    if path.is_empty() || path == "." || path == "/" {
+        return true
+    }
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if present {
+        return true
+    }
+    let parent_ok = match try std.path.parent(path) {
+        .Ok(p) => ensure_private_parent_dirs(p)
+        .Err(_) => true
+    }
+    if !parent_ok {
+        return false
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            let now_present = try { std.sys.Fs.exists(path)? } catch {
+                std.sys.IoError { .. } => false
+            }
+            if now_present {
+                let valid = try { std.sys.Fs.lstat(path)? } catch {
+                    std.sys.IoError { .. } => return false
+                }
+                valid.kind == .Dir
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn dir_is_private(raw_path: str) -> bool needs { std.sys.Fs } {
+    let path = normalize_store_path(raw_path)
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != .Dir {
+        return false
+    }
+    // Virtual/in-memory layers (e.g. std.sys.MemFs) do not track POSIX mode bits
+    // and report mode == 0; host filesystems always report type + permission bits.
+    st.mode == 0u16 || (st.mode & 511u16) == 448u16
+}
+
+// R12 (REV2-M01): read paths must validate existing managed directories too. An
+// absent directory is a fresh store (ok); an existing one must be a real 0700
+// directory (never a symlink), so lstat rejects symlinked root/decisions/evidence.
+priv fn existing_private_dir_ok(raw_path: str) -> bool needs { std.sys.Fs } {
+    let path = normalize_store_path(raw_path)
+    if path.is_empty() || path == "." || path == "/" {
+        return true
+    }
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match st {
+        .Some(info) => {
+            if info.kind != .Dir {
+                return false
+            }
+            info.mode == 0u16 || (info.mode & 511u16) == 448u16
+        }
+        .None => true
+    }
+}
+
+priv fn require_private_store_dir(path: str, label: str) needs { std.sys.Fs } fails { StoreError } {
+    if !existing_private_dir_ok(path) {
+        fail store_err(.IoFailure, "$label is not a private real 0700 directory")
+    }
+}
+
+priv fn ensure_private_dir(raw_path: str) -> bool needs { std.sys.Fs } {
+    let path = normalize_store_path(raw_path)
+    if path.is_empty() || path == "." || path == "/" {
+        return true
+    }
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if present {
+        return dir_is_private(path)
+    }
+    let parent_ok = match try std.path.parent(path) {
+        .Ok(p) => ensure_private_parent_dirs(p)
+        .Err(_) => true
+    }
+    if !parent_ok {
+        return false
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+        dir_is_private(path)
+    } catch {
+        std.sys.IoError { .. } => {
+            let now_present = try { std.sys.Fs.exists(path)? } catch {
+                std.sys.IoError { .. } => false
+            }
+            if now_present {
+                dir_is_private(path)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn lock_fd_is_private(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != .File {
+        return false
+    }
+    // Host lock files must be unlinked single-name regular files (O_NOFOLLOW already
+    // rejected symlinks at open; hard links to external files have nlink > 1).
+    if st.mode != 0u16 && st.nlink != 1u64 {
+        return false
+    }
+    // Virtual/in-memory layers report mode == 0 (no POSIX bits); real locks must be 0600.
+    st.mode == 0u16 || (st.mode & 511u16) == 384u16
+}
+
+priv fn durable_write_private(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let (seed_pid, seed_seq) = std.sys.Fs.temp_seed(path)
+    let uniq = std.sync.next_unique_id()
+    let tmp = "${path}.tmp_${seed_pid}_${seed_seq}_${uniq}"
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .ReadWriteCreateNew, 384u32)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = opened else {
+        return false
+    }
+    let bytes = std.bytes.of_str(content)
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let synced = if wrote {
+        try {
+            std.sys.Fs.sync(fd, .Stable)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        false
+    }
+    let closed = close_fd_quiet(move fd)
+    if !wrote || !synced || !closed {
+        let _ = try {
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return false
+    }
+    let renamed = try {
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !renamed {
+        let _ = try {
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return false
+    }
+    // The rename is the publish boundary. A directory-flush error after it cannot be
+    // reported as "nothing published": the new bytes are live, so keep success and let
+    // the durability flush be best-effort.
+    let dir = match try std.path.parent(path) {
+        .Ok(p) => p
+        .Err(_) => "."
+    }
+    let _ = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    true
+}
+
+// R11/A01: open the path non-blocking and validate the opened fd BEFORE reading.
+// - Explicit CLI paths use .ReadNonBlock (symlinks allowed, FIFO/device rejected).
+// - Internal store records use .ReadNonBlockNoFollow (symlinks rejected too).
+priv fn read_text_bounded_impl(path: str, max_bytes: u64, nofollow: bool) -> str needs { std.sys.Fs } fails { StoreError } {
+    let how = if nofollow { std.sys.OpenHow.ReadNonBlockNoFollow } else { std.sys.OpenHow.ReadNonBlock }
+    let fd = try { std.sys.Fs.open(path, how)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open file for bounded read")
+    }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => {
+            close_fd_quiet(move fd)
+            fail store_err(.IoFailure, "cannot stat opened file")
+        }
+    }
+    if st.kind != .File {
+        close_fd_quiet(move fd)
+        fail store_err(.IoFailure, "path is not a regular file")
+    }
+    if st.len > max_bytes {
+        close_fd_quiet(move fd)
+        fail store_err(.Corrupted, "file size exceeds bounded limit")
+    }
+    let buf = std.bytes.Bytes.new()
+    let read_ok = true
+    let overflow = false
+    loop () {
+        if buf.len() > max_bytes {
+            overflow = true
+            break
+        }
+        let n = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
+            std.sys.IoError { .. } => {
+                read_ok = false
+                break
+            }
+        }
+        if n == 0 {
+            break
+        }
+    }
+    close_fd_quiet(move fd)
+    if !read_ok {
+        fail store_err(.IoFailure, "failed while reading file")
+    }
+    if overflow || buf.len() > max_bytes {
+        fail store_err(.Corrupted, "file exceeded bounded byte limit during read")
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail store_err(.Corrupted, "file is not valid UTF-8")
+    }
+}
+
+priv fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    read_text_bounded_impl(path, max_bytes, false)?
+}
+
+priv fn read_text_bounded_strict(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    read_text_bounded_impl(path, max_bytes, true)?
+}
+
+priv fn evidence_file_path(raw_root: str, run_id: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "evidence")
     std.path.join(dir, "$run_id.json")
 }
 
-priv fn store_put_evidence(root: str, run_id: str, payload_json: str) needs { std.sys.Fs } fails { StoreError } {
-    if !is_valid_id(run_id) {
-        fail store_err(.InvalidId, "invalid run_id '$run_id'")
-    }
-    if payload_json.len() > MAX_JSON_BYTES {
-        fail store_err(.Corrupted, "evidence payload exceeds 1 MiB limit")
-    }
+priv fn evidence_digest_path(raw_root: str, run_id: str) -> str {
+    let root = normalize_store_path(raw_root)
     let dir = std.path.join(root, "evidence")
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to create evidence directory")
-    }
+    std.path.join(dir, "$run_id.digest")
+}
 
-    let path = evidence_file_path(root, run_id)
-    let already_exists = try { std.sys.Fs.exists(path)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check existing evidence record")
-    }
+priv fn evidence_lock_path(raw_root: str) -> str {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "evidence")
+    std.path.join(dir, "evidence.lock")
+}
 
-    if already_exists {
-        let existing = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to read existing evidence record")
-            std.Malformed { .. } => fail store_err(.Corrupted, "existing evidence record is not valid UTF-8")
+priv fn evidence_run_ref_path(raw_root: str, run_id: str) -> str {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "evidence")
+    std.path.join(dir, "${run_id}.run.json")
+}
+
+priv fn serialize_run_reference(evidence_id: str) -> str {
+    canonical_json(Value.Object([
+        ObjectEntry { key: "format", value: Value.Str("run_reference/1") }
+        ObjectEntry { key: "evidence_id", value: Value.Str(evidence_id.clone()) }
+    ]))
+}
+
+priv fn parse_run_reference(raw: str) -> Option<str> {
+    let root = match try parse_strict_json(raw) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let .Object(entries) = root else {
+        return .None
+    }
+    if entries.len() != 2 {
+        return .None
+    }
+    for e in entries {
+        if e.key != "format" && e.key != "evidence_id" {
+            return .None
         }
-        if existing == payload_json {
-            return ()
-        }
-        fail store_err(.Conflict, "evidence id '$run_id' already exists with different bytes")
     }
-
-    let raw_bytes = std.bytes.of_str(payload_json)
-    try {
-        std.sys.Fs.write_atomic(path, raw_bytes)?
-    } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to write evidence atomically")
+    let fmt = match obj_field(entries, "format") {
+        .Some(.Str(s)) => s
+        _ => return .None
+    }
+    if fmt != "run_reference/1" {
+        return .None
+    }
+    match obj_field(entries, "evidence_id") {
+        .Some(.Str(s)) if is_valid_id(s) => .Some(s)
+        _ => .None
     }
 }
 
-priv fn store_get_evidence(root: str, run_id: str) -> str needs { std.sys.Fs } fails { StoreError } {
+pub const EVIDENCE_META_SUFFIX: str = ".meta"
+pub const EVIDENCE_WITNESS_SUFFIX: str = ".witness"
+
+// R11/M02: cryptographic SHA-256 integrity digest (256-bit) instead of 64-bit FNV-1a.
+priv fn compute_bytes_digest_str(payload: str) -> str {
+    let len = payload.len()
+    let hex = sha256_hex_str(payload)
+    "sha256:$len:$hex"
+}
+
+priv fn store_put_evidence(raw_root: str, run_id: str, payload_json: str) needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
     if !is_valid_id(run_id) {
-        fail store_err(.InvalidId, "invalid run_id '$run_id'")
+        fail store_err(.InvalidId, "invalid run_id")
     }
+    if payload_json.len() > MAX_RECORDING_BYTES {
+        fail store_err(.Corrupted, "evidence payload exceeds 16 MiB limit")
+    }
+    let dir = std.path.join(root, "evidence")
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        fail store_err(.IoFailure, "failed to create evidence directory")
+    }
+
+    // Exclusive lock prevents TOCTOU overwrite under concurrent writers (A06)
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreateNoFollow, 384u32)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
+    }
+    if !lock_fd_is_private(lock_fd) {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "existing evidence lock is not a private 0600 regular file")
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "failed to acquire exclusive evidence lock")
+    }
+
     let path = evidence_file_path(root, run_id)
+    let dpath = evidence_digest_path(root, run_id)
+
+    let already_exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check existing evidence record")
+        }
+    }
+
+    if already_exists {
+        let existing = try { read_text_bounded_strict(path, MAX_RECORDING_BYTES)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing != payload_json {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, "evidence id already exists with different bytes")
+        }
+        // A05: an idempotent put only succeeds if the stored record is fully recoverable
+        // (digest present and matching), exactly as store_get_evidence requires.
+        let digest_present = try { std.sys.Fs.exists(dpath)? } catch {
+            std.sys.IoError { .. } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to check existing evidence digest")
+            }
+        }
+        if !digest_present {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record is missing its integrity digest")
+        }
+        let existing_digest = try { read_text_bounded_strict(dpath, 256)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing_digest != compute_bytes_digest_str(existing) {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record does not match its integrity digest")
+        }
+        unlock_and_close_fd(move lock_fd)
+        return
+    }
+
+    // Write digest first, then payload atomically (A07)
+    let digest_str = compute_bytes_digest_str(payload_json)
+    let wrote_digest = durable_write_private(dpath, digest_str)
+    if !wrote_digest {
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence integrity digest")
+    }
+
+    let wrote_data = durable_write_private(path, payload_json)
+    // A06: clean up the orphaned digest inside the critical section, before releasing the lock
+    if !wrote_data {
+        remove_quiet(dpath)
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence atomically")
+    }
+    let _ = unlock_and_close_fd(move lock_fd)
+}
+
+priv fn store_get_evidence(raw_root: str, run_id: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    if !is_valid_id(run_id) {
+        fail store_err(.InvalidId, "invalid run_id")
+    }
+    require_private_store_dir(root, "evidence store")?
+    require_private_store_dir(std.path.join(root, "evidence"), "evidence store directory")?
+    let path = evidence_file_path(root, run_id)
+    let dpath = evidence_digest_path(root, run_id)
     let present = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence record")
     }
     if !present {
-        fail store_err(.NotFound, "evidence '$run_id' not found")
+        fail store_err(.NotFound, "evidence record not found")
     }
-    let text = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to read evidence record")
-        std.Malformed { .. } => fail store_err(.Corrupted, "evidence record is not valid UTF-8")
+    let digest_present = try { std.sys.Fs.exists(dpath)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence digest")
+    }
+    if !digest_present {
+        fail store_err(.Corrupted, "evidence integrity digest missing")
+    }
+
+    let text = read_text_bounded_strict(path, MAX_RECORDING_BYTES)?
+    let expected_digest = read_text_bounded_strict(dpath, 256)?
+    let actual_digest = compute_bytes_digest_str(text)
+    if actual_digest != expected_digest {
+        fail store_err(.Corrupted, "evidence bytes do not match integrity digest")
     }
     text
+}
+
+// Companion record reader (e.g. judgment metadata or reduction witnesses) stored apart
+// from the recording so recording/1 stays intact.
+priv fn evidence_side_path(raw_root: str, run_id: str, suffix: str) -> str {
+    let root = normalize_store_path(raw_root)
+    let dir = std.path.join(root, "evidence")
+    std.path.join(dir, "${run_id}${suffix}.json")
+}
+
+priv fn store_get_evidence_side(raw_root: str, run_id: str, suffix: str) -> Option<str> needs { std.sys.Fs } {
+    let root = normalize_store_path(raw_root)
+    if !is_valid_id(run_id) {
+        return .None
+    }
+    if !existing_private_dir_ok(root) || !existing_private_dir_ok(std.path.join(root, "evidence")) {
+        return .None
+    }
+    let path = evidence_side_path(root, run_id, suffix)
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present {
+        return .None
+    }
+    match try read_text_bounded_strict(path, MAX_RECORDING_BYTES) {
+        .Ok(t) => .Some(move t)
+        .Err(_) => .None
+    }
+}
+
+// R3: strict reader used by replay/resolve. Missing companion is .None, while any
+// I/O error, size excess or invalid UTF-8 is a hard failure (never silently downgraded).
+priv fn store_get_evidence_side_checked(
+
+    raw_root: str,
+    run_id: str,
+    suffix: str,
+) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    if !is_valid_id(run_id) {
+        fail store_err(.InvalidId, "invalid run_id")
+    }
+    require_private_store_dir(root, "evidence store")?
+    require_private_store_dir(std.path.join(root, "evidence"), "evidence store directory")?
+    let path = evidence_side_path(root, run_id, suffix)
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence companion record")
+    }
+    if !present {
+        return .None
+    }
+    let text = read_text_bounded_strict(path, MAX_RECORDING_BYTES)?
+    .Some(move text)
+}
+
+// R9: a store must stay in one trust zone. Returns the reason when existing stored
+// evidence metadata belongs to the other environment (fixture-demo vs production).
+// Missing evidence directory is a fresh store and therefore compatible.
+pub fn evidence_store_env_mismatch(raw_root: str, env: StoreEnvironment) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    require_private_store_dir(root, "evidence store")?
+    let dir = std.path.join(root, "evidence")
+    require_private_store_dir(dir, "evidence store directory")?
+    let present = try { std.sys.Fs.exists(dir)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence store")
+    }
+    if !present {
+        return .None
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to list evidence store")
+    }
+    for entry in entries {
+        if entry.kind == .File && entry.name.ends_with(".meta.json") {
+            let mpath = std.path.join(dir, entry.name)
+            let raw = read_text_bounded_strict(mpath, MAX_RECORDING_BYTES)?
+            let .Some(meta) = parse_recording_meta(raw) else {
+                fail store_err(.Corrupted, "existing evidence metadata is corrupted")
+            }
+            if meta.store_env != env {
+                if env == .FixtureDemo {
+                    return .Some("evidence store already contains production evidence")
+                }
+                return .Some("evidence store already contains fixture-demo evidence")
+            }
+        }
+    }
+    .None
+}
+
+// R3-C01/M01: publish the primary evidence together with its judgment metadata and optional
+// witness sidecar as one locked operation. Existing records are verified byte-for-byte and
+// never silently overwritten; any failure while creating a new record removes every file
+// written during this transaction.
+pub struct EvidenceBundleInput {
+    pub payload_json: str
+    pub meta_json: str
+    pub witness_opt: Option<str>
+}
+
+priv fn store_put_evidence_bundle(
+    raw_root: str,
+    run_id: str,
+    bundle: EvidenceBundleInput,
+) needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    let payload_json = bundle.payload_json
+    let meta_json = bundle.meta_json
+    let witness_opt = bundle.witness_opt
+    if !is_valid_id(run_id) {
+        fail store_err(.InvalidId, "invalid run_id")
+    }
+    if payload_json.len() > MAX_RECORDING_BYTES {
+        fail store_err(.Corrupted, "evidence payload exceeds 16 MiB limit")
+    }
+    if meta_json.len() > MAX_RECORDING_BYTES {
+        fail store_err(.Corrupted, "evidence metadata exceeds 16 MiB limit")
+    }
+    match witness_opt {
+        .Some(wj) => {
+            if wj.len() > MAX_RECORDING_BYTES {
+                fail store_err(.Corrupted, "evidence witness exceeds 16 MiB limit")
+            }
+        }
+        .None => {}
+    }
+
+    let dir = std.path.join(root, "evidence")
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        fail store_err(.IoFailure, "failed to create evidence directory")
+    }
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreateNoFollow, 384u32)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
+    }
+    if !lock_fd_is_private(lock_fd) {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "existing evidence lock is not a private 0600 regular file")
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "failed to acquire exclusive evidence lock")
+    }
+
+    let meta_env = match parse_recording_meta(meta_json) {
+        .Some(m) => m.store_env
+        .None => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "evidence judgment metadata is invalid")
+        }
+    }
+    let env_mismatch = try { evidence_store_env_mismatch(root, meta_env)? } catch {
+        StoreError { kind, message } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(kind, message)
+        }
+    }
+    match env_mismatch {
+        .Some(reason) => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, reason)
+        }
+        .None => {}
+    }
+
+    let path = evidence_file_path(root, run_id)
+    let dpath = evidence_digest_path(root, run_id)
+    let mpath = evidence_side_path(root, run_id, EVIDENCE_META_SUFFIX)
+    let wpath = evidence_side_path(root, run_id, EVIDENCE_WITNESS_SUFFIX)
+
+    let exists_main = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check existing evidence record")
+        }
+    }
+
+    if exists_main {
+        let existing = try { read_text_bounded_strict(path, MAX_RECORDING_BYTES)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing != payload_json {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, "evidence id already exists with different bytes")
+        }
+        let digest_present = try { std.sys.Fs.exists(dpath)? } catch {
+            std.sys.IoError { .. } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to check existing evidence digest")
+            }
+        }
+        if !digest_present {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record is missing its integrity digest")
+        }
+        let existing_digest = try { read_text_bounded_strict(dpath, 256)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing_digest != compute_bytes_digest_str(existing) {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record does not match its integrity digest")
+        }
+        let meta_present = try { std.sys.Fs.exists(mpath)? } catch {
+            std.sys.IoError { .. } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to check existing evidence metadata")
+            }
+        }
+        if !meta_present {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Corrupted, "existing evidence record is missing its judgment metadata")
+        }
+        let existing_meta = try { read_text_bounded_strict(mpath, MAX_RECORDING_BYTES)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing_meta != meta_json {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, "evidence id already exists with different judgment metadata")
+        }
+        match witness_opt {
+            .Some(wj) => {
+                let witness_present = try { std.sys.Fs.exists(wpath)? } catch {
+                    std.sys.IoError { .. } => {
+                        unlock_and_close_fd(move lock_fd)
+                        fail store_err(.IoFailure, "failed to check existing evidence witnesses")
+                    }
+                }
+                if !witness_present {
+                    unlock_and_close_fd(move lock_fd)
+                    fail store_err(.Corrupted, "existing evidence record is missing its reduction witnesses")
+                }
+                let existing_w = try { read_text_bounded_strict(wpath, MAX_RECORDING_BYTES)? } catch {
+                    StoreError { kind, message } => {
+                        unlock_and_close_fd(move lock_fd)
+                        fail store_err(kind, message)
+                    }
+                }
+                if existing_w != wj {
+                    unlock_and_close_fd(move lock_fd)
+                    fail store_err(.Conflict, "evidence id already exists with different reduction witnesses")
+                }
+            }
+            .None => {
+                // R7: an unexpected orphan witness sidecar would change the later
+                // evidence_id computation and make replay fail Corrupted.
+                let witness_present = try { std.sys.Fs.exists(wpath)? } catch {
+                    std.sys.IoError { .. } => {
+                        unlock_and_close_fd(move lock_fd)
+                        fail store_err(.IoFailure, "failed to check existing unexpected witnesses")
+                    }
+                }
+                if witness_present {
+                    unlock_and_close_fd(move lock_fd)
+                    fail store_err(.Corrupted, "existing evidence record has unexpected reduction witnesses")
+                }
+            }
+        }
+        let _ = unlock_and_close_fd(move lock_fd)
+        return
+    }
+
+    // New record: write companions first, then digest, and publish the primary payload last
+    // so a partial write is never visible as valid evidence.
+    let wrote_meta = false
+    let wrote_witness = false
+    let wrote_digest = false
+
+    match witness_opt {
+        .Some(wj) => {
+            let ok = durable_write_private(wpath, wj)
+            if !ok {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(.IoFailure, "failed to write evidence reduction witnesses")
+            }
+            wrote_witness = true
+        }
+        .None => {}
+    }
+    let ok_meta = durable_write_private(mpath, meta_json)
+    if !ok_meta {
+        if wrote_witness { let _ = remove_quiet(wpath) }
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence judgment metadata")
+    }
+    wrote_meta = true
+
+    let digest_str = compute_bytes_digest_str(payload_json)
+    let ok_digest = durable_write_private(dpath, digest_str)
+    if !ok_digest {
+        if wrote_meta { let _ = remove_quiet(mpath) }
+        if wrote_witness { let _ = remove_quiet(wpath) }
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence integrity digest")
+    }
+    wrote_digest = true
+
+    let ok_data = durable_write_private(path, payload_json)
+    if !ok_data {
+        if wrote_digest { let _ = remove_quiet(dpath) }
+        if wrote_meta { let _ = remove_quiet(mpath) }
+        if wrote_witness { let _ = remove_quiet(wpath) }
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to write evidence atomically")
+    }
+    let _ = unlock_and_close_fd(move lock_fd)
+}
+
+// R6: persist the report's local run reference -> content-addressed evidence id so
+// `replay --store --run <report.run_id>` and `resolve --store --run <report.run_id>` work.
+priv fn store_put_run_reference(
+    raw_root: str,
+    run_id: str,
+    evidence_id: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    if !is_valid_id(run_id) || !is_valid_id(evidence_id) {
+        fail store_err(.InvalidId, "invalid run reference id")
+    }
+    let dir = std.path.join(root, "evidence")
+    if !ensure_private_dir(root) || !ensure_private_dir(dir) {
+        fail store_err(.IoFailure, "failed to create evidence directory")
+    }
+    let lock_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(evidence_lock_path(root)), .ReadWriteCreateNoFollow, 384u32)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to open evidence lock")
+    }
+    if !lock_fd_is_private(lock_fd) {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "existing evidence lock is not a private 0600 regular file")
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        close_fd_quiet(move lock_fd)
+        fail store_err(.IoFailure, "failed to acquire exclusive evidence lock")
+    }
+    let rpath = evidence_run_ref_path(root, run_id)
+    let content = serialize_run_reference(evidence_id)
+    let exists = try { std.sys.Fs.exists(rpath)? } catch {
+        std.sys.IoError { .. } => {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.IoFailure, "failed to check run reference")
+        }
+    }
+    if exists {
+        let existing = try { read_text_bounded_strict(rpath, MAX_JSON_BYTES)? } catch {
+            StoreError { kind, message } => {
+                unlock_and_close_fd(move lock_fd)
+                fail store_err(kind, message)
+            }
+        }
+        if existing != content {
+            unlock_and_close_fd(move lock_fd)
+            fail store_err(.Conflict, "run reference already exists for different evidence")
+        }
+        let _ = unlock_and_close_fd(move lock_fd)
+        return
+    }
+    if !durable_write_private(rpath, content) {
+        unlock_and_close_fd(move lock_fd)
+        fail store_err(.IoFailure, "failed to persist run reference")
+    }
+    let _ = unlock_and_close_fd(move lock_fd)
+}
+
+priv fn resolve_evidence_reference(raw_root: str, reference: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let root = normalize_store_path(raw_root)
+    if !is_valid_id(reference) {
+        fail store_err(.InvalidId, "invalid evidence reference")
+    }
+    require_private_store_dir(root, "evidence store")?
+    require_private_store_dir(std.path.join(root, "evidence"), "evidence store directory")?
+    let direct = evidence_file_path(root, reference)
+    let direct_present = try { std.sys.Fs.exists(direct)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check evidence record")
+    }
+    if direct_present {
+        return reference.clone()
+    }
+    let alias = evidence_run_ref_path(root, reference)
+    let alias_present = try { std.sys.Fs.exists(alias)? } catch {
+        std.sys.IoError { .. } => fail store_err(.IoFailure, "failed to check run reference")
+    }
+    if !alias_present {
+        return reference.clone()
+    }
+    let raw = read_text_bounded_strict(alias, MAX_JSON_BYTES)?
+    let .Some(evidence_id) = parse_run_reference(raw) else {
+        fail store_err(.Corrupted, "stored run reference is corrupted")
+    }
+    evidence_id
 }

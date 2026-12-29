@@ -41,7 +41,7 @@ test "e016_array_min_greater_than_max_rejected" {
 }
 
 test "domain_inventory_schema_reproducible_generation" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let raw = std.sys.Fs.read_text("tests/fixtures/input.json")?
         let spec = parse_domain_spec(raw)?
         let v0a = generate_case_value(spec, 42, 0)
@@ -51,4 +51,131 @@ test "domain_inventory_schema_reproducible_generation" {
         assert validate_against_domain(spec, v0a)
         assert validate_against_domain(spec, v1)
     }
+}
+
+test "a04_nested_array_explosion_exceeding_max_nodes_rejected_at_parse" {
+    // 64 x 64 x 64 = 266,305 nodes > MAX_JSON_NODES (65,536), while every maxItems
+    // is within the allowed 0..64 range -> MUST fail specifically on the node bound.
+    let huge = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}}}}"
+    let res = try parse_domain_spec(huge)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("MAX_JSON_NODES")
+    }
+}
+
+test "a07_array_of_long_strings_within_node_limit_is_rejected_by_byte_bound" {
+    // Array of 64 strings (65 nodes << 65536), schema itself ~60 KB (< 1 MiB),
+    // but worst-case serialized input is 64 * ~30000 bytes > MAX_JSON_BYTES.
+    let s1: str = "y"
+    for _ in 0..30000 {
+        s1.push("y")
+    }
+    let s2: str = "w"
+    for _ in 0..30000 {
+        s2.push("w")
+    }
+    let schema = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"string\",\"enum\":[\"${s1}\",\"${s2}\"]}}"
+    assert schema.len() < MAX_JSON_BYTES
+    let res = try parse_domain_spec(schema)
+    match res {
+        .Ok(spec) => {
+            // Node bound alone would accept it; the byte bound must reject it
+            assert max_nodes_for_spec(spec) <= MAX_JSON_NODES
+            assert false
+        }
+        .Err(e) => assert e.message.contains("MAX_JSON_BYTES")
+    }
+}
+
+test "a07_generated_case_value_bounded_never_exceeds_json_byte_limit" {
+    // 64 x 20 KB strings exceed 1 MiB for bias=1; bounded generator MUST enter the
+    // fallback and reduce to min_items=1, which stays under the limit.
+    let s1: str = "z"
+    for _ in 0..20000 {
+        s1.push("z")
+    }
+    let s2: str = "k"
+    for _ in 0..20000 {
+        s2.push("k")
+    }
+    let spec = DomainSpec.Array {
+        item: Box.new(DomainSpec.StrEnum { values: [s1.clone(), s2.clone()] })
+        min_items: 1
+        max_items: 64
+    }
+    assert max_nodes_for_spec(spec) <= MAX_JSON_NODES
+    assert max_bytes_for_spec(spec) > MAX_JSON_BYTES
+    let b = generate_case_value_bounded(spec, 42, 1)
+    assert b.is_some()
+    if b is .Some(v) {
+        // fallback to the structural minimum (1 element), not 64
+        match v {
+            .Array(elems) => assert elems.len() == 1
+            _ => assert false
+        }
+        assert canonical_json(v).len() <= MAX_JSON_BYTES
+        assert validate_against_domain(spec, v)
+    }
+
+    // Even the structural minimum exceeds the limit -> MUST return None (caller aborts).
+    let too_big = DomainSpec.Array {
+        item: Box.new(DomainSpec.StrEnum { values: [s1, s2] })
+        min_items: 64
+        max_items: 64
+    }
+    assert generate_case_value_bounded(too_big, 42, 0).is_none()
+}
+
+test "r11_m04_ax_gen_1_vector_and_domain_cardinality" {
+    // Guide 04 normative vector: seed 42 -> 1083814273, 378494188, 2479403867.
+    let g = ax_gen_new(42)
+    assert ax_gen_next_word(mut g) == 1083814273u32
+    assert ax_gen_next_word(mut g) == 378494188u32
+    assert ax_gen_next_word(mut g) == 2479403867u32
+
+    // Bounded ranges stay in [0, span) including the >2^32 high/low path.
+    let g2 = ax_gen_new(42)
+    for _ in 0..64 {
+        assert ax_gen_below(mut g2, 7u64) < 7u64
+        assert ax_gen_below(mut g2, 5000000000u64) < 5000000000u64
+    }
+
+    // Exact cardinality up to the saturation cap; saturated is never exhaustion.
+    assert domain_cardinality_saturated(DomainSpec.Null) == 1u64
+    assert domain_cardinality_saturated(DomainSpec.Bool) == 2u64
+    assert domain_cardinality_saturated(DomainSpec.Int { min: 0, max: 10 }) == 11u64
+    assert domain_cardinality_saturated(DomainSpec.Int { min: -9000000000000000, max: 9000000000000000 }) == DOMAIN_CARDINALITY_CAP
+    assert domain_cardinality_saturated(DomainSpec.StrEnum { values: ["a", "b", "c"] }) == 3u64
+    let arr_spec = DomainSpec.Array {
+        item: Box.new(DomainSpec.Bool)
+        min_items: 0
+        max_items: 2
+    }
+    // 1 + 2 + 4 = 7 values (empty, length 1, length 2)
+    assert domain_cardinality_saturated(arr_spec) == 7u64
+    let obj_spec = DomainSpec.Object {
+        props: [
+            PropSpec { name: "a", spec: DomainSpec.Bool }
+            PropSpec { name: "b", spec: DomainSpec.Bool }
+        ]
+    }
+    assert domain_cardinality_saturated(obj_spec) == 4u64
+
+    let bool_exhaust = effective_generation_target(DomainSpec.Bool, 5)
+    assert bool_exhaust.0 == 2u64
+    assert bool_exhaust.1
+    let int_not_exhaust = effective_generation_target(DomainSpec.Int { min: 0, max: 10 }, 5)
+    assert int_not_exhaust.0 == 5u64
+    assert !int_not_exhaust.1
+    let huge = DomainSpec.Int { min: -9000000000000000, max: 9000000000000000 }
+    let huge_target = effective_generation_target(huge, 10)
+    assert huge_target.0 == 10u64
+    assert !huge_target.1
+
+    // Reproducible and valid generated exemplars remain deterministic.
+    let b0 = generate_case_value(DomainSpec.Bool, 42, 0)
+    let b1 = generate_case_value(DomainSpec.Bool, 42, 1)
+    assert canonical_json(b0) == "false"
+    assert canonical_json(b1) == "true"
 }

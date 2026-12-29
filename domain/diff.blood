@@ -26,18 +26,26 @@ priv fn hex_lower(n: u8) -> u8 {
 
 priv fn push_canonical_string(mut out: std.bytes.Bytes, s: str) {
     out.push_byte(34u8)
-    for i in 0..s.len() {
+    let i: u64 = 0
+    while i < s.len() {
         let b = s.byte(i)
         if b == 34u8 {
             out.push_str("\\\"")
+            i += 1
         } else if b == 92u8 {
             out.push_str("\\\\")
+            i += 1
         } else if b < 32u8 {
+            // ax-json-1: escape only U+0000..U+001F as \u00xx; DEL/C1 are emitted as
+            // direct UTF-8 bytes per the normative contract. Terminal escaping belongs
+            // to the human text renderers, never to canonical identity bytes.
             out.push_str("\\u00")
             out.push_byte(hex_lower(b / 16u8))
             out.push_byte(hex_lower(b % 16u8))
+            i += 1
         } else {
             out.push_byte(b)
+            i += 1
         }
     }
     out.push_byte(34u8)
@@ -90,6 +98,36 @@ priv fn push_canonical_value(mut out: std.bytes.Bytes, v: Value) {
 priv fn canonical_json(v: Value) -> str {
     let out = std.bytes.Bytes.new()
     push_canonical_value(mut out, v)
+    out.to_str() ?? ""
+}
+
+// Terminal-safe rendering for public text outputs: neutralizes C0, DEL and C1 control
+// characters (including ANSI escapes) without truncating or altering ordinary UTF-8.
+priv fn escape_terminal_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 {
+            out.push_str("\\n")
+            i += 1
+        } else if b == 13u8 {
+            out.push_str("\\r")
+            i += 1
+        } else if b == 9u8 {
+            out.push_str("\\t")
+            i += 1
+        } else if b < 32u8 || b == 127u8 {
+            out.push_str("?")
+            i += 1
+        } else if b == 194u8 && i + 1 < s.len() && s.byte(i + 1) >= 128u8 && s.byte(i + 1) <= 159u8 {
+            out.push_str("?")
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
     out.to_str() ?? ""
 }
 

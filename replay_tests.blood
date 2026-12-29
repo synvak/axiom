@@ -1,0 +1,163 @@
+namespace axiom
+
+test "e023_replay_from_store_without_process_capability_or_binaries" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let root = "/private_replay_store"
+        let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\",\"subj_c\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10,\"events\":[{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3},{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3}]},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_c\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]}]}]}"
+
+        let meta_json = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let ev_id = make_bounded_id("ev", "${inv_recording}|$meta_json|")
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: inv_recording.clone()
+            meta_json: meta_json.clone()
+            witness_opt: .None
+        })?
+
+        // Notice: this test does NOT provide std.sys.Process and no binaries exist.
+        let rep = replay_from_store(root, ev_id)?
+        assert rep.processes_spawned == 0
+        assert rep.comparison.exit_code == EXIT_NEEDS_DECISION
+        assert rep.comparison.counts.planned == 1
+        assert rep.comparison.counts.needs_decision == 1
+        assert rep.case_summaries.len() == 1
+        assert rep.case_summaries[0].category == .NeedsDecision
+        assert rep.case_summaries[0].missing_attempts == 0
+        assert rep.case_summaries[0].signature.is_some()
+        if rep.case_summaries[0].signature is .Some(sig) {
+            assert sig.first_diff_path == "/stock"
+            assert sig.first_diff_kind == .Some(.ValueMismatch)
+            assert sig.partition_groups.len() == 2
+        }
+    }
+}
+
+test "e024_replay_missing_attempt_inconclusive_and_truncated_series_rejected" {
+    // Stage 1: Attempt explicitly marked 'missing' -> evaluated as Inconclusive (exit 3)
+    let missing_attempt_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"missing\"},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+
+    let rep = replay_from_raw("run_missing_1", missing_attempt_json)?
+    assert rep.processes_spawned == 0
+    assert rep.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert rep.comparison.counts.inconclusive == 1
+    assert rep.case_summaries[0].category == .Inconclusive
+    assert rep.case_summaries[0].missing_attempts == 1
+    assert rep.case_summaries[0].signature.is_none()
+
+    // Stage 2: Structurally missing attempt (only 2 attempts instead of 3) -> RecordingError rejection
+    let truncated_series_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+
+    let bad = try replay_from_raw("run_trunc_1", truncated_series_json)
+    assert bad.is_err()
+}
+
+test "e023_cli_replay_from_store_reports_zero_processes" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let root = "/cli_replay_store"
+        let inv_recording = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_charge\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let meta_json = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let ev_id = make_bounded_id("ev", "${inv_recording}|$meta_json|")
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: inv_recording.clone()
+            meta_json: meta_json.clone()
+            witness_opt: .None
+        })?
+
+        let out = handle_replay(["replay", "--store", root.clone(), "--run", ev_id.clone(), "--format", "text"])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        assert out.stdout.contains("processes_spawned=0")
+        assert out.stderr.is_empty()
+
+        // Negative control: unknown run_id -> exit 4
+        let missing = handle_replay(["replay", "--store", root, "--run", "nonexistent"])
+        assert missing.exit_code == EXIT_REJECTED
+        assert missing.stdout.is_empty()
+    }
+}
+
+test "a01_cli_replay_text_of_observation_only_evidence_declares_observation_only" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
+        // A full-agreement recording with no companion judgment metadata: raw evaluation
+        // would be exit 0, but replay MUST NOT present that as a judged green result.
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("/obs_only_rec.json", rec)?
+        let out = handle_replay(["replay", "--recorded", "/obs_only_rec.json", "--format", "text"])
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        assert out.stdout.contains("observation_only")
+        assert out.stderr.contains("observation_only")
+        let json_out = handle_replay(["replay", "--recorded", "/obs_only_rec.json", "--format", "json"])
+        assert json_out.exit_code == EXIT_INCONCLUSIVE
+        assert json_out.stdout.contains("\"status\":\"inconclusive\"")
+        assert json_out.stderr.contains("observation_only")
+        // A bare stored recording (missing metadata) must fail closed, never replay green.
+        store_put_evidence("/obs_only_store", "run_obs_only", rec)?
+        let stored_out = handle_replay(["replay", "--store", "/obs_only_store", "--run", "run_obs_only"])
+        assert stored_out.exit_code == EXIT_REJECTED
+        assert stored_out.stderr.contains("metadata")
+    }
+}
+
+
+test "r4_observation_only_json_counts_and_cases_are_consistent" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        std.sys.write_text("/r4_obs_only.json", rec)?
+        let out = handle_replay(["replay", "--recorded", "/r4_obs_only.json", "--format", "json"])
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        let parsed = parse_strict_json(out.stdout)?
+        match parsed {
+            .Object(entries) => {
+                assert obj_field(entries, "status") == .Some(Value.Str("inconclusive"))
+                assert obj_field(entries, "exit") == .Some(Value.Int(3))
+                let .Some(Value.Object(counts)) = obj_field(entries, "counts") else {
+                    assert false
+                    return ()
+                }
+                assert obj_field(counts, "planned") == .Some(Value.Int(1))
+                assert obj_field(counts, "ok") == .Some(Value.Int(0))
+                assert obj_field(counts, "needs_decision") == .Some(Value.Int(0))
+                assert obj_field(counts, "violation") == .Some(Value.Int(0))
+                assert obj_field(counts, "inconclusive") == .Some(Value.Int(1))
+            }
+            _ => assert false
+        }
+        let rep = replay_from_raw("run_r4_obs", rec)?
+        assert rep.observation_only
+        let forced = force_observation_only_comparison(rep.comparison)
+        assert forced.counts.ok == 0
+        assert forced.counts.inconclusive == 1
+        assert forced.status == "inconclusive"
+        assert forced.cases[0].category == .Inconclusive
+    }
+}
+
+test "r4_replay_and_resolve_text_outputs_are_bounded" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let big: str = "a"
+        for _ in 0..15 {
+            big = "${big}${big}"
+        }
+        let cases: str = ""
+        for i in 0..20 {
+            let c = "{\"id\":\"c_${i}\",\"input\":{\"i\":${i},\"k\":\"${big}\"},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"v\":1}},{\"kind\":\"value\",\"value\":{\"v\":1}},{\"kind\":\"value\",\"value\":{\"v\":1}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"v\":2}},{\"kind\":\"value\",\"value\":{\"v\":2}},{\"kind\":\"value\",\"value\":{\"v\":2}}]}]}"
+            if i == 0 {
+                cases = c
+            } else {
+                cases = "${cases},${c}"
+            }
+        }
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[${cases}]}"
+        assert rec.len() < MAX_JSON_BYTES
+        let parsed_rec = parse_recording(rec)?
+        let rep = replay_from_raw("run_r4_bounded", rec)?
+        let txt = render_replay_text(rep)
+        assert txt.len() <= MAX_REPORT_TEXT_BYTES
+        assert txt.ends_with("[truncated]\n")
+
+        std.sys.write_text("/r4_bounded_rec.json", rec)?
+        let list_out = handle_resolve(["resolve", "--recorded", "/r4_bounded_rec.json"])
+        assert list_out.exit_code == EXIT_NEEDS_DECISION
+        assert list_out.stdout.len() <= MAX_REPORT_TEXT_BYTES
+        assert list_out.stdout.ends_with("[truncated]\n")
+        assert parsed_rec.cases.len() == 20
+    }
+}

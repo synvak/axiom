@@ -1,0 +1,201 @@
+namespace axiom
+
+@derive(Eq)
+pub struct NeutralOption {
+    pub number: u64
+    pub canonical: str
+    pub value: Value
+}
+
+@derive(Eq)
+pub struct DecisionQuestion {
+    pub question_id: str
+    pub identity: CaseIdentity
+    pub source: str
+    pub input: Value
+    pub options: Vec<NeutralOption>
+    pub case_refs: Vec<str>
+    pub signature_key: str
+}
+
+@derive(Eq)
+pub struct QuestionGroup {
+    pub signature_key: str
+    pub question_ids: Vec<str>
+}
+
+@derive(Eq)
+pub struct QuestionInbox {
+    pub questions: Vec<DecisionQuestion>
+    pub groups: Vec<QuestionGroup>
+}
+
+priv fn merge_neutral_options(existing: [NeutralOption], extra_partitions: [Partition]) -> Vec<NeutralOption> {
+    let vals: Vec<NeutralOption> = [e.clone() for e in existing]
+    for p in extra_partitions {
+        let dup = for v in vals {
+            if v.canonical == p.canonical { break true }
+        } else { false }
+        if !dup {
+            vals.push(NeutralOption {
+                number: 0
+                canonical: p.canonical.clone()
+                value: p.value.clone()
+            })
+        }
+    }
+    // Sort lexicographically by canonical JSON so numbering never leaks model order
+    for i in 1..vals.len() {
+        let j = i
+        while j > 0 && vals[j].canonical < vals[j - 1].canonical {
+            let tmp = vals[j - 1].clone()
+            vals[j - 1] = vals[j].clone()
+            vals[j] = move tmp
+            j -= 1
+        }
+    }
+    let out: Vec<NeutralOption> = []
+    for i in 0..vals.len() {
+        out.push(NeutralOption {
+            number: i + 1
+            canonical: vals[i].canonical.clone()
+            value: vals[i].value.clone()
+        })
+    }
+    out
+}
+
+priv fn signature_key_for_case(c: CaseOutcome, policy: str) -> str {
+    match compute_signature(c, policy) {
+        .Some(sig) => {
+            let kind_tag = match sig.first_diff_kind {
+                .Some(.Presence) => "presence"
+                .Some(.TypeMismatch) => "type"
+                .Some(.ValueMismatch) => "value"
+                .Some(.ArrayLength) => "length"
+                .None => "none"
+            }
+            // M09: Include full sorted partition composition + typed value kinds in grouping key
+            let group_strs: Vec<str> = []
+            for g in sig.partition_groups {
+                let sorted_g: Vec<str> = [s.clone() for s in g]
+                for i in 1..sorted_g.len() {
+                    let j = i
+                    while j > 0 && sorted_g[j] < sorted_g[j - 1] {
+                        let tmp = sorted_g[j - 1].clone()
+                        sorted_g[j - 1] = sorted_g[j].clone()
+                        sorted_g[j] = move tmp
+                        j -= 1
+                    }
+                }
+                group_strs.push(std.text.join(sorted_g, ","))
+            }
+            for i in 1..group_strs.len() {
+                let j = i
+                while j > 0 && group_strs[j] < group_strs[j - 1] {
+                    let tmp = group_strs[j - 1].clone()
+                    group_strs[j - 1] = group_strs[j].clone()
+                    group_strs[j] = move tmp
+                    j -= 1
+                }
+            }
+            let part_sig = std.text.join(group_strs, "/")
+            "${sig.first_diff_path}|$kind_tag|${sig.left_value_kind}:${sig.right_value_kind}|$part_sig"
+        }
+        .None => "unsignatured"
+    }
+}
+
+priv fn build_question_inbox(res: ComparisonResult, source: str) -> QuestionInbox {
+    let rs = RuleScope {
+        scope: res.scope.clone()
+        domain: res.domain.clone()
+        policy: res.policy.clone()
+    }
+    let questions: Vec<DecisionQuestion> = []
+    let groups: Vec<QuestionGroup> = []
+
+    for c in res.cases {
+        if c.category != .NeedsDecision {
+            continue
+        }
+        let cid = compute_case_identity(rs, c.input)
+        let merged = for i in 0..questions.len() {
+            if case_identity_matches(questions[i].identity, cid) {
+                questions[i].case_refs.push(c.case_id.clone())
+                // M08: Preserve ALL distinct observed options across duplicate-identity cases
+                questions[i].options = merge_neutral_options(questions[i].options, c.partitions)
+                break true
+            }
+        } else {
+            false
+        }
+        if merged {
+            continue
+        }
+
+        let qid = "q_${questions.len() + 1}"
+        let sig_key = signature_key_for_case(c, res.policy)
+        let opts = merge_neutral_options([], c.partitions)
+        let refs: Vec<str> = [c.case_id.clone()]
+
+        questions.push(DecisionQuestion {
+            question_id: qid.clone()
+            identity: move cid
+            source: source.clone()
+            input: c.input.clone()
+            options: move opts
+            case_refs: move refs
+            signature_key: sig_key.clone()
+        })
+
+        let placed_group = for g in 0..groups.len() {
+            if groups[g].signature_key == sig_key {
+                groups[g].question_ids.push(qid.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !placed_group {
+            groups.push(QuestionGroup {
+                signature_key: move sig_key
+                question_ids: [move qid]
+            })
+        }
+    }
+
+    QuestionInbox {
+        questions: move questions
+        groups: move groups
+    }
+}
+
+priv fn render_question_private_view(q: DecisionQuestion) -> str {
+    let out = std.bytes.Bytes.new()
+    let safe_qid = escape_terminal_text(q.question_id)
+    let safe_scope = escape_terminal_text(q.identity.rule_scope.scope)
+    let safe_domain = escape_terminal_text(q.identity.rule_scope.domain)
+    let safe_policy = escape_terminal_text(q.identity.rule_scope.policy)
+    let safe_source = escape_terminal_text(q.source)
+    out.push_str("Question $safe_qid · scope=$safe_scope · domain=$safe_domain · policy=$safe_policy · source=$safe_source\n")
+    // B04: Show all case references (bounded display with overflow count if > 20)
+    let limit = if q.case_refs.len() > 20 { 20 } else { q.case_refs.len() }
+    let shown: Vec<str> = []
+    for i in 0..limit {
+        shown.push(escape_terminal_text(q.case_refs[i]))
+    }
+    let refs_line = std.text.join(shown, ", ")
+    if q.case_refs.len() > 20 {
+        let extra = q.case_refs.len() - 20
+        out.push_str("  cases (${q.case_refs.len()}): $refs_line ... (+$extra more)\n")
+    } else {
+        out.push_str("  cases (${q.case_refs.len()}): $refs_line\n")
+    }
+    out.push_str("  input: ${escape_terminal_text(q.identity.input_canonical)}\n")
+    out.push_str("  observed distinct outputs (neutral order):\n")
+    for opt in q.options {
+        out.push_str("    ${opt.number}) ${escape_terminal_text(opt.canonical)}\n")
+    }
+    out.to_str() ?? ""
+}

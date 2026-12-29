@@ -1,6 +1,6 @@
 namespace axiom
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let args = std.os.args()
     let outcome = dispatch_cli(args)
     if !outcome.stdout.is_empty() {

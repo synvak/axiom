@@ -1,5 +1,24 @@
 namespace axiom
 
+// M10: process exit codes and evaluation profiles live in the domain core,
+// outside any presentation adapter.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_NEEDS_DECISION: u8 = 1
+pub const EXIT_VIOLATION: u8 = 2
+pub const EXIT_INCONCLUSIVE: u8 = 3
+pub const EXIT_REJECTED: u8 = 4
+pub const EXIT_INTERNAL: u8 = 70
+
+pub const PROFILE_VALUE: str = "strict-int-v1"
+pub const LIVE_CAMPAIGN_SCOPE: str = "live"
+pub const LIVE_CAMPAIGN_DOMAIN: str = "ax-domain-1"
+pub const PROFILE_CANON: str = "ax-json-1"
+pub const PROFILE_DOMAIN: str = "ax-domain-1"
+pub const PROFILE_REPORT: str = "report/1"
+pub const PROFILE_RECORDING: str = "recording/1"
+// report/1 schema caps every count (including planned) at 3,000,000.
+pub const MAX_REPORT_COUNT: u64 = 3000000
+
 @derive(Copy, Eq, Show)
 pub enum AttemptErrorKind {
     Timeout
@@ -38,6 +57,16 @@ pub struct Recording {
     pub policy: str
     pub subjects: Vec<str>
     pub cases: Vec<RecordedCase>
+    pub skipped: u64
+}
+
+// Optional intent-judgment metadata stored alongside a private recording so `replay`
+// can reconstruct the verdict of a run (never a false green over a violation).
+@derive(Eq)
+pub struct RecordingMeta {
+    pub store_env: StoreEnvironment
+    pub active_rules: Vec<ExpectationRule>
+    pub skipped: u64 = 0
 }
 
 @derive(Eq)
@@ -180,6 +209,15 @@ priv fn parse_attempt(v: Value) -> Attempt fails { RecordingError } {
                 let .Some(inner) = obj_field(entries, "value") else {
                     fail rec_err("value attempt missing 'value' field")
                 }
+                if !value_depth_ok(inner) {
+                    fail rec_err("attempt value exceeds strict nesting depth 32")
+                }
+                if !value_nodes_ok(inner) {
+                    fail rec_err("attempt value exceeds 65536-node limit")
+                }
+                if canonical_json(inner).len() > MAX_JSON_BYTES {
+                    fail rec_err("attempt value exceeds 1 MiB limit")
+                }
                 return Attempt.Val(move inner)
             }
             check_allowed_keys(entries, ["kind"], "error attempt")?
@@ -193,7 +231,7 @@ priv fn parse_attempt(v: Value) -> Attempt fails { RecordingError } {
 }
 
 priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
-    let root = try { parse_strict_json(raw)? } catch {
+    let root = try { parse_strict_json_envelope(raw, MAX_RECORDING_BYTES)? } catch {
         ParseError { message, .. } => fail rec_err("invalid JSON: $message")
     }
     match root {
@@ -209,6 +247,7 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
             if policy != PROFILE_VALUE {
                 fail rec_err("unsupported policy '$policy'")
             }
+            let skipped: u64 = 0
 
             let .Some(subj_v) = obj_field(entries, "subjects") else {
                 fail rec_err("missing required field 'subjects'")
@@ -258,6 +297,15 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
                                 }
                                 let .Some(inp) = obj_field(c_entries, "input") else {
                                     fail rec_err("case '$cid' missing 'input'")
+                                }
+                                if !value_depth_ok(inp) {
+                                    fail rec_err("case '$cid' input exceeds strict nesting depth 32")
+                                }
+                                if !value_nodes_ok(inp) {
+                                    fail rec_err("case '$cid' input exceeds 65536-node limit")
+                                }
+                                if canonical_json(inp).len() > MAX_JSON_BYTES {
+                                    fail rec_err("case '$cid' input exceeds 1 MiB limit")
                                 }
                                 let .Some(ser_v) = obj_field(c_entries, "series") else {
                                     fail rec_err("case '$cid' missing 'series'")
@@ -314,6 +362,7 @@ priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
                 policy: move policy
                 subjects: move subjects
                 cases: move cases
+                skipped: skipped
             }
         }
         _ => fail rec_err("recording root must be a JSON object")
@@ -403,14 +452,95 @@ priv fn evaluate_case(c: RecordedCase) -> CaseOutcome {
     }
 }
 
+priv fn subject_partition_value(c: CaseOutcome, subj: str) -> Option<str> {
+    for p in c.partitions {
+        for s in p.subjects {
+            if s == subj {
+                return .Some(p.canonical.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn detect_cross_case_contradictions(mut cases: Vec<CaseOutcome>) -> Vec<CaseOutcome> {
+    // C05: If two cases have the exact same canonical input and any subject produced
+    // contradictory stable values across them, mark both cases Inconclusive (never false green!).
+    // R11/B02: index by (canonical input, subject) in O(n) instead of an O(n^2) pair scan.
+    let n = cases.len()
+    let canons: Vec<str> = [canonical_json(c.input) for c in cases]
+    let contradicted: Vec<bool> = [false for _ in 0..n]
+    let first_values: Map<str, str> = Map.new()
+    let conflicts: Set<str> = Set.new()
+
+    for i in 0..n {
+        for p in cases[i].partitions {
+            for s in p.subjects {
+                let key = "${canons[i].len()}:${canons[i]}:$s"
+                match first_values.lookup(key) {
+                    .Some(prev) => {
+                        if prev != p.canonical {
+                            let _ = conflicts.insert(key)
+                        }
+                    }
+                    .None => {
+                        first_values.insert(key, p.canonical.clone())
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for p in cases[i].partitions {
+            for s in p.subjects {
+                let key = "${canons[i].len()}:${canons[i]}:$s"
+                if conflicts.contains(key) {
+                    contradicted[i] = true
+                }
+            }
+        }
+    }
+
+    let out: Vec<CaseOutcome> = []
+    for i in 0..n {
+        if contradicted[i] {
+            let c = cases[i].clone()
+            let unstable = c.unstable_subjects.clone()
+            for p in c.partitions {
+                for s in p.subjects {
+                    let already = for u in unstable {
+                        if u == s { break true }
+                    } else { false }
+                    if !already {
+                        unstable.push(s.clone())
+                    }
+                }
+            }
+            out.push(CaseOutcome {
+                case_id: c.case_id
+                input: c.input
+                category: CaseCategory.Inconclusive
+                partitions: c.partitions
+                unstable_subjects: move unstable
+                error_subjects: c.error_subjects
+                attempts_count: c.attempts_count
+            })
+        } else {
+            out.push(cases[i].clone())
+        }
+    }
+    out
+}
+
 priv fn finalize_comparison(scope: str, domain: str, policy: str, move cases: Vec<CaseOutcome>, skipped: u64) -> ComparisonResult {
+    let checked_cases = detect_cross_case_contradictions(mut cases)
     let ok: u64 = 0
     let needs_decision: u64 = 0
     let violation: u64 = 0
     let inconclusive: u64 = 0
     let attempts: u64 = 0
 
-    for c in cases {
+    for c in checked_cases {
         attempts += c.attempts_count
         match c.category {
             .ObservedOk => ok += 1
@@ -454,11 +584,26 @@ priv fn finalize_comparison(scope: str, domain: str, policy: str, move cases: Ve
         exit_code
         status
         attempts
-        cases: move cases
+        cases: move checked_cases
     }
 }
 
-priv fn evaluate_recording(rec: Recording) -> ComparisonResult {
+priv fn evaluate_recording_skipped(rec: Recording, skipped: u64) -> ComparisonResult {
     let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
-    finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, 0)
+    finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, skipped)
+}
+
+priv fn evaluate_recording(rec: Recording) -> ComparisonResult {
+    evaluate_recording_skipped(rec, rec.skipped)
+}
+
+pub fn recording_with_skipped(move rec: Recording, skipped: u64) -> Recording {
+    Recording {
+        scope: rec.scope
+        domain: rec.domain
+        policy: rec.policy
+        subjects: rec.subjects
+        cases: rec.cases
+        skipped: skipped
+    }
 }

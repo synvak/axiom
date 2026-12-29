@@ -1,18 +1,6 @@
 namespace axiom
 
-pub const EXIT_OK: u8 = 0
-pub const EXIT_NEEDS_DECISION: u8 = 1
-pub const EXIT_VIOLATION: u8 = 2
-pub const EXIT_INCONCLUSIVE: u8 = 3
-pub const EXIT_REJECTED: u8 = 4
-pub const EXIT_INTERNAL: u8 = 70
-
-pub const AXIOM_VERSION: str = "0.1.1"
-pub const PROFILE_VALUE: str = "strict-int-v1"
-pub const PROFILE_CANON: str = "ax-json-1"
-pub const PROFILE_DOMAIN: str = "ax-domain-1"
-pub const PROFILE_REPORT: str = "report/1"
-pub const PROFILE_RECORDING: str = "recording/1"
+pub const AXIOM_VERSION: str = "0.2.0"
 
 pub struct CliOutcome {
     pub exit_code: u8
@@ -21,22 +9,201 @@ pub struct CliOutcome {
 }
 
 pub fn help_text() -> str {
-    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two or more subjects or a recorded evidence file\n  inspect   Read metadata from a private report without re-execution\n  replay    Reconstruct or re-run a recorded case\n  resolve   Review a discrepancy and export a decision proposal\n  verify    Verify active intent rules against a subject\n  explain   Show observable path, values, counterexample and limits\n  mcp       Run the bounded local stdio MCP server\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
+    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two registered subjects or a recorded evidence file\n  inspect   Read stored evidence metadata, coverage and limitations without re-execution\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
 }
 
 pub fn version_text() -> str {
-    "axiom $AXIOM_VERSION (value=$PROFILE_VALUE, canon=$PROFILE_CANON, domain=$PROFILE_DOMAIN, report=$PROFILE_REPORT, recording=$PROFILE_RECORDING)\n"
+    "axiom $AXIOM_VERSION (value=$PROFILE_VALUE, canon=$PROFILE_CANON, domain=$PROFILE_DOMAIN, report=$PROFILE_REPORT, recording=$PROFILE_RECORDING, recording_meta=$PROFILE_RECORDING_META, verification=$PROFILE_VERIFICATION, witnesses=reduction_witnesses/1, proposal=$PROFILE_PROPOSAL, decision=$PROFILE_DECISION, suite=$PROFILE_SUITE)\n"
+}
+
+priv fn sanitize_diagnostic(s: str) -> str {
+    // M13/R3-M07: escape control characters (including C1) and bound the FINAL output
+    // (including the trailing "...") to 256 bytes without cutting UTF-8 characters.
+    let out = std.bytes.Bytes.new()
+    let max_len: u64 = 256
+    let room: u64 = max_len - 3
+    let truncated = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 {
+            if out.len() + 2 > room { truncated = true; break }
+            out.push_str("\\n")
+            i += 1
+        } else if b == 13u8 {
+            if out.len() + 2 > room { truncated = true; break }
+            out.push_str("\\r")
+            i += 1
+        } else if b == 9u8 {
+            if out.len() + 2 > room { truncated = true; break }
+            out.push_str("\\t")
+            i += 1
+        } else if b < 32u8 || b == 127u8 {
+            if out.len() + 1 > room { truncated = true; break }
+            out.push_str("?")
+            i += 1
+        } else if b == 194u8 && i + 1 < s.len() && s.byte(i + 1) >= 128u8 && s.byte(i + 1) <= 159u8 {
+            // UTF-8 encoded C1 control (U+0080..U+009F)
+            if out.len() + 1 > room { truncated = true; break }
+            out.push_str("?")
+            i += 2
+        } else {
+            let seq: u64 = if b < 128u8 {
+                1
+            } else if b < 224u8 {
+                2
+            } else if b < 240u8 {
+                3
+            } else {
+                4
+            }
+            let remaining = s.len() - i
+            let actual = if seq > remaining { remaining } else { seq }
+            if out.len() + actual > room { truncated = true; break }
+            for k in 0..actual {
+                out.push_byte(s.byte(i + k))
+            }
+            i += actual
+        }
+    }
+    if truncated {
+        out.push_str("...")
+    }
+    out.to_str() ?? ""
 }
 
 priv fn rejected(msg: str) -> CliOutcome {
+    let clean = sanitize_diagnostic(msg)
     CliOutcome {
         exit_code: EXIT_REJECTED
         stdout: ""
-        stderr: "axiom: rejected: $msg"
+        stderr: "axiom: rejected: $clean"
     }
 }
 
-priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process } {
+priv fn load_approval_source_opt(path_opt: Option<str>, key_opt: Option<str>) -> Option<ApprovalSource> needs { std.sys.Fs } fails { StoreError, RecordingError } {
+    match path_opt {
+        .None => .None
+        .Some(path) => {
+            let .Some(kpath) = key_opt else {
+                fail rec_err("'--approval-source' requires '--approval-public-key <path>'")
+            }
+            let key_raw = read_text_bounded(kpath, 256)?
+            let .Some(pubkey) = parse_approval_public_key(key_raw) else {
+                fail rec_err("invalid approval public key file")
+            }
+            let raw = read_text_bounded(path, MAX_RECORDING_BYTES)?
+            let .Some(src) = parse_approval_source(raw, pubkey) else {
+                fail rec_err("invalid approval source file or signature")
+            }
+            .Some(move src)
+        }
+    }
+}
+
+
+priv fn evaluate_recorded_with_optional_table(rec: Recording, table: Option<ExpectationTable>) -> ComparisonResult {
+    match table {
+        .Some(t) => {
+            let base = evaluate_recording(rec)
+            let judged = judge_evaluated_comparison(base, rec.cases, t)
+            judged.comparison
+        }
+        .None => evaluate_recording(rec)
+    }
+}
+
+priv fn verification_rules_cover(rec: Recording, table_opt: Option<ExpectationTable>) -> bool {
+    match table_opt {
+        .None => false
+        .Some(t) => {
+            if t.rules.len() == 0 {
+                false
+            } else {
+                let table_for_check = ExpectationTable { rules: t.rules.clone() }
+                all_recording_cases_have_rules(rec, table_for_check)
+            }
+        }
+    }
+}
+
+priv fn resolve_incidents_text(violations: u64, inconclusives: u64, skipped: u64) -> str {
+    let parts: Vec<str> = []
+    if violations > 0 {
+        parts.push("violation: $violations case(s) violate an active expectation")
+    }
+    if inconclusives > 0 {
+        parts.push("inconclusive: $inconclusives case(s) are inconclusive")
+    }
+    if skipped > 0 {
+        parts.push("skipped: $skipped case(s) were skipped")
+    }
+    std.text.join(parts, "; ")
+}
+
+priv fn evidence_meta_json(
+    env: StoreEnvironment,
+    move rules: Vec<ExpectationRule>,
+    skipped: u64,
+) -> Option<str> {
+    let meta = serialize_recording_meta(RecordingMeta {
+        store_env: env
+        active_rules: rules
+        skipped: skipped
+    })
+    if meta.len() > MAX_RECORDING_BYTES {
+        return .None
+    }
+    if parse_recording_meta(meta).is_none() {
+        return .None
+    }
+    .Some(move meta)
+}
+
+priv fn load_decision_store_for_cli(
+    root: str,
+    env: StoreEnvironment,
+    approval_source: Option<ApprovalSource>,
+    read_only: bool,
+) -> EventLog needs { std.sys.Fs } fails { StoreError } {
+    if read_only {
+        decision_store_load_verified_read_only(root, env, approval_source)?
+    } else {
+        decision_store_load_verified(root, env, approval_source)?
+    }
+}
+
+// R11/M04: guide 04 requires reporting proven exhaustion and the adjusted target.
+priv fn generation_stderr_note(
+    requested: u64,
+    target: u64,
+    attempts: u64,
+    exhausted: bool,
+    incomplete: bool,
+) -> str {
+    let notes: Vec<str> = []
+    if exhausted {
+        notes.push("axiom: generation: proven domain exhaustion; adjusted target=$target (requested=$requested, attempts=$attempts)")
+    }
+    if incomplete {
+        notes.push("axiom: generation: campaign incomplete; fewer unique inputs than target=$target (attempts=$attempts)")
+    }
+    std.text.join(notes, "\n")
+}
+
+priv fn campaign_stderr(generation_note: str, witness_error: Option<str>) -> str {
+    let parts: Vec<str> = []
+    if !generation_note.is_empty() {
+        parts.push(generation_note.clone())
+    }
+    match witness_error {
+        .Some(msg) => parts.push("axiom: witness_error: ${sanitize_diagnostic(msg)}")
+        .None => {}
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let recorded_path: Option<str> = .None
     let old_subj: Option<str> = .None
     let new_subj: Option<str> = .None
@@ -44,7 +211,13 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let catalog_path: Option<str> = .None
     let cases_opt: Option<u64> = .None
     let seed_opt: Option<u64> = .None
+    let max_invocations_opt: Option<u64> = .None
+    let deadline_ms_opt: Option<u64> = .None
     let format_opt: Option<str> = .None
+    let store_opt: Option<str> = .None
+    let approval_source_opt: Option<str> = .None
+    let approval_public_key_opt: Option<str> = .None
+    let fixture_demo = false
 
     let i: u64 = 1
     while i < args.len() {
@@ -98,6 +271,30 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             }
             seed_opt = .Some(s)
             i += 2
+        } else if flag == "--max-invocations" {
+            if max_invocations_opt.is_some() { return rejected("duplicate option '--max-invocations'") }
+            if i + 1 >= args.len() { return rejected("option '--max-invocations' requires an integer 1..3000000") }
+            let mv = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--max-invocations' integer")
+                std.Overflow { .. } => return rejected("'--max-invocations' out of range")
+            }
+            if mv < 1 || mv > MAX_CONFIGURABLE_INVOCATIONS {
+                return rejected("'--max-invocations' must be between 1 and $MAX_CONFIGURABLE_INVOCATIONS")
+            }
+            max_invocations_opt = .Some(mv)
+            i += 2
+        } else if flag == "--deadline-ms" {
+            if deadline_ms_opt.is_some() { return rejected("duplicate option '--deadline-ms'") }
+            if i + 1 >= args.len() { return rejected("option '--deadline-ms' requires an integer 1..120000") }
+            let dm = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--deadline-ms' integer")
+                std.Overflow { .. } => return rejected("'--deadline-ms' out of range")
+            }
+            if dm < 1 || dm > MAX_CAMPAIGN_DEADLINE_MS {
+                return rejected("'--deadline-ms' must be between 1 and $MAX_CAMPAIGN_DEADLINE_MS")
+            }
+            deadline_ms_opt = .Some(dm)
+            i += 2
         } else if flag == "--format" {
             if format_opt.is_some() { return rejected("duplicate option '--format'") }
             if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
@@ -107,6 +304,25 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             }
             format_opt = .Some(fv.clone())
             i += 2
+        } else if flag == "--store" {
+            if store_opt.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-source" {
+            if approval_source_opt.is_some() { return rejected("duplicate option '--approval-source'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-source' requires a file path") }
+            approval_source_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-public-key" {
+            if approval_public_key_opt.is_some() { return rejected("duplicate option '--approval-public-key'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-public-key' requires a file path") }
+            approval_public_key_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
         } else if flag.starts_with("-") {
             return rejected("unknown option '$flag'")
         } else {
@@ -116,19 +332,144 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
 
     let fmt = format_opt ?? "text"
 
+    if fixture_demo && store_opt.is_none() && recorded_path.is_none() {
+        return rejected("'--fixture-demo' requires '--store <dir>' or '--recorded <path>'")
+    }
+    if approval_source_opt.is_some() && store_opt.is_none() {
+        return rejected("'--approval-source' requires '--store <dir>'")
+    }
+    if approval_source_opt.is_some() && approval_public_key_opt.is_none() {
+        return rejected("'--approval-source' requires '--approval-public-key <path>'")
+    }
+    if approval_public_key_opt.is_some() && approval_source_opt.is_none() {
+        return rejected("'--approval-public-key' requires '--approval-source <file>'")
+    }
+    let read_only_store = approval_source_opt.is_some()
+    let approval_source = try { load_approval_source_opt(approval_source_opt, approval_public_key_opt)? } catch {
+        StoreError { message, .. } => return rejected("cannot load approval source: $message")
+        RecordingError { message } => return rejected("cannot load approval source: $message")
+    }
+
     if recorded_path is .Some(path) {
-        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() {
+        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() {
             return rejected("generation or live-subject flags cannot be combined with '--recorded'")
         }
-        let raw = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => return rejected("cannot read recording file")
-            std.Malformed { .. } => return rejected("recording file is not valid UTF-8")
-        }
-        let rec = try { parse_recording(raw)? } catch {
+        let loaded = try { load_recorded_evidence_file(path)? } catch {
+            StoreError { message, .. } => return rejected("cannot read recording file: $message")
             RecordingError { message } => return rejected("invalid recording: $message")
         }
-        let res = evaluate_recording(rec)
-        let out_str = if fmt == "json" { render_report_json(res, "imported") } else { render_report_text(res) }
+        // R11/M01: compare --recorded only accepts recording/1 (2..8 subjects); a
+        // single-subject verification/1 document belongs to verify/replay --store.
+        if loaded.is_verification {
+            return rejected("compare --recorded requires recording/1 evidence (verification/1 is single-subject)")
+        }
+        let raw = loaded.raw
+        let is_verification = loaded.is_verification
+        let rec = loaded.rec
+        let stored_skipped = if is_verification { 0 } else { rec.skipped }
+        let meta_fixture = match loaded.meta {
+            .Some(m) => m.store_env == .FixtureDemo
+            .None => false
+        }
+        if meta_fixture && !fixture_demo {
+            return rejected("fixture-demo evidence requires '--fixture-demo'")
+        }
+        let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+        if store_opt is .Some(sdir_pre) {
+            if !read_only_store {
+                let env_conflict = try { evidence_store_env_mismatch(sdir_pre, env)? } catch {
+                    StoreError { message, .. } => return rejected("evidence store error: $message")
+                }
+                match env_conflict {
+                    .Some(reason) => return rejected(reason)
+                    .None => {}
+                }
+            }
+        }
+        // R8 (I03/I07): an imported sibling recording_meta/1 is untrusted data; its
+        // active_rules never grant expectation authority. Only a decision store supplies
+        // trusted active rules.
+        let active_table: Option<ExpectationTable> = if store_opt is .Some(sdir) {
+            let dlog = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
+                StoreError { message, .. } => return rejected("decision store error: $message")
+            }
+            .Some(event_log_fold_active(dlog))
+        } else {
+            .None
+        }
+        if is_verification {
+            if !verification_rules_cover(rec, active_table) {
+                return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
+            }
+        }
+        let res = evaluate_recorded_with_optional_table(rec, active_table)
+        let ev_id = if store_opt is .Some(sdir) {
+            if read_only_store {
+                // R5: an external approval-source access is strictly read-only; never
+                // create evidence/lock files inside a production store.
+                "none"
+            } else {
+                let rules: Vec<ExpectationRule> = match active_table {
+                    .Some(table) => table.rules.clone()
+                    .None => []
+                }
+                let .Some(meta_json) = evidence_meta_json(env, move rules, stored_skipped) else {
+                    return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+                }
+                // R3-C01: the immutable evidence id binds both the recording bytes and its
+                // judgment metadata, so different rules never overwrite the same id.
+                let id = make_bounded_id("ev", "$raw|$meta_json|")
+                try {
+                    store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
+                        payload_json: raw.clone()
+                        meta_json: meta_json.clone()
+                        witness_opt: .None
+                    })?
+                } catch {
+                    StoreError { kind, message } => {
+                        let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                        return CliOutcome {
+                            exit_code: code
+                            stdout: ""
+                            stderr: "axiom: evidence_error: failed to persist evidence: $message"
+                        }
+                    }
+                }
+                // R7: write the fixture marker only after the bundle was accepted, so a failed
+                // validation/write never marks a store as fixture.
+                if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
+                    return CliOutcome {
+                        exit_code: EXIT_INCONCLUSIVE
+                        stdout: ""
+                        stderr: "axiom: evidence_error: failed to mark fixture-demo store"
+                    }
+                }
+                id
+            }
+        } else {
+            "none"
+        }
+        let source_tag = if fixture_demo || meta_fixture { "fixture" } else { "imported" }
+        let run_id = make_run_id()
+        if store_opt is .Some(sdir) && !read_only_store && ev_id != "none" {
+            try {
+                store_put_run_reference(sdir, run_id, ev_id)?
+            } catch {
+                StoreError { kind, message } => {
+                    let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                    return CliOutcome {
+                        exit_code: code
+                        stdout: ""
+                        stderr: "axiom: evidence_error: failed to persist run reference: $message"
+                    }
+                }
+            }
+        }
+        let out_str = if fmt == "json" {
+            render_report_json_mode_with_id(res, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id.clone() })
+        } else {
+            render_report_text_with_identity(res, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
+        }
         return CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
     }
 
@@ -148,17 +489,15 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         return rejected("live compare requires '--catalog <path>' (ADR-011 trusted catalog)")
     }
 
-    let schema_raw = try { std.sys.Fs.read_text(sp)? } catch {
-        std.sys.IoError { .. } => return rejected("cannot read schema file")
-        std.Malformed { .. } => return rejected("schema file is not valid UTF-8")
+    let schema_raw = try { read_text_bounded(sp, MAX_JSON_BYTES)? } catch {
+        StoreError { message, .. } => return rejected("cannot read schema file: $message")
     }
     let spec = try { parse_domain_spec(schema_raw)? } catch {
         DomainError { path, message } => return rejected("invalid domain schema at '$path': $message")
     }
 
-    let cat_raw = try { std.sys.Fs.read_text(cp)? } catch {
-        std.sys.IoError { .. } => return rejected("cannot read catalog file")
-        std.Malformed { .. } => return rejected("catalog file is not valid UTF-8")
+    let cat_raw = try { read_text_bounded(cp, MAX_JSON_BYTES)? } catch {
+        StoreError { message, .. } => return rejected("cannot read catalog file: $message")
     }
     let cat = try { parse_trusted_catalog(cat_raw)? } catch {
         RecordingError { message } => return rejected("invalid catalog: $message")
@@ -172,13 +511,1209 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     let num_cases = cases_opt ?? 100
+    // R11/M04: preflight budget uses the adjusted target when a finite domain proves
+    // exhaustion (e.g. bool domain with --cases 5 still only needs 2 essential cases).
+    let generation_target = effective_generation_target(spec, num_cases).0
+    let needed_invocations = generation_target * 6
+    let max_invocations = match max_invocations_opt {
+        .Some(mv) => mv
+        .None => {
+            if needed_invocations > DEFAULT_MAX_INVOCATIONS {
+                return rejected("requested campaign requires at least $needed_invocations essential invocations (default budget $DEFAULT_MAX_INVOCATIONS); increase explicitly with '--max-invocations <n>'")
+            }
+            DEFAULT_MAX_INVOCATIONS
+        }
+    }
+    if needed_invocations > max_invocations {
+        return rejected("requested campaign requires at least $needed_invocations essential invocations, exceeding configured --max-invocations $max_invocations")
+    }
+    let deadline_ms = deadline_ms_opt ?? MAX_CAMPAIGN_DEADLINE_MS
     let seed = seed_opt ?? 42
-    let res = run_live_campaign(spec, cat, [old_id, new_id], num_cases, seed)
-    let out_str = if fmt == "json" { render_report_json(res, "trusted_run") } else { render_report_text(res) }
+
+    // M-03: validate the decision store and its authority BEFORE observing any subject.
+    let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+    if store_opt is .Some(sdir_pre) {
+        if !read_only_store {
+            let env_conflict = try { evidence_store_env_mismatch(sdir_pre, env)? } catch {
+                StoreError { message, .. } => return rejected("evidence store error: $message")
+            }
+            match env_conflict {
+                .Some(reason) => return rejected(reason)
+                .None => {}
+            }
+        }
+    }
+    let active_table: Option<ExpectationTable> = if store_opt is .Some(sdir) {
+        let dlog = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
+            StoreError { message, .. } => return rejected("decision store error: $message")
+        }
+        .Some(event_log_fold_active(dlog))
+    } else {
+        .None
+    }
+
+    let collect_evidence = store_opt.is_some() && !read_only_store
+    let preflight_rules: Vec<ExpectationRule> = match active_table {
+        .Some(table) => table.rules.clone()
+        .None => []
+    }
+    if collect_evidence && evidence_meta_json(env, move preflight_rules, 0).is_none() {
+        return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+    }
+    let live = try { run_live_campaign_with_evidence_configured(spec, cat, [old_id.clone(), new_id.clone()], num_cases, seed, collect_evidence, max_invocations, deadline_ms, MAX_CAMPAIGN_RETAINED_BYTES)? } catch {
+        VerifyError { message } => return CliOutcome {
+            exit_code: EXIT_INCONCLUSIVE
+            stdout: ""
+            stderr: "axiom: campaign_error: $message"
+        }
+    }
+    let witness_error = live.witness_error.clone()
+    let generation_note = generation_stderr_note(
+        live.generation_requested, live.generation_target, live.generation_attempts,
+        live.generation_exhausted, live.generation_incomplete,
+    )
+    let final_comp = match active_table {
+        .Some(table) => {
+            // A02/M10: single expectation engine; applies only to primary (original) case identities
+            let base = live.comparison.clone()
+            let mut_details: Vec<EvaluatedCase> = []
+            for c in base.cases {
+                mut_details.push(judge_outcome(RuleScope { scope: base.scope.clone(), domain: base.domain.clone(), policy: base.policy.clone() }, c, table))
+            }
+            let judged_outcomes: Vec<CaseOutcome> = [d.outcome.clone() for d in mut_details]
+            finalize_comparison(base.scope, base.domain, base.policy, move judged_outcomes, base.counts.skipped)
+        }
+        .None => live.comparison
+    }
+    let ev_id = if store_opt is .Some(sdir) {
+        if read_only_store {
+            "none"
+        } else {
+            let .Some(recording_json) = live.recording_json else {
+                if final_comp.counts.skipped > 0 && final_comp.counts.planned > 0 {
+                    // All cases skipped (deadline/retained budget exhausted before case 0):
+                    // preserve the partial report with evidence_id=none, no observations lost.
+                    let run_id = make_run_id()
+                    let source_tag = if fixture_demo { "fixture" } else { "trusted_run" }
+                    let out_str = if fmt == "json" {
+                        render_report_json_mode_with_id(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: "none", run_id: run_id.clone() })
+                    } else {
+                        render_report_text_with_identity(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: "none", run_id: run_id })
+                    }
+                    let stderr_msg = campaign_stderr(generation_note, witness_error)
+                    return CliOutcome { exit_code: final_comp.exit_code, stdout: move out_str, stderr: stderr_msg }
+                }
+                // R12 (REV2-B01): never swallow a known diagnostic (e.g. the 16 MiB
+                // evidence limit reason) behind the generic missing-recording error.
+                let detail_stderr = campaign_stderr(generation_note, witness_error)
+                let missing_stderr = if detail_stderr.is_empty() {
+                    "axiom: evidence_error: generated campaign recording is missing"
+                } else {
+                    "axiom: evidence_error: generated campaign recording is missing\n$detail_stderr"
+                }
+                return CliOutcome {
+                    exit_code: EXIT_INCONCLUSIVE
+                    stdout: ""
+                    stderr: missing_stderr
+                }
+            }
+            // M01: never announce a stored recording that its own strict parser rejects
+            let roundtrip_ok = try { let _ = parse_recording(recording_json)?; true } catch {
+                RecordingError { .. } => false
+            }
+            if !roundtrip_ok {
+                return CliOutcome {
+                    exit_code: EXIT_INCONCLUSIVE
+                    stdout: ""
+                    stderr: "axiom: evidence_error: generated recording/1 document failed round-trip validation"
+                }
+            }
+            let rules: Vec<ExpectationRule> = match active_table {
+                .Some(t) => t.rules.clone()
+                .None => []
+            }
+            let .Some(meta_json) = evidence_meta_json(env, move rules, final_comp.counts.skipped) else {
+                return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+            }
+            let witness_tag = match live.witnesses_json {
+                .Some(w) => w
+                .None => ""
+            }
+            let id = make_bounded_id("ev", "${recording_json}|$meta_json|$witness_tag")
+            try {
+                store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
+                    payload_json: recording_json
+                    meta_json: meta_json.clone()
+                    witness_opt: live.witnesses_json
+                })?
+            } catch {
+                StoreError { kind, message } => {
+                    let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                    return CliOutcome {
+                        exit_code: code
+                        stdout: ""
+                        stderr: "axiom: evidence_error: failed to persist evidence: $message"
+                    }
+                }
+            }
+            if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
+                return CliOutcome {
+                    exit_code: EXIT_INCONCLUSIVE
+                    stdout: ""
+                    stderr: "axiom: evidence_error: failed to mark fixture-demo store"
+                }
+            }
+            id
+        }
+    } else {
+        "none"
+    }
+    let run_id = make_run_id()
+    if store_opt is .Some(sdir) && !read_only_store && ev_id != "none" {
+        try {
+            store_put_run_reference(sdir, run_id, ev_id)?
+        } catch {
+            StoreError { kind, message } => {
+                let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                return CliOutcome {
+                    exit_code: code
+                    stdout: ""
+                    stderr: "axiom: evidence_error: failed to persist run reference: $message"
+                }
+            }
+        }
+    }
+    let source_tag = if fixture_demo { "fixture" } else { "trusted_run" }
+    let out_str = if fmt == "json" {
+        render_report_json_mode_with_id(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id.clone() })
+    } else {
+        render_report_text_with_identity(final_comp, ReportIdentity { mode: "compare", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
+    }
+    let stderr_msg = campaign_stderr(generation_note, witness_error)
+    CliOutcome { exit_code: final_comp.exit_code, stdout: move out_str, stderr: stderr_msg }
+}
+
+priv fn handle_replay(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let recorded_path: Option<str> = .None
+    let store_root: Option<str> = .None
+    let run_id_opt: Option<str> = .None
+    let format_opt: Option<str> = .None
+    let fixture_demo = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--recorded" {
+            if recorded_path.is_some() { return rejected("duplicate option '--recorded'") }
+            if i + 1 >= args.len() { return rejected("option '--recorded' requires a path") }
+            recorded_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--store" {
+            if store_root.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_root = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
+        } else if flag == "--run" {
+            if run_id_opt.is_some() { return rejected("duplicate option '--run'") }
+            if i + 1 >= args.len() { return rejected("option '--run' requires a run identifier") }
+            run_id_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--format" {
+            if format_opt.is_some() { return rejected("duplicate option '--format'") }
+            if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
+            let fv = args[i + 1]
+            if fv != "text" && fv != "json" {
+                return rejected("unsupported format '$fv' (expected 'text' or 'json')")
+            }
+            format_opt = .Some(fv.clone())
+            i += 2
+        } else if flag.starts_with("-") {
+            return rejected("unknown option '$flag'")
+        } else {
+            return rejected("unexpected positional argument '$flag'")
+        }
+    }
+
+    let fmt = format_opt ?? "text"
+
+    if fixture_demo && store_root.is_none() && recorded_path.is_none() {
+        return rejected("'--fixture-demo' requires '--store <dir>' or '--recorded <path>'")
+    }
+
+    if recorded_path is .Some(path) {
+        if store_root.is_some() || run_id_opt.is_some() {
+            return rejected("'--recorded' cannot be combined with '--store' or '--run'")
+        }
+        let loaded = try { load_recorded_evidence_file(path)? } catch {
+            StoreError { message, .. } => return rejected("cannot read recording file: $message")
+            RecordingError { message } => return rejected("invalid recording: $message")
+        }
+        // R11/M01: verification/1 evidence is rejected uniformly by replay --recorded
+        // (with or without a sibling .meta.json); it is only replayable from a trusted store.
+        if loaded.is_verification {
+            return rejected("verification/1 evidence requires trusted decision-store rules")
+        }
+        let raw = loaded.raw
+        let meta_fixture = match loaded.meta {
+            .Some(m) => m.store_env == .FixtureDemo
+            .None => false
+        }
+        if meta_fixture && !fixture_demo {
+            return rejected("fixture-demo evidence requires '--fixture-demo'")
+        }
+        // R8: sibling metadata next to an imported file is untrusted; replay never applies
+        // its active_rules as expectations and stays observation-only.
+        let rep = match loaded.meta {
+            .Some(meta) => try { replay_from_raw_observation_with_meta("replay_file", raw, meta)? } catch {
+                RecordingError { message } => return rejected("invalid recording: $message")
+            },
+            .None => try { replay_from_raw("replay_file", raw)? } catch {
+                RecordingError { message } => return rejected("invalid recording: $message")
+            },
+        }
+        let source_tag = if rep.fixture_origin || fixture_demo { "fixture" } else { "imported" }
+        let out_str = if rep.observation_only {
+            let forced = force_observation_only_comparison(rep.comparison)
+            if fmt == "json" {
+                render_report_json(forced, source_tag, "none")
+            } else {
+                // R7: recompute summaries from forced outcomes (no stale signatures/rules).
+                let forced_summaries: Vec<ReplayCaseSummary> = []
+                for s in rep.case_summaries {
+                    let forced_cat = if s.category == .Skipped { CaseCategory.Skipped } else { CaseCategory.Inconclusive }
+                    forced_summaries.push(ReplayCaseSummary {
+                        case_id: s.case_id.clone()
+                        category: forced_cat
+                        signature: .None
+                        missing_attempts: s.missing_attempts
+                        applied_rule_id: .None
+                    })
+                }
+                let forced_rep = ReplayResult {
+                    run_id: rep.run_id.clone()
+                    comparison: forced
+                    case_summaries: move forced_summaries
+                    processes_spawned: rep.processes_spawned
+                    judgments_applied: 0
+                    observation_only: true
+                    fixture_origin: rep.fixture_origin
+                    is_verification: rep.is_verification
+                }
+                render_replay_text(forced_rep)
+            }
+        } else {
+            if fmt == "json" {
+                render_report_json(rep.comparison, source_tag, "none")
+            } else {
+                render_replay_text(rep)
+            }
+        }
+        let err_str = if rep.observation_only {
+            "axiom: observation_only: no trusted judgment metadata applied; observations reconstructed without active intent rules (exit forced to inconclusive)"
+        } else {
+            ""
+        }
+        let exit = if rep.observation_only { EXIT_INCONCLUSIVE } else { rep.comparison.exit_code }
+        return CliOutcome { exit_code: exit, stdout: move out_str, stderr: err_str }
+    }
+
+    let .Some(root) = store_root else {
+        return rejected("replay requires '--recorded <path>' or '--store <dir> --run <id>'")
+    }
+    let .Some(rid) = run_id_opt else {
+        return rejected("replay with '--store' requires '--run <id>'")
+    }
+    // R8: check the physical fixture marker for the whole store, not just the evidence
+    // metadata; a fixture-marked store cannot be replayed in production mode.
+    let store_fixture_marked = try { decision_store_fixture_marker_present(root)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    if store_fixture_marked && !fixture_demo {
+        return rejected("fixture-demo store cannot be replayed in production mode; pass '--fixture-demo'")
+    }
+    let rep = try { replay_from_store(root, rid)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+        RecordingError { message } => return rejected("invalid stored recording: $message")
+    }
+    // R7/R8: fixture-origin stored evidence cannot be replayed in production mode, and
+    // production evidence cannot be mixed into a physically fixture-marked store.
+    if rep.fixture_origin && !fixture_demo {
+        return rejected("fixture-demo evidence requires '--fixture-demo'")
+    }
+    if store_fixture_marked && !rep.fixture_origin {
+        return rejected("production evidence cannot be replayed from a fixture-demo store")
+    }
+    let resolved_ev = try { resolve_evidence_reference(root, rid)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    let source_tag = if rep.fixture_origin { "fixture" } else { "imported" }
+    let out_str = if fmt == "json" {
+        // R11/M01: replaying a verification/1 run reports mode=verify (never compare).
+        let mode = if rep.is_verification { "verify" } else { "compare" }
+        render_report_json_mode(rep.comparison, mode, source_tag, resolved_ev)
+    } else {
+        render_replay_text(rep)
+    }
+    CliOutcome { exit_code: rep.comparison.exit_code, stdout: move out_str, stderr: "" }
+}
+
+priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let store_opt: Option<str> = .None
+    let approval_source_opt: Option<str> = .None
+    let approval_public_key_opt: Option<str> = .None
+    let scope_opt: Option<str> = .None
+    let domain_opt: Option<str> = .None
+    let subject_opt: Option<str> = .None
+    let catalog_opt: Option<str> = .None
+    let max_invocations_opt: Option<u64> = .None
+    let deadline_ms_opt: Option<u64> = .None
+    let format_opt: Option<str> = .None
+    let fixture_demo = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--store" {
+            if store_opt.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-source" {
+            if approval_source_opt.is_some() { return rejected("duplicate option '--approval-source'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-source' requires a file path") }
+            approval_source_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-public-key" {
+            if approval_public_key_opt.is_some() { return rejected("duplicate option '--approval-public-key'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-public-key' requires a file path") }
+            approval_public_key_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--scope" {
+            if scope_opt.is_some() { return rejected("duplicate option '--scope'") }
+            if i + 1 >= args.len() { return rejected("option '--scope' requires a scope id") }
+            scope_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--domain" {
+            if domain_opt.is_some() { return rejected("duplicate option '--domain'") }
+            if i + 1 >= args.len() { return rejected("option '--domain' requires a domain id") }
+            domain_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--subject" {
+            if subject_opt.is_some() { return rejected("duplicate option '--subject'") }
+            if i + 1 >= args.len() { return rejected("option '--subject' requires a subject id") }
+            subject_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--catalog" {
+            if catalog_opt.is_some() { return rejected("duplicate option '--catalog'") }
+            if i + 1 >= args.len() { return rejected("option '--catalog' requires a path") }
+            catalog_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
+        } else if flag == "--max-invocations" {
+            if max_invocations_opt.is_some() { return rejected("duplicate option '--max-invocations'") }
+            if i + 1 >= args.len() { return rejected("option '--max-invocations' requires an integer 1..3000000") }
+            let mv = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--max-invocations' integer")
+                std.Overflow { .. } => return rejected("'--max-invocations' out of range")
+            }
+            if mv < 1 || mv > MAX_CONFIGURABLE_INVOCATIONS {
+                return rejected("'--max-invocations' must be between 1 and $MAX_CONFIGURABLE_INVOCATIONS")
+            }
+            max_invocations_opt = .Some(mv)
+            i += 2
+        } else if flag == "--deadline-ms" {
+            if deadline_ms_opt.is_some() { return rejected("duplicate option '--deadline-ms'") }
+            if i + 1 >= args.len() { return rejected("option '--deadline-ms' requires an integer 1..120000") }
+            let dm = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--deadline-ms' integer")
+                std.Overflow { .. } => return rejected("'--deadline-ms' out of range")
+            }
+            if dm < 1 || dm > MAX_CAMPAIGN_DEADLINE_MS {
+                return rejected("'--deadline-ms' must be between 1 and $MAX_CAMPAIGN_DEADLINE_MS")
+            }
+            deadline_ms_opt = .Some(dm)
+            i += 2
+        } else if flag == "--format" {
+            if format_opt.is_some() { return rejected("duplicate option '--format'") }
+            if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
+            let fv = args[i + 1]
+            if fv != "text" && fv != "json" {
+                return rejected("unsupported format '$fv' (expected 'text' or 'json')")
+            }
+            format_opt = .Some(fv.clone())
+            i += 2
+        } else if flag.starts_with("-") {
+            return rejected("unknown option '$flag'")
+        } else {
+            return rejected("unexpected positional argument '$flag'")
+        }
+    }
+
+    let .Some(sdir) = store_opt else { return rejected("verify requires '--store <dir>'") }
+    let .Some(sc) = scope_opt else { return rejected("verify requires '--scope <id>'") }
+    let .Some(dom) = domain_opt else { return rejected("verify requires '--domain <id>'") }
+    let .Some(sid) = subject_opt else { return rejected("verify requires '--subject <id>'") }
+    let .Some(cp) = catalog_opt else { return rejected("verify requires '--catalog <path>'") }
+
+    if approval_source_opt.is_some() && approval_public_key_opt.is_none() {
+        return rejected("'--approval-source' requires '--approval-public-key <path>'")
+    }
+    if approval_public_key_opt.is_some() && approval_source_opt.is_none() {
+        return rejected("'--approval-public-key' requires '--approval-source <file>'")
+    }
+    let read_only_store = approval_source_opt.is_some()
+    let approval_source = try { load_approval_source_opt(approval_source_opt, approval_public_key_opt)? } catch {
+        StoreError { message, .. } => return rejected("cannot load approval source: $message")
+        RecordingError { message } => return rejected("cannot load approval source: $message")
+    }
+    let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+    if !read_only_store {
+        let env_conflict = try { evidence_store_env_mismatch(sdir, env)? } catch {
+            StoreError { message, .. } => return rejected("evidence store error: $message")
+        }
+        match env_conflict {
+            .Some(reason) => return rejected(reason)
+            .None => {}
+        }
+    }
+    let log = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
+        StoreError { message, .. } => return rejected("decision store error: $message")
+    }
+    let rs = RuleScope { scope: sc.clone(), domain: dom.clone(), policy: PROFILE_VALUE }
+    let suite = project_regression_suite(log, rs)
+    // B-05: persist only the rules actually projected into this suite/scope.
+    let suite_rules: Vec<ExpectationRule> = [
+        expectation_rule_new(c.rule_id, c.rule_scope, c.input, c.expected)
+        for c in suite.cases
+    ]
+    let verify_meta_json = if read_only_store {
+        ""
+    } else {
+        let .Some(mj) = evidence_meta_json(env, move suite_rules.clone(), 0) else {
+            return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+        }
+        mj
+    }
+
+    let cat_raw = try { read_text_bounded(cp, MAX_JSON_BYTES)? } catch {
+        StoreError { message, .. } => return rejected("cannot read catalog file: $message")
+    }
+    let cat = try { parse_trusted_catalog(cat_raw)? } catch {
+        RecordingError { message } => return rejected("invalid catalog: $message")
+    }
+
+    let needed_invocations = suite.cases.len() * 3
+    let max_invocations = match max_invocations_opt {
+        .Some(mv) => mv
+        .None => {
+            if needed_invocations > DEFAULT_MAX_INVOCATIONS {
+                return rejected("regression suite requires $needed_invocations essential invocations (default budget $DEFAULT_MAX_INVOCATIONS); increase explicitly with '--max-invocations <n>'")
+            }
+            DEFAULT_MAX_INVOCATIONS
+        }
+    }
+    if needed_invocations > max_invocations {
+        return rejected("regression suite requires $needed_invocations essential invocations, exceeding configured --max-invocations $max_invocations")
+    }
+    let deadline_ms = deadline_ms_opt ?? MAX_CAMPAIGN_DEADLINE_MS
+    let ver = try {
+        verify_subject_live_recorded_configured(suite, cat, sid, rs, max_invocations, deadline_ms, MAX_CAMPAIGN_RETAINED_BYTES)?
+    } catch {
+        VerifyError { message } => return rejected(message)
+    }
+    let res = ver.comparison
+
+    // R3-A01: never persist or announce a verification document that its own strict
+    // parser cannot read back (depth/size/closed-format limits). An all-skipped campaign
+    // has ver.recording_json == "" and therefore no evidence to persist.
+    if !read_only_store && ver.recording_json.len() > MAX_RECORDING_BYTES {
+        return CliOutcome {
+            exit_code: EXIT_INCONCLUSIVE
+            stdout: ""
+            stderr: "axiom: evidence_error: verification evidence exceeds 16 MiB recording limit"
+        }
+    }
+    if !read_only_store && !ver.recording_json.is_empty() {
+        let roundtrip_ok = parse_verification_recording(ver.recording_json).is_some()
+        if !roundtrip_ok {
+            return CliOutcome {
+                exit_code: EXIT_INCONCLUSIVE
+                stdout: ""
+                stderr: "axiom: evidence_error: generated verification/1 document failed round-trip validation"
+            }
+        }
+    }
+
+    // M06/R3-C01/R5: persist verification evidence + metadata as one locked bundle; the
+    // evidence_id binds both bytes and judgment metadata. External approval-source access
+    // is strictly read-only and never mutates the production store.
+    let ev_id = if read_only_store || ver.recording_json.is_empty() {
+        "none"
+    } else {
+        let meta_json = verify_meta_json
+        let id = make_bounded_id("ev", "${ver.recording_json}|$meta_json|")
+        try {
+            store_put_evidence_bundle(sdir, id, EvidenceBundleInput {
+                payload_json: ver.recording_json.clone()
+                meta_json: meta_json.clone()
+                witness_opt: .None
+            })?
+        } catch {
+            StoreError { kind, message } => {
+                let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                return CliOutcome {
+                    exit_code: code
+                    stdout: ""
+                    stderr: "axiom: evidence_error: failed to persist verify evidence: $message"
+                }
+            }
+        }
+        if env == .FixtureDemo && !ensure_fixture_evidence_store_marker(sdir) {
+            return CliOutcome {
+                exit_code: EXIT_INCONCLUSIVE
+                stdout: ""
+                stderr: "axiom: evidence_error: failed to mark fixture-demo store"
+            }
+        }
+        id
+    }
+
+    let fmt = format_opt ?? "text"
+    let source_tag = if fixture_demo { "fixture" } else { "trusted_run" }
+    let run_id = make_run_id()
+    if !read_only_store && ev_id != "none" {
+        try {
+            store_put_run_reference(sdir, run_id, ev_id)?
+        } catch {
+            StoreError { kind, message } => {
+                let code = if kind == .Conflict { EXIT_REJECTED } else { EXIT_INCONCLUSIVE }
+                return CliOutcome {
+                    exit_code: code
+                    stdout: ""
+                    stderr: "axiom: evidence_error: failed to persist run reference: $message"
+                }
+            }
+        }
+    }
+    let out_str = if fmt == "json" {
+        render_report_json_mode_with_id(res, ReportIdentity { mode: "verify", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id.clone() })
+    } else {
+        render_report_text_with_identity(res, ReportIdentity { mode: "verify", source: source_tag, evidence_id: ev_id.clone(), run_id: run_id })
+    }
     CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
 }
 
-pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process } {
+// M08: explicit, isolated demonstration flow to confirm a proposal/1 into a fixture store.
+// It is rejected unless --fixture-demo is given, and never accepts production authority.
+priv fn handle_confirm_fixture(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    let store_opt: Option<str> = .None
+    let proposal_opt: Option<str> = .None
+    let event_id_opt: Option<str> = .None
+    let approval_ref_opt: Option<str> = .None
+    let fixture_demo = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--store" {
+            if store_opt.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--proposal" {
+            if proposal_opt.is_some() { return rejected("duplicate option '--proposal'") }
+            if i + 1 >= args.len() { return rejected("option '--proposal' requires a path") }
+            proposal_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--event-id" {
+            if event_id_opt.is_some() { return rejected("duplicate option '--event-id'") }
+            if i + 1 >= args.len() { return rejected("option '--event-id' requires an id") }
+            event_id_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-ref" {
+            if approval_ref_opt.is_some() { return rejected("duplicate option '--approval-ref'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-ref' requires a reference") }
+            approval_ref_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
+        } else if flag.starts_with("-") {
+            return rejected("unknown option '$flag'")
+        } else {
+            return rejected("unexpected positional argument '$flag'")
+        }
+    }
+
+    if !fixture_demo {
+        return rejected("confirm-fixture requires '--fixture-demo' (production confirmation is never available from the agent)")
+    }
+    let .Some(sdir) = store_opt else { return rejected("confirm-fixture requires '--store <dir>'") }
+    let .Some(ppath) = proposal_opt else { return rejected("confirm-fixture requires '--proposal <path>'") }
+    let .Some(eid) = event_id_opt else { return rejected("confirm-fixture requires '--event-id <id>'") }
+    let .Some(aref) = approval_ref_opt else { return rejected("confirm-fixture requires '--approval-ref <ref>'") }
+
+    if !is_valid_id(eid) || eid == "genesis" {
+        return rejected("invalid event id '$eid'")
+    }
+    if !is_valid_id(aref) {
+        return rejected("invalid approval reference '$aref'")
+    }
+
+    let raw = try { read_text_bounded(ppath, MAX_RECORDING_BYTES)? } catch {
+        StoreError { message, .. } => return rejected("cannot read proposal file: $message")
+    }
+    let prop = try { parse_proposal(raw)? } catch {
+        RecordingError { message } => return rejected("invalid proposal: $message")
+    }
+
+    let _log = try {
+        confirm_fixture_proposal(sdir, prop, eid, aref, .FixtureDemo)?
+    } catch {
+        ApprovalError { message, .. } => return rejected("approval error: $message")
+        StoreError { kind, message } => {
+            if kind == .IoFailure {
+                return CliOutcome {
+                    exit_code: EXIT_INCONCLUSIVE
+                    stdout: ""
+                    stderr: "axiom: inconclusive: decision store error: $message"
+                }
+            }
+            return rejected("decision store error: $message")
+        }
+        EventLogError { message, .. } => return rejected("decision log error: $message")
+    }
+
+    CliOutcome {
+        exit_code: EXIT_OK
+        stdout: "confirmed fixture decision '$eid'\n"
+        stderr: ""
+    }
+}
+
+priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    let recorded_path: Option<str> = .None
+    let store_root: Option<str> = .None
+    let approval_source_opt: Option<str> = .None
+    let approval_public_key_opt: Option<str> = .None
+    let run_id_opt: Option<str> = .None
+    let question_opt: Option<str> = .None
+    let option_num_opt: Option<u64> = .None
+    let custom_opt: Option<str> = .None
+    let defer_flag = false
+    let context_flag = false
+    let proposal_id_opt: Option<str> = .None
+    let base_head_opt: Option<str> = .None
+    let out_path_opt: Option<str> = .None
+    let fixture_demo = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--recorded" {
+            if recorded_path.is_some() { return rejected("duplicate option '--recorded'") }
+            if i + 1 >= args.len() { return rejected("option '--recorded' requires a path") }
+            recorded_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--store" {
+            if store_root.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_root = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-source" {
+            if approval_source_opt.is_some() { return rejected("duplicate option '--approval-source'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-source' requires a file path") }
+            approval_source_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--approval-public-key" {
+            if approval_public_key_opt.is_some() { return rejected("duplicate option '--approval-public-key'") }
+            if i + 1 >= args.len() { return rejected("option '--approval-public-key' requires a file path") }
+            approval_public_key_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--run" {
+            if run_id_opt.is_some() { return rejected("duplicate option '--run'") }
+            if i + 1 >= args.len() { return rejected("option '--run' requires a run id") }
+            run_id_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--question" {
+            if question_opt.is_some() { return rejected("duplicate option '--question'") }
+            if i + 1 >= args.len() { return rejected("option '--question' requires a question id") }
+            question_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--option" {
+            if option_num_opt.is_some() { return rejected("duplicate option '--option'") }
+            if i + 1 >= args.len() { return rejected("option '--option' requires an integer") }
+            let n = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--option' integer")
+                std.Overflow { .. } => return rejected("'--option' out of range")
+            }
+            option_num_opt = .Some(n)
+            i += 2
+        } else if flag == "--custom" {
+            if custom_opt.is_some() { return rejected("duplicate option '--custom'") }
+            if i + 1 >= args.len() { return rejected("option '--custom' requires a strict-int-v1 JSON value") }
+            custom_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--defer" {
+            if defer_flag { return rejected("duplicate option '--defer'") }
+            defer_flag = true
+            i += 1
+        } else if flag == "--needs-context" {
+            if context_flag { return rejected("duplicate option '--needs-context'") }
+            context_flag = true
+            i += 1
+        } else if flag == "--proposal-id" {
+            if proposal_id_opt.is_some() { return rejected("duplicate option '--proposal-id'") }
+            if i + 1 >= args.len() { return rejected("option '--proposal-id' requires an id") }
+            proposal_id_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--base-head" {
+            if base_head_opt.is_some() { return rejected("duplicate option '--base-head'") }
+            if i + 1 >= args.len() { return rejected("option '--base-head' requires an id") }
+            base_head_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--out" {
+            if out_path_opt.is_some() { return rejected("duplicate option '--out'") }
+            if i + 1 >= args.len() { return rejected("option '--out' requires a file path") }
+            out_path_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
+        } else if flag.starts_with("-") {
+            return rejected("unknown option '$flag'")
+        } else {
+            return rejected("unexpected positional argument '$flag'")
+        }
+    }
+
+    if fixture_demo && store_root.is_none() && recorded_path.is_none() {
+        return rejected("'--fixture-demo' requires '--store <dir>' or '--recorded <path>'")
+    }
+    if approval_source_opt.is_some() && store_root.is_none() {
+        return rejected("'--approval-source' requires '--store <dir>'")
+    }
+    if approval_source_opt.is_some() && approval_public_key_opt.is_none() {
+        return rejected("'--approval-source' requires '--approval-public-key <path>'")
+    }
+    if approval_public_key_opt.is_some() && approval_source_opt.is_none() {
+        return rejected("'--approval-public-key' requires '--approval-source <file>'")
+    }
+    let read_only_store = approval_source_opt.is_some()
+    let approval_source = try { load_approval_source_opt(approval_source_opt, approval_public_key_opt)? } catch {
+        StoreError { message, .. } => return rejected("cannot load approval source: $message")
+        RecordingError { message } => return rejected("cannot load approval source: $message")
+    }
+
+    let raw: str = ""
+    let meta_loaded: Option<RecordingMeta> = .None
+    let store_head: Option<str> = .None
+    let store_active_table: Option<ExpectationTable> = .None
+    if recorded_path is .Some(path) {
+        if store_root.is_some() || run_id_opt.is_some() {
+            return rejected("'--recorded' cannot be combined with '--store' or '--run'")
+        }
+        let loaded = try { load_recorded_evidence_file(path)? } catch {
+            StoreError { message, .. } => return rejected("cannot read recording file: $message")
+            RecordingError { message } => return rejected("invalid recording: $message")
+        }
+        raw = loaded.raw
+        meta_loaded = loaded.meta
+    } else if store_root is .Some(sdir) {
+        let .Some(rid) = run_id_opt else {
+            return rejected("resolve with '--store' requires '--run <id>'")
+        }
+        // R9: keep the same physical fixture-store isolation as replay --store.
+        let store_fixture_marked = try { decision_store_fixture_marker_present(sdir)? } catch {
+            StoreError { message, .. } => return rejected("store error: $message")
+        }
+        if store_fixture_marked && !fixture_demo {
+            return rejected("fixture-demo store cannot be resolved in production mode; pass '--fixture-demo'")
+        }
+        // R3-M07/C01: validate stored evidence bundle and its bound judgment metadata.
+        let (raw_loaded, meta_validated) = try { load_store_evidence_bundle(sdir, rid)? } catch {
+            StoreError { message, .. } => return rejected("store error: $message")
+        }
+        if store_fixture_marked && meta_validated.store_env != .FixtureDemo {
+            return rejected("production evidence cannot be resolved from a fixture-demo store")
+        }
+        raw = raw_loaded
+        meta_loaded = .Some(move meta_validated)
+        let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
+        let dlog = try { load_decision_store_for_cli(sdir, env, approval_source, read_only_store)? } catch {
+            StoreError { message, .. } => return rejected("decision store error: $message")
+        }
+        store_head = .Some(event_log_head(dlog))
+        store_active_table = .Some(event_log_fold_active(dlog))
+    } else {
+        return rejected("resolve requires '--recorded <path>' or '--store <dir> --run <id>'")
+    }
+
+    // R3-M07: resolve accepts both recording/1 and verification/1 evidence files.
+    let parsed_rec = match parse_any_evidence_recording(raw) {
+        .Some(r) => r
+        .None => return rejected("invalid recording")
+    }
+    let is_verification = parse_verification_recording(raw).is_some()
+    let meta_skipped: u64 = if is_verification {
+        0
+    } else {
+        match meta_loaded {
+            .Some(meta_skip) => meta_skip.skipped
+            .None => 0
+        }
+    }
+    if parsed_rec.cases.len() + meta_skipped > MAX_REPORT_COUNT {
+        return rejected("recording planned count exceeds report/1 limit")
+    }
+    let rec = if is_verification {
+        parsed_rec
+    } else {
+        recording_with_skipped(move parsed_rec, meta_skipped)
+    }
+    // R6/R7/R8: fixture-origin metadata requires explicit fixture mode everywhere.
+    let meta_is_fixture = false
+    if meta_loaded is .Some(meta_check) {
+        if meta_check.store_env == .FixtureDemo {
+            if !fixture_demo {
+                return rejected("fixture-demo evidence requires '--fixture-demo'")
+            }
+            meta_is_fixture = true
+        }
+    }
+    let resolve_source_tag = if fixture_demo || meta_is_fixture {
+        "fixture"
+    } else if store_root.is_some() {
+        "trusted_run"
+    } else {
+        "imported"
+    }
+    // M07/R8: only a trusted decision store supplies active intent rules; sibling
+    // recording_meta/1 active_rules are untrusted imported data (I03/I07).
+    let active_table: Option<ExpectationTable> = match store_root {
+        .Some(_) => store_active_table,
+        .None => .None
+    }
+    if is_verification {
+        if !verification_rules_cover(rec, active_table) {
+            return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
+        }
+    }
+    let judged_comp = evaluate_recorded_with_optional_table(rec, active_table)
+    let violations = judged_comp.counts.violation
+    let inconclusives = judged_comp.counts.inconclusive
+    let skipped = judged_comp.counts.skipped
+    let inbox = build_question_inbox(judged_comp, resolve_source_tag)
+
+    // Count explicit choice flags; if none given, list the neutral private view (never auto-decide!)
+    let choice_count: u64 = 0
+    if option_num_opt.is_some() { choice_count += 1 }
+    if custom_opt.is_some() { choice_count += 1 }
+    if defer_flag { choice_count += 1 }
+    if context_flag { choice_count += 1 }
+    if choice_count > 1 {
+        return rejected("choose at most one of '--option', '--custom', '--defer', or '--needs-context'")
+    }
+    let is_proposal_choice = option_num_opt.is_some() || custom_opt.is_some()
+    if !is_proposal_choice && (proposal_id_opt.is_some() || base_head_opt.is_some() || out_path_opt.is_some()) {
+        return rejected("'--proposal-id', '--base-head' and '--out' are only valid with a proposal choice")
+    }
+
+    if inbox.questions.is_empty() {
+        if inconclusives > 0 || skipped > 0 {
+            let extra = if violations > 0 { "; violation: $violations case(s) violate an active expectation" } else { "" }
+            let skipped_note = if skipped > 0 { "; $skipped case(s) were skipped" } else { "" }
+            return CliOutcome {
+                exit_code: EXIT_INCONCLUSIVE
+                stdout: ""
+                stderr: "axiom: inconclusive: $inconclusives case(s) are inconclusive$skipped_note$extra and no open questions remain"
+            }
+        }
+        if violations > 0 {
+            return CliOutcome {
+                exit_code: EXIT_VIOLATION
+                stdout: ""
+                stderr: "axiom: violation: $violations case(s) violate an active expectation and no open questions remain"
+            }
+        }
+        return rejected("no unresolved needs_decision questions found")
+    }
+
+    if choice_count == 0 {
+        let visible: Vec<DecisionQuestion> = []
+        if question_opt is .Some(qid) {
+            for q in inbox.questions {
+                if q.question_id == qid {
+                    visible.push(q.clone())
+                }
+            }
+            if visible.is_empty() {
+                return rejected("question '$qid' not found in inbox")
+            }
+        } else {
+            for q in inbox.questions {
+                visible.push(q.clone())
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        for q in visible {
+            out.push_str(render_question_private_view(q))
+        }
+        let rendered = bound_report_text(out.to_str() ?? "")
+        let incidents = resolve_incidents_text(violations, inconclusives, skipped)
+        if inconclusives > 0 || skipped > 0 {
+            return CliOutcome {
+                exit_code: EXIT_INCONCLUSIVE
+                stdout: rendered
+                stderr: "axiom: incidents: $incidents while open questions remain"
+            }
+        }
+        if violations > 0 {
+            return CliOutcome {
+                exit_code: EXIT_VIOLATION
+                stdout: rendered
+                stderr: "axiom: incidents: $incidents while open questions remain"
+            }
+        }
+        return CliOutcome { exit_code: EXIT_NEEDS_DECISION, stdout: rendered, stderr: "" }
+    }
+
+    // B-04: never silently pick the first question when several are open.
+    let target_qid = match question_opt {
+        .Some(qid) => qid
+        .None => {
+            if inbox.questions.len() > 1 {
+                return rejected("multiple open questions; specify '--question <id>'")
+            }
+            inbox.questions[0].question_id.clone()
+        }
+    }
+    let target_q: Option<DecisionQuestion> = for q in inbox.questions {
+        if q.question_id == target_qid {
+            break .Some(q.clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(q) = target_q else {
+        return rejected("question '$target_qid' not found in inbox")
+    }
+
+    let pid = proposal_id_opt ?? "prop_${q.question_id}"
+    // A-06: default base_head is the current store head, so sequential decisions work.
+    let bhead = match base_head_opt {
+        .Some(h) => h
+        .None => store_head ?? "genesis"
+    }
+    let choice = if option_num_opt is .Some(n) {
+        ResolveChoice.OptionNumber(n)
+    } else if custom_opt is .Some(cj) {
+        ResolveChoice.CustomJson(cj)
+    } else if defer_flag {
+        ResolveChoice.Defer
+    } else {
+        ResolveChoice.NeedsContext
+    }
+
+    match resolve_question_draft(q, pid, bhead, true, choice) {
+        .Proposed(prop) => {
+            let json = "${render_proposal_json(prop)}\n"
+            // M02: never export a proposal/1 document that cannot be reloaded
+            let roundtrip_ok = try { let _ = parse_proposal(json)?; true } catch {
+                RecordingError { .. } => false
+            }
+            if !roundtrip_ok {
+                return rejected("generated proposal/1 document failed round-trip validation")
+            }
+            if out_path_opt is .Some(opath) {
+                // R7: proposal drafts contain private business values; write them 0600.
+                if !durable_write_private(opath, json) {
+                    return CliOutcome {
+                        exit_code: EXIT_INCONCLUSIVE
+                        stdout: ""
+                        stderr: "axiom: inconclusive: failed to write proposal file"
+                    }
+                }
+            }
+            let incidents = resolve_incidents_text(violations, inconclusives, skipped)
+            if !incidents.is_empty() {
+                let exit_code = if inconclusives > 0 || skipped > 0 { EXIT_INCONCLUSIVE } else { EXIT_VIOLATION }
+                return CliOutcome {
+                    exit_code
+                    stdout: move json
+                    stderr: "axiom: incidents: $incidents (draft export still issued)"
+                }
+            }
+            CliOutcome { exit_code: EXIT_OK, stdout: move json, stderr: "" }
+        }
+        .Deferred => {
+            let incidents = resolve_incidents_text(violations, inconclusives, skipped)
+            let exit_code = if inconclusives > 0 || skipped > 0 { EXIT_INCONCLUSIVE } else if violations > 0 { EXIT_VIOLATION } else { EXIT_NEEDS_DECISION }
+            let stderr = if incidents.is_empty() { "" } else { "axiom: incidents: $incidents" }
+            CliOutcome { exit_code, stdout: "deferred\n", stderr }
+        }
+        .ContextRequested => {
+            let incidents = resolve_incidents_text(violations, inconclusives, skipped)
+            let exit_code = if inconclusives > 0 || skipped > 0 { EXIT_INCONCLUSIVE } else if violations > 0 { EXIT_VIOLATION } else { EXIT_NEEDS_DECISION }
+            let stderr = if incidents.is_empty() { "" } else { "axiom: incidents: $incidents" }
+            CliOutcome { exit_code, stdout: "needs_context\n", stderr }
+        }
+        .NoDecision { reason } => rejected(reason)
+    }
+}
+
+// R11/M03: read-only inspection of a private stored evidence bundle (no process spawn).
+// Validates the run reference, integrity digest and evidence-id binding, then reports
+// metadata, coverage and limitations.
+priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    let store_root: Option<str> = .None
+    let run_id_opt: Option<str> = .None
+    let format_opt: Option<str> = .None
+    let fixture_demo = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--store" {
+            if store_root.is_some() { return rejected("duplicate option '--store'") }
+            if i + 1 >= args.len() { return rejected("option '--store' requires a directory path") }
+            store_root = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--run" {
+            if run_id_opt.is_some() { return rejected("duplicate run id") }
+            if i + 1 >= args.len() { return rejected("option '--run' requires a run id") }
+            run_id_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--format" {
+            if format_opt.is_some() { return rejected("duplicate option '--format'") }
+            if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
+            let fv = args[i + 1]
+            if fv != "text" && fv != "json" {
+                return rejected("unsupported format '$fv' (expected 'text' or 'json')")
+            }
+            format_opt = .Some(fv.clone())
+            i += 2
+        } else if flag == "--fixture-demo" {
+            if fixture_demo { return rejected("duplicate option '--fixture-demo'") }
+            fixture_demo = true
+            i += 1
+        } else if flag.starts_with("-") {
+            return rejected("unknown option '$flag'")
+        } else {
+            // Guide 03 example form: `axiom inspect RUN_ID` (store still required).
+            if run_id_opt.is_some() { return rejected("unexpected positional argument '$flag'") }
+            run_id_opt = .Some(flag.clone())
+            i += 1
+        }
+    }
+
+    let .Some(root) = store_root else { return rejected("inspect requires '--store <dir>'") }
+    let .Some(rid) = run_id_opt else { return rejected("inspect requires a RUN_ID (positional or '--run <id>')") }
+    let fmt = format_opt ?? "text"
+
+    let store_fixture_marked = try { decision_store_fixture_marker_present(root)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    if store_fixture_marked && !fixture_demo {
+        return rejected("fixture-demo store cannot be inspected in production mode; pass '--fixture-demo'")
+    }
+    let (raw, meta) = try { load_store_evidence_bundle(root, rid)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    if store_fixture_marked && meta.store_env != .FixtureDemo {
+        return rejected("production evidence cannot be inspected from a fixture-demo store")
+    }
+    if meta.store_env == .FixtureDemo && !fixture_demo {
+        return rejected("fixture-demo evidence requires '--fixture-demo'")
+    }
+    let resolved_ev = try { resolve_evidence_reference(root, rid)? } catch {
+        StoreError { message, .. } => return rejected("store error: $message")
+    }
+    let .Some(rec) = parse_any_evidence_recording(raw) else {
+        return rejected("stored evidence payload is invalid")
+    }
+    let is_verification = parse_verification_recording(raw).is_some()
+    let mode = if is_verification { "verify" } else { "compare" }
+    let skipped: u64 = if is_verification { rec.skipped } else { meta.skipped }
+    if rec.cases.len() + skipped > MAX_REPORT_COUNT {
+        return rejected("stored evidence planned count exceeds report/1 limit")
+    }
+    let planned = rec.cases.len() + skipped
+    let attempts: u64 = 0
+    let missing: u64 = 0
+    for c in rec.cases {
+        for ser in c.series {
+            for att in ser.attempts {
+                attempts += 1
+                match att {
+                    .Err(ek) => {
+                        if ek == .Missing {
+                            missing += 1
+                        }
+                    }
+                    .Val(_) => {}
+                }
+            }
+        }
+    }
+    let source_tag = if meta.store_env == .FixtureDemo { "fixture" } else { "trusted_run" }
+    let limitations: Vec<str> = ["no_reexecution", "judgment_not_recomputed"]
+    if skipped > 0 { limitations.push("partial_coverage") }
+    if missing > 0 { limitations.push("missing_attempts") }
+    if is_verification && meta.active_rules.len() == 0 { limitations.push("no_active_rules_recorded") }
+
+    if fmt == "json" {
+        let subj_vals: Vec<Value> = [Value.Str(s.clone()) for s in rec.subjects]
+        let lim_vals: Vec<Value> = [Value.Str(s.clone()) for s in limitations]
+        let root_entries: Vec<ObjectEntry> = [
+            ObjectEntry { key: "format", value: Value.Str("inspect/1") }
+            ObjectEntry { key: "run_id", value: Value.Str(rid.clone()) }
+            ObjectEntry { key: "evidence_id", value: Value.Str(resolved_ev.clone()) }
+            ObjectEntry { key: "mode", value: Value.Str(mode) }
+            ObjectEntry { key: "source", value: Value.Str(source_tag) }
+            ObjectEntry { key: "scope", value: Value.Str(rec.scope.clone()) }
+            ObjectEntry { key: "domain", value: Value.Str(rec.domain.clone()) }
+            ObjectEntry { key: "policy", value: Value.Str(rec.policy.clone()) }
+            ObjectEntry { key: "subjects", value: Value.Array(move subj_vals) }
+            ObjectEntry { key: "planned", value: Value.Int(planned.to_i64()) }
+            ObjectEntry { key: "cases", value: Value.Int(rec.cases.len().to_i64()) }
+            ObjectEntry { key: "skipped", value: Value.Int(skipped.to_i64()) }
+            ObjectEntry { key: "attempts", value: Value.Int(attempts.to_i64()) }
+            ObjectEntry { key: "missing_attempts", value: Value.Int(missing.to_i64()) }
+            ObjectEntry { key: "bytes_verified", value: Value.Bool(true) }
+            ObjectEntry { key: "limitations", value: Value.Array(move lim_vals) }
+        ]
+        let json = canonical_json(Value.Object(move root_entries))
+        return CliOutcome { exit_code: EXIT_OK, stdout: "${json}\n", stderr: "" }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let safe_run = escape_terminal_text(rid)
+    let safe_ev = escape_terminal_text(resolved_ev)
+    let safe_scope = escape_terminal_text(rec.scope)
+    let safe_domain = escape_terminal_text(rec.domain)
+    let safe_policy = escape_terminal_text(rec.policy)
+    let safe_source = escape_terminal_text(source_tag)
+    out.push_str("AXIOM inspect · run=$safe_run · evidence_id=$safe_ev · mode=$mode · source=$safe_source · bytes_verified=yes\n")
+    out.push_str("scope=$safe_scope · domain=$safe_domain · policy=$safe_policy\n")
+    out.push_str("coverage: planned=$planned cases=${rec.cases.len()} skipped=$skipped attempts=$attempts missing_attempts=$missing\n")
+    let safe_subjects = std.text.join(rec.subjects, ", ")
+    out.push_str("subjects: ${escape_terminal_text(safe_subjects)}\n")
+    let safe_limits = std.text.join(limitations, ", ")
+    out.push_str("limitations: ${escape_terminal_text(safe_limits)}\n")
+    CliOutcome { exit_code: EXIT_OK, stdout: bound_report_text(out.to_str() ?? ""), stderr: "" }
+}
+
+pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if args.len() == 0 {
         return CliOutcome {
             exit_code: EXIT_OK
@@ -214,6 +1749,26 @@ pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Proce
 
     if first == "compare" {
         return handle_compare(args)
+    }
+
+    if first == "inspect" {
+        return handle_inspect(args)
+    }
+
+    if first == "replay" {
+        return handle_replay(args)
+    }
+
+    if first == "verify" {
+        return handle_verify(args)
+    }
+
+    if first == "resolve" {
+        return handle_resolve(args)
+    }
+
+    if first == "confirm-fixture" {
+        return handle_confirm_fixture(args)
     }
 
     if first.starts_with("-") {

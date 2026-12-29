@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e021_evidence_store_roundtrip_and_conflict_on_different_content" {
-    provide { std.sys.MemFs } {
+    provide { std.os.Libc, std.sys.MemFs } {
         let root = "/private_store"
         let doc1 = "{\"format\":\"recording/1\",\"scope\":\"inventario\"}"
         let doc2 = "{\"format\":\"recording/1\",\"scope\":\"tampered\"}"
@@ -31,7 +31,7 @@ test "e021_evidence_store_roundtrip_and_conflict_on_different_content" {
 }
 
 test "e022_evidence_store_write_failure_leaves_no_valid_record" {
-    provide { std.sys.MemFs } {
+    provide { std.os.Libc, std.sys.MemFs } {
         // Place a regular file where the store directory would be created to force IO failure
         std.sys.write_text("/blocked_vol", "full")?
         let res = try store_put_evidence("/blocked_vol", "run_fail_01", "{\"ok\":true}")
@@ -43,4 +43,295 @@ test "e022_evidence_store_write_failure_leaves_no_valid_record" {
         let got = try store_get_evidence("/blocked_vol", "run_fail_01")
         assert got.is_err()
     }
+}
+
+test "a07_tampered_evidence_bytes_detected_by_integrity_digest" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let root = "/integrity_store"
+        let orig = "{\"format\":\"recording/1\",\"scope\":\"inventario\"}"
+        store_put_evidence(root, "run_int_1", orig)?
+        assert store_get_evidence(root, "run_int_1")? == orig
+
+        // Silently tamper the JSON file on disk with another valid JSON document
+        std.sys.write_text(evidence_file_path(root, "run_int_1"), "{\"format\":\"recording/1\",\"scope\":\"forged\"}")?
+
+        // A07: store_get_evidence MUST detect the digest mismatch and fail with Corrupted!
+        let tampered = try store_get_evidence(root, "run_int_1")
+        match tampered {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "a05_idempotent_put_fails_if_existing_record_digest_is_missing_or_wrong" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let root = "/a05_store"
+        let doc = "{\"format\":\"recording/1\",\"scope\":\"inventario\"}"
+        store_put_evidence(root, "run_a05_1", doc)?
+
+        // Simulate loss of the integrity digest file
+        std.sys.Fs.remove(evidence_digest_path(root, "run_a05_1"))?
+        let missing_retry = try store_put_evidence(root, "run_a05_1", doc)
+        match missing_retry {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+        // A successful put must imply a successful get
+        let got_missing = try store_get_evidence(root, "run_a05_1")
+        assert got_missing.is_err()
+
+        // Now write a WRONG digest and retry with identical bytes
+        std.sys.write_text(evidence_digest_path(root, "run_a05_1"), "sha256:0:0")?
+        let wrong_retry = try store_put_evidence(root, "run_a05_1", doc)
+        match wrong_retry {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+
+        // With a valid digest present, idempotent put succeeds and get works
+        let root2 = "/a05_store_ok"
+        store_put_evidence(root2, "run_a05_2", doc)?
+        store_put_evidence(root2, "run_a05_2", doc)?
+        assert store_get_evidence(root2, "run_a05_2")? == doc
+    }
+}
+
+test "a06_failed_publish_cleans_digest_inside_lock_and_leaves_no_record" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        // Pre-create the evidence dir and make the payload path a directory so
+        // write_atomic of the data payload fails AFTER the digest was written.
+        let root = "/a06_store"
+        std.sys.Fs.make_dir_all("${root}/evidence/run_a06_1.json")?
+        let res = try store_put_evidence(root, "run_a06_1", "{\"ok\":true}")
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+        // The orphaned digest must have been removed before releasing the lock
+        let digest_left = std.sys.Fs.exists(evidence_digest_path(root, "run_a06_1"))?
+        assert !digest_left
+        // And the record must not be retrievable
+        let got = try store_get_evidence(root, "run_a06_1")
+        assert got.is_err()
+    }
+}
+
+test "r3_evidence_bundle_binds_metadata_and_fails_closed" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let root = "/r3_bundle_store"
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let rule = expectation_rule_new("e_bundle", rs, inp, parse_strict_json("{\"stock\":7}")?)
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .FixtureDemo, active_rules: [rule] })
+        let ev_id = make_bounded_id("ev", "${rec}|$meta|")
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta.clone()
+            witness_opt: .None
+        })?
+        // Idempotent retry with identical bytes succeeds.
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta.clone()
+            witness_opt: .None
+        })?
+        let rep = replay_from_store(root, ev_id)?
+        assert rep.comparison.exit_code == EXIT_VIOLATION
+        assert rep.fixture_origin
+
+        // Same id with different metadata is a conflict, never a silent overwrite.
+        let meta2 = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let conflict = try store_put_evidence_bundle(root, ev_id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta2.clone()
+            witness_opt: .None
+        })
+        match conflict {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Conflict
+        }
+        let still = replay_from_store(root, ev_id)?
+        assert still.comparison.exit_code == EXIT_VIOLATION
+
+        // Replacing metadata with valid JSON that changes the judgment is detected by the id binding.
+        let meta_path = evidence_side_path(root, ev_id, EVIDENCE_META_SUFFIX)
+        std.sys.write_text(meta_path, meta2)?
+        let swapped = try { let _ = replay_from_store(root, ev_id)?; "ok" } catch {
+            StoreError { kind, .. } => if kind == .Corrupted { "corrupted" } else { "other" }
+            RecordingError { .. } => "recording"
+        }
+        assert swapped == "corrupted"
+
+        // Missing metadata fails closed (never observation-only / false green).
+        std.sys.Fs.remove(evidence_side_path(root, ev_id, EVIDENCE_META_SUFFIX))?
+        let missing = try { let _ = replay_from_store(root, ev_id)?; "ok" } catch {
+            StoreError { kind, .. } => if kind == .Corrupted { "corrupted" } else { "other" }
+            RecordingError { .. } => "recording"
+        }
+        assert missing == "corrupted"
+    }
+}
+
+test "r3_evidence_bundle_rolls_back_partial_writes_and_binds_witnesses" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let root = "/r3_rollback_store"
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let witness = "{\"format\":\"reduction_witnesses/1\",\"secondary_attempts\":0,\"witnesses\":[]}"
+        let id = "ev_rollback"
+        // Block the metadata sidecar path with a directory so the bundle fails after witness write.
+        std.sys.Fs.make_dir_all("/r3_rollback_store/evidence/ev_rollback.meta.json")?
+        let res = try store_put_evidence_bundle(root, id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta.clone()
+            witness_opt: .Some(witness.clone())
+        })
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+        assert store_get_evidence_side(root, id, EVIDENCE_WITNESS_SUFFIX).is_none()
+        let got = try store_get_evidence(root, id)
+        assert got.is_err()
+
+        // Witness bytes are bound into the id; deleting the witness fails closed on load.
+        let root2 = "/r3_witness_bind"
+        let ev_id = make_bounded_id("ev", "${rec}|$meta|$witness")
+        store_put_evidence_bundle(root2, ev_id, EvidenceBundleInput {
+            payload_json: rec.clone()
+            meta_json: meta.clone()
+            witness_opt: .Some(witness)
+        })?
+        let ok = replay_from_store(root2, ev_id)?
+        assert ok.comparison.counts.planned == 1
+        std.sys.Fs.remove(evidence_side_path(root2, ev_id, EVIDENCE_WITNESS_SUFFIX))?
+        let broken = try { let _ = replay_from_store(root2, ev_id)?; "ok" } catch {
+            StoreError { kind, .. } => if kind == .Corrupted { "corrupted" } else { "other" }
+            RecordingError { .. } => "recording"
+        }
+        assert broken == "corrupted"
+    }
+}
+
+
+test "r6_run_reference_alias_resolves_evidence_for_replay_and_rejects_conflict" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let root = "/r6_alias_store"
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]}]}]}"
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let ev_id = make_bounded_id("ev", "${rec}|$meta|")
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput { payload_json: rec.clone(), meta_json: meta.clone(), witness_opt: .None })?
+        store_put_run_reference(root, "run_alias_r6", ev_id)?
+        assert resolve_evidence_reference(root, "run_alias_r6")? == ev_id
+        let rep = replay_from_store(root, "run_alias_r6")?
+        assert rep.comparison.exit_code == EXIT_NEEDS_DECISION
+        // Idempotent same mapping succeeds; different evidence for same run_id conflicts.
+        store_put_run_reference(root, "run_alias_r6", ev_id)?
+        let conflict = try store_put_run_reference(root, "run_alias_r6", "ev_other")
+        match conflict {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Conflict
+        }
+        // Tampered run reference fails closed.
+        std.sys.write_text(evidence_run_ref_path(root, "run_alias_r6"), "{\"format\":\"run_reference/1\",\"evidence_id\":\"../escape\"}")?
+        let bad = try resolve_evidence_reference(root, "run_alias_r6")
+        match bad {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+
+test "r7_idempotent_bundle_rejects_orphan_witness_when_none_expected" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let root = "/r7_orphan_witness"
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        store_put_evidence_bundle(root, "ev_r7_orphan", EvidenceBundleInput {
+            payload_json: "{}"
+            meta_json: meta.clone()
+            witness_opt: .None
+        })?
+        std.sys.write_text(evidence_side_path(root, "ev_r7_orphan", EVIDENCE_WITNESS_SUFFIX), "{}")?
+        let res = try store_put_evidence_bundle(root, "ev_r7_orphan", EvidenceBundleInput {
+            payload_json: "{}"
+            meta_json: meta
+            witness_opt: .None
+        })
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "r8_existing_store_dirs_and_locks_must_stay_private_and_real" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/test_r8_perm_reject"
+        let _ = try std.sys.Fs.remove_tree(root)
+        // Existing managed dir with permissive 0755 mode is rejected.
+        std.sys.Fs.create_dir_mode(root, 493u32)?
+        let r1 = try store_put_evidence(root, "run_perm_1", "{\"ok\":true}")
+        match r1 {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+
+        // Existing managed dir that is a symlink (even to a private dir) is rejected.
+        let target = "target/test_r8_perm_target"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let _ = try std.sys.Fs.remove_tree(target)
+        std.sys.Fs.create_dir_mode(target, 448u32)?
+        let target_abs = std.sys.Fs.resolve(target)?
+        std.sys.Fs.symlink(target_abs, root)?
+        let r2 = try store_put_evidence(root, "run_perm_2", "{\"ok\":true}")
+        match r2 {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+        let _ = try std.sys.Fs.remove(root)
+        let _ = try std.sys.Fs.remove_tree(target)
+
+        // Private 0700 dirs with an existing permissive 0644 lock are rejected.
+        let _ = try std.sys.Fs.remove_tree(root)
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        std.sys.Fs.create_dir_mode("${root}/evidence", 448u32)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${root}/evidence/evidence.lock"), .ReadWriteCreate, 420u32)?
+        std.sys.Fs.close(move fd)?
+        let r3 = try store_put_evidence(root, "run_perm_3", "{\"ok\":true}")
+        match r3 {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .IoFailure
+        }
+
+        // A fresh private store creates 0700 dirs and a 0600 regular lock and works.
+        let _ = try std.sys.Fs.remove_tree(root)
+        store_put_evidence(root, "run_perm_4", "{\"ok\":true}")?
+        let rst = std.sys.Fs.stat(root)?
+        let est = std.sys.Fs.stat("${root}/evidence")?
+        let lst = std.sys.Fs.stat("${root}/evidence/evidence.lock")?
+        assert (rst.mode & 511u16) == 448u16
+        assert (est.mode & 511u16) == 448u16
+        assert lst.kind == .File
+        assert (lst.mode & 511u16) == 384u16
+        assert store_get_evidence(root, "run_perm_4")? == "{\"ok\":true}"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "r11_m02_sha256_evidence_digest_vector_and_id_binding" {
+    // SHA-256("abc") known vector; digest format is sha256:<len>:<64 hex>.
+    let d = compute_bytes_digest_str("abc")
+    assert d == "sha256:3:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert compute_bytes_digest_str("abd") != d
+
+    // Content-addressed ids use the full SHA-256 tag and stay <= 64 chars.
+    let id1 = make_bounded_id("ev", "abc")
+    let id2 = make_bounded_id("ev", "abd")
+    assert id1 == make_bounded_id("ev", "abc")
+    assert id1 != id2
+    assert id1.starts_with("ev_")
+    assert id1.len() > 20u64 && id1.len() <= 64u64
 }

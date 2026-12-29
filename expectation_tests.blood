@@ -1,0 +1,313 @@
+namespace axiom
+
+test "e025_unanimous_wrong_agreement_is_violation_exit_2" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_42\",\"input\":{\"initial\":10,\"order_id\":42,\"events\":[{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3},{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3}]},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+    let rec = parse_recording(rec_json)?
+
+    let expected_input = parse_strict_json("{\"initial\":10,\"order_id\":42,\"events\":[{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3},{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3}]}")?
+    let expected_out = parse_strict_json("{\"stock\":7}")?
+    let rs = RuleScope { scope: "inventario", domain: "inventory_v1", policy: PROFILE_VALUE }
+    let rule = expectation_rule_new("dec_inv_42", rs, expected_input, expected_out)
+    let table = ExpectationTable { rules: [move rule] }
+
+    let res = evaluate_recording_with_expectations(rec, table)
+    assert res.comparison.exit_code == EXIT_VIOLATION
+    assert res.comparison.status == "violation"
+    assert res.comparison.counts.violation == 1
+    assert res.comparison.counts.ok == 0
+    assert res.details.len() == 1
+    assert res.details[0].applied_rule_id == .Some("dec_inv_42")
+    assert res.details[0].subject_verdicts.len() == 2
+    assert res.details[0].subject_verdicts[0].kind == .Violated
+    assert res.details[0].subject_verdicts[1].kind == .Violated
+}
+
+test "e026_different_identifier_does_not_apply_expectation" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_43\",\"input\":{\"initial\":10,\"order_id\":43},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+    let rec = parse_recording(rec_json)?
+
+    let expected_input = parse_strict_json("{\"initial\":10,\"order_id\":42}")?
+    let expected_out = parse_strict_json("{\"stock\":7}")?
+    let rs = RuleScope { scope: "inventario", domain: "inventory_v1", policy: PROFILE_VALUE }
+    let rule = expectation_rule_new("dec_inv_42", rs, expected_input, expected_out)
+    let table = ExpectationTable { rules: [move rule] }
+
+    let res = evaluate_recording_with_expectations(rec, table)
+    assert res.comparison.exit_code == EXIT_OK
+    assert res.comparison.counts.ok == 1
+    assert res.comparison.counts.violation == 0
+    assert res.details.len() == 1
+    assert res.details[0].applied_rule_id.is_none()
+}
+
+test "e025_mixed_subjects_preserves_per_subject_verdicts_and_error_priority" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\",\"subj_c\"],\"cases\":[{\"id\":\"mix_1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_c\",\"attempts\":[{\"kind\":\"timeout\"},{\"kind\":\"timeout\"},{\"kind\":\"timeout\"}]}]}]}"
+    let rec = parse_recording(rec_json)?
+    let inp = parse_strict_json("{\"initial\":10}")?
+    let exp = parse_strict_json("{\"stock\":7}")?
+    let rs = RuleScope { scope: "inventario", domain: "inventory_v1", policy: PROFILE_VALUE }
+    let rule = expectation_rule_new("dec_mix", rs, inp, exp)
+    let table = ExpectationTable { rules: [move rule] }
+
+    let res = evaluate_recording_with_expectations(rec, table)
+    assert res.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert res.details[0].subject_verdicts.len() == 3
+    let saw_matched = false
+    let saw_violated = false
+    let saw_errored = false
+    for v in res.details[0].subject_verdicts {
+        if v.subject == "subj_a" && v.kind == .Matched { saw_matched = true }
+        if v.subject == "subj_b" && v.kind == .Violated { saw_violated = true }
+        if v.subject == "subj_c" && v.kind == .Errored { saw_errored = true }
+    }
+    assert saw_matched && saw_violated && saw_errored
+}
+
+test "a10_cli_compare_with_store_catches_unanimous_wrong_agreement_against_active_rule" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let store_dir = "/a10_store"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let prop = Proposal {
+            proposal_id: "p_a10"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let proof = issue_fixture_approval(prop, "demo_a10")?
+        let _ = confirm_proposal_to_store(store_dir, prop, "e_a10", "demo_a10", ApprovalSource { proofs: [move proof] }, .FixtureDemo)?
+
+        // Both subjects unanimously return {"stock":4} — without expectation this would be exit 0,
+        // WITH --store --fixture-demo it MUST be exit 2 (Violation)!
+        std.sys.write_text(
+            "/a10_rec.json",
+            "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}",
+        )?
+        let out = dispatch_cli([
+            "compare",
+            "--recorded", "/a10_rec.json",
+            "--store", store_dir,
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_VIOLATION
+        assert out.stdout.contains("\"status\":\"violation\"")
+    }
+}
+
+test "a01_replay_of_stored_violation_never_turns_green" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let store_dir = "/a01_store"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let prop = Proposal {
+            proposal_id: "p_a01"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp
+            expected: parse_strict_json("{\"stock\":7}")?
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store_dir, prop, "e_a01", "demo_a01", .FixtureDemo)?
+
+        std.sys.write_text(
+            "/a01_rec.json",
+            "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}",
+        )?
+        let out = dispatch_cli([
+            "compare",
+            "--recorded", "/a01_rec.json",
+            "--store", store_dir.clone(),
+            "--fixture-demo",
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_VIOLATION
+        let parsed = parse_strict_json(out.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert ev_id.starts_with("ev_")
+
+        // Replay from the store MUST preserve the violation (exit 2), never a false green
+        let rep = replay_from_store(store_dir, ev_id)?
+        assert rep.comparison.exit_code == EXIT_VIOLATION
+        assert rep.comparison.status == "violation"
+        assert rep.comparison.counts.violation == 1
+        assert rep.comparison.counts.ok == 0
+        assert rep.processes_spawned == 0
+        assert rep.judgments_applied == 1
+        assert !rep.observation_only
+        assert rep.case_summaries.len() == 1
+        assert rep.case_summaries[0].applied_rule_id == .Some("e_a01")
+        assert rep.case_summaries[0].category == .Violation
+    }
+}
+
+test "m09_details_and_aggregate_agree_after_cross_case_contradiction_in_replay" {
+    // Two cases with the same canonical input whose stable observations contradict each other
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"descuentos\",\"domain\":\"cents-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"line\",\"cart\"],\"cases\":[{\"id\":\"one\",\"input\":{\"cents\":[10],\"percent\":10},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]}]},{\"id\":\"two\",\"input\":{\"percent\":10,\"cents\":[10]},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]}]}]}"
+    let rep = replay_from_raw("run_m09_replay", rec_json)?
+    assert rep.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert rep.comparison.counts.inconclusive == 2
+    assert rep.case_summaries.len() == 2
+    // Every detail projection must derive from the definitive (post-contradiction) outcome
+    assert rep.case_summaries[0].category == .Inconclusive
+    assert rep.case_summaries[1].category == .Inconclusive
+    assert rep.case_summaries[0].signature.is_none()
+    assert rep.case_summaries[1].signature.is_none()
+
+    // With an active expectation, contradiction must still win over the rule verdict
+    let rs = RuleScope { scope: "descuentos", domain: "cents-1", policy: PROFILE_VALUE }
+    let exp_in = parse_strict_json("{\"cents\":[10],\"percent\":10}")?
+    let rule = expectation_rule_new("e_m09", rs, exp_in, parse_strict_json("{\"total\":9}")?)
+    let judged = replay_from_raw_with_table("run_m09_replay", rec_json, ExpectationTable { rules: [move rule] })?
+    assert judged.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert judged.comparison.counts.violation == 0
+    assert judged.comparison.counts.ok == 0
+}
+
+test "m02_resolve_accepts_valid_depth32_custom_value_in_proposal_envelope" {
+    provide { std.os.Libc, std.sys.Host } {
+        // R7: depth 32 is valid for strict-int-v1 values; the proposal envelope must not
+        // reject it just for wrapping the value under the expected field.
+        let deep = "1"
+        for _ in 0..32 {
+            deep = "[${deep}]"
+        }
+        let out = dispatch_cli([
+            "resolve",
+            "--recorded", "tests/fixtures/inventario.json",
+            "--question", "q_1",
+            "--custom", deep,
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stdout.contains("\"format\":\"proposal/1\"")
+        assert out.stderr.is_empty()
+    }
+}
+
+test "m10_constants_live_in_domain_and_shared_engine_agrees_between_compare_and_verify" {
+    // Constants are part of the domain core
+    assert PROFILE_VALUE == "strict-int-v1"
+    assert EXIT_VIOLATION == 2u8
+    // Single engine: evaluate_case_with_expectations and judge_evaluated_comparison agree
+    let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+    let inp = parse_strict_json("{\"initial\":10}")?
+    let rule = expectation_rule_new("e_shared", rs.clone(), inp.clone(), parse_strict_json("{\"stock\":7}")?)
+    let table = ExpectationTable { rules: [move rule] }
+    let rc = RecordedCase {
+        id: "c1"
+        input: inp.clone()
+        series: [
+            SubjectSeries { subject: "a", attempts: [Attempt.Val(parse_strict_json("{\"stock\":4}")?), Attempt.Val(parse_strict_json("{\"stock\":4}")?), Attempt.Val(parse_strict_json("{\"stock\":4}")?)] }
+            SubjectSeries { subject: "b", attempts: [Attempt.Val(parse_strict_json("{\"stock\":4}")?), Attempt.Val(parse_strict_json("{\"stock\":4}")?), Attempt.Val(parse_strict_json("{\"stock\":4}")?)] }
+        ]
+    }
+    let direct = evaluate_case_with_expectations(rs, rc, table)
+    let judged = judge_evaluated_comparison(finalize_comparison("inventario", "orders-1", PROFILE_VALUE, [evaluate_case(rc)], 0), [rc], table)
+    assert direct.outcome.category == .Violation
+    assert judged.comparison.exit_code == EXIT_VIOLATION
+    assert judged.details.len() == 1
+    assert judged.details[0].outcome.category == .Violation
+    assert judged.details[0].applied_rule_id == .Some("e_shared")
+}
+
+test "r3_recording_meta_parser_is_closed_and_rejects_invalid_ids" {
+    let base_rule = "{\"rule_id\":\"e1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7}}"
+    let good = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[${base_rule}]}"
+    assert parse_recording_meta(good).is_some()
+
+    // Unknown root field
+    let extra_root = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"extra\":1}"
+    assert parse_recording_meta(extra_root).is_none()
+
+    // Unknown rule field
+    let extra_rule = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[{\"rule_id\":\"e1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7},\"extra\":1}]}"
+    assert parse_recording_meta(extra_rule).is_none()
+
+    // Control characters / newlines in rule_id are invalid identifiers (no terminal injection)
+    let injected = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[{\"rule_id\":\"e1\\nFAKE\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7}}]}"
+    assert parse_recording_meta(injected).is_none()
+
+    // Wrong policy, reserved genesis id, duplicate identity
+    let wrong_policy = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[{\"rule_id\":\"e1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"other-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7}}]}"
+    assert parse_recording_meta(wrong_policy).is_none()
+    let genesis = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[{\"rule_id\":\"genesis\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7}}]}"
+    assert parse_recording_meta(genesis).is_none()
+    let dup = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[${base_rule},{\"rule_id\":\"e2\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"input\":{\"initial\":10},\"expected\":{\"stock\":4}}]}"
+    assert parse_recording_meta(dup).is_none()
+    let bad_env = "{\"format\":\"recording_meta/1\",\"store_env\":\"other\",\"active_rules\":[]}"
+    assert parse_recording_meta(bad_env).is_none()
+
+    // R8: partial coverage skipped lives in recording_meta/1 and is bounded.
+    let with_skipped = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"skipped\":1}"
+    let parsed_sk = parse_recording_meta(with_skipped)
+    assert parsed_sk.is_some()
+    if parsed_sk is .Some(m) {
+        assert m.skipped == 1
+    }
+    let neg_skipped = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"skipped\":-1}"
+    assert parse_recording_meta(neg_skipped).is_none()
+    let huge_skipped = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"skipped\":3000001}"
+    assert parse_recording_meta(huge_skipped).is_none()
+}
+
+test "r8_replay_recorded_ignores_untrusted_sibling_meta_rules_and_never_false_greens" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let rule = expectation_rule_new("e_sibling", rs, parse_strict_json("{\"initial\":10}")?, parse_strict_json("{\"stock\":7}")?)
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [rule] })
+        std.sys.write_text("/sibling_ev.json", rec)?
+        std.sys.write_text("/sibling_ev.meta.json", meta)?
+
+        // R8 (I03/I07): imported sibling metadata is untrusted and its active_rules
+        // never grant authority; replay stays observation-only and forces inconclusive.
+        let out = handle_replay(["replay", "--recorded", "/sibling_ev.json", "--format", "json"])
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        assert out.stdout.contains("\"status\":\"inconclusive\"")
+        assert !out.stdout.contains("\"status\":\"violation\"")
+        assert out.stderr.contains("observation_only")
+
+        // Corrupt sibling metadata must fail closed, not degrade to observation-only.
+        std.sys.write_text("/sibling_ev.meta.json", "{\"format\":\"recording_meta/1\"}")?
+        let bad = handle_replay(["replay", "--recorded", "/sibling_ev.json", "--format", "json"])
+        assert bad.exit_code == EXIT_REJECTED
+        assert bad.stdout.is_empty()
+        assert bad.stderr.contains("metadata")
+    }
+}
+
+test "r3_compare_and_replay_details_agree_on_contradiction_with_rule" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"descuentos\",\"domain\":\"cents-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"line\",\"cart\"],\"cases\":[{\"id\":\"one\",\"input\":{\"cents\":[10],\"percent\":10},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}},{\"kind\":\"value\",\"value\":{\"total\":9}}]}]},{\"id\":\"two\",\"input\":{\"percent\":10,\"cents\":[10]},\"series\":[{\"subject\":\"line\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]},{\"subject\":\"cart\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}},{\"kind\":\"value\",\"value\":{\"total\":8}}]}]}]}"
+    let rec = parse_recording(rec_json)?
+    let rs = RuleScope { scope: "descuentos", domain: "cents-1", policy: PROFILE_VALUE }
+    let rule = expectation_rule_new("e_m09", rs, parse_strict_json("{\"cents\":[10],\"percent\":10}")?, parse_strict_json("{\"total\":9}")?)
+    let table = ExpectationTable { rules: [move rule] }
+    let ev = evaluate_recording_with_expectations(rec, table)
+    let dir = judge_evaluated_comparison(evaluate_recording(rec), rec.cases.clone(), table)
+    assert ev.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert ev.details.len() == 2
+    assert ev.details == dir.details
+    // Contradiction verdicts must include Unstable for every subject, never a bare Violated.
+    for d in ev.details {
+        assert d.outcome.category == .Inconclusive
+        let unstable_count: u64 = 0
+        for v in d.subject_verdicts {
+            if v.kind == .Unstable {
+                unstable_count += 1
+            }
+        }
+        assert unstable_count == 2
+        // R5: each subject has exactly one (Unstable) verdict, never duplicated matched/violated ones.
+        assert d.subject_verdicts.len() == 2
+    }
+}

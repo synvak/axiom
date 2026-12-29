@@ -1,0 +1,349 @@
+namespace axiom
+
+test "e037_empty_regression_suite_is_rejected_never_green" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let log = event_log_new()
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let suite = project_regression_suite(log, rs)
+        assert suite.cases.len() == 0
+
+        let cat = TrustedCatalog { subjects: [TrustedSubject { id: "s1", binary_path: "/bin/true" }] }
+        let res = try verify_subject_live(suite, cat, "s1")
+        assert res.is_err()
+    }
+}
+
+test "e038_approved_value_outside_both_subjects_fails_both_and_regenerates_byte_for_byte" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let log = event_log_new()
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+
+        // Approved expected value is {"stock":6} — neither 7 (dedup) nor 4 (apply_all) matches!
+        let ev = DecisionEvent {
+            event_id: "e_six"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "duplicate"
+            input: inp.clone()
+            approval_ref: "demo_review_06"
+            origin: .Fixture
+            action: .Confirm
+            previous: .None
+            expected: .Some(parse_strict_json("{\"stock\":6}")?)
+        }
+        event_log_append(mut log, ev, .FixtureDemo)?
+
+        // Project suite -> write generated view -> delete view -> regenerate -> identical byte-for-byte
+        let suite1 = project_regression_suite(log, rs)
+        assert suite1.cases.len() == 1
+        let bytes1 = render_regression_suite_json(suite1)
+        std.sys.write_text("/tmp_suite_view.json", bytes1)?
+        std.sys.Fs.remove("/tmp_suite_view.json")?
+
+        let suite2 = project_regression_suite(log, rs)
+        let bytes2 = render_regression_suite_json(suite2)
+        assert bytes1 == bytes2
+
+        // Verify against recorded outputs 7 and 4: BOTH must fail with Violation (exit 2)
+        let table = event_log_fold_active(log)
+        let rec_both = parse_recording("{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"inv_dedup\",\"inv_apply_all\"],\"cases\":[{\"id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"series\":[{\"subject\":\"inv_dedup\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"inv_apply_all\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}")?
+
+        let eval_res = evaluate_recording_with_expectations(rec_both, table)
+        assert eval_res.comparison.exit_code == EXIT_VIOLATION
+        assert eval_res.details[0].subject_verdicts.len() == 2
+        assert eval_res.details[0].subject_verdicts[0].kind == .Violated
+        assert eval_res.details[0].subject_verdicts[1].kind == .Violated
+    }
+}
+
+test "e038_live_verify_against_compiled_subjects_red_and_green_paths" {
+    provide { std.os.Libc, std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [
+                TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }
+                TrustedSubject { id: "inv_apply_all", binary_path: "target/subjects/inv_apply_all" }
+            ]
+        }
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+
+        // Approved expected value is {"stock":7}
+        let log7 = event_log_new()
+        event_log_append(
+            mut log7,
+            DecisionEvent {
+                event_id: "e_seven"
+                rule_scope: rs.clone()
+                base_head: "genesis"
+                case_id: "duplicate"
+                input: inp.clone()
+                approval_ref: "demo_review_07"
+                origin: .Fixture
+                action: .Confirm
+                previous: .None
+                expected: .Some(parse_strict_json("{\"stock\":7}")?)
+            },
+            .FixtureDemo,
+        )?
+        let suite7 = project_regression_suite(log7, rs)
+
+        // Green path: inv_dedup returns 7 -> exit 0
+        let ok_res = verify_subject_live(suite7, cat, "inv_dedup")?
+        assert ok_res.exit_code == EXIT_OK
+        assert ok_res.counts.ok == 1
+
+        // Red path: inv_apply_all returns 4 -> exit 2 (Violation)
+        let fail_res = verify_subject_live(suite7, cat, "inv_apply_all")?
+        assert fail_res.exit_code == EXIT_VIOLATION
+        assert fail_res.counts.violation == 1
+
+        // E038: Approved expected value {"stock":6} (outside both 7 and 4) -> BOTH fail with exit 2
+        let log6 = event_log_new()
+        event_log_append(
+            mut log6,
+            DecisionEvent {
+                event_id: "e_six_live"
+                rule_scope: rs.clone()
+                base_head: "genesis"
+                case_id: "duplicate"
+                input: inp
+                approval_ref: "demo_review_06"
+                origin: .Fixture
+                action: .Confirm
+                previous: .None
+                expected: .Some(parse_strict_json("{\"stock\":6}")?)
+            },
+            .FixtureDemo,
+        )?
+        let suite6 = project_regression_suite(log6, rs)
+        assert verify_subject_live(suite6, cat, "inv_dedup")?.exit_code == EXIT_VIOLATION
+        assert verify_subject_live(suite6, cat, "inv_apply_all")?.exit_code == EXIT_VIOLATION
+    }
+}
+
+
+test "r3_verification_format_is_closed_and_serializer_rejects_invalid_cases" {
+    let spec = VerificationEvidenceSpec { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE, subject: "s1" }
+    let case1 = RecordedCase {
+        id: "c1"
+        input: parse_strict_json("{\"initial\":10}")?
+        series: [SubjectSeries { subject: "s1", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }]
+    }
+    let raw = serialize_verification_evidence_with_skipped(spec, [case1], 0)?
+    assert parse_verification_recording(raw).is_some()
+
+    // Unknown field at root rejected (closed format).
+    let extra = raw.replace("\"format\":", "\"extra\":1,\"format\":")
+    assert parse_verification_recording(extra).is_none()
+
+    // Unknown field inside a case rejected.
+    let extra_case = raw.replace("\"id\":\"c1\",", "\"id\":\"c1\",\"extra\":1,")
+    assert parse_verification_recording(extra_case).is_none()
+
+    // Serializer refuses a case without exactly one subject series.
+    let bad_case = RecordedCase { id: "c1", input: Value.Null, series: [] }
+    let bad_res = try serialize_verification_evidence_with_skipped(
+        VerificationEvidenceSpec { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE, subject: "s1" },
+        [bad_case],
+        0,
+    )
+    match bad_res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("one subject")
+    }
+
+    // Deep output value: wrapping it in verification/1 exceeds strict depth on readback.
+    let deep_src: str = "1"
+    for _ in 0..28 {
+        deep_src = "[${deep_src}]"
+    }
+    let deep_val = parse_strict_json(deep_src)?
+    let deep_case = RecordedCase {
+        id: "c_deep"
+        input: Value.Null
+        series: [SubjectSeries { subject: "s1", attempts: [Attempt.Val(deep_val.clone()), Attempt.Val(deep_val.clone()), Attempt.Val(deep_val)] }]
+    }
+    let deep_raw = serialize_verification_evidence_with_skipped(
+        VerificationEvidenceSpec { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE, subject: "s1" },
+        [deep_case],
+        0,
+    )?
+    // R7: valid nested values must survive the verification envelope; the 32-level
+    // limit applies to the value itself, not the surrounding format framing.
+    assert parse_verification_recording(deep_raw).is_some()
+}
+
+test "r4_verify_details_follow_shared_evaluation_projection" {
+    provide { std.os.Libc, std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [
+                TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }
+                TrustedSubject { id: "inv_apply_all", binary_path: "target/subjects/inv_apply_all" }
+            ]
+        }
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+        let log = event_log_new()
+        event_log_append(
+            mut log,
+            DecisionEvent {
+                event_id: "e_r4_verify"
+                rule_scope: rs.clone()
+                base_head: "genesis"
+                case_id: "duplicate"
+                input: inp
+                approval_ref: "demo_r4_verify"
+                origin: .Fixture
+                action: .Confirm
+                previous: .None
+                expected: .Some(parse_strict_json("{\"stock\":7}")?)
+            },
+            .FixtureDemo,
+        )?
+        let suite = project_regression_suite(log, rs)
+        let out = verify_subject_live_recorded(suite, cat, "inv_dedup", rs)?
+        assert out.details.len() == out.comparison.cases.len()
+        assert out.details[0].outcome.category == .ObservedOk
+        assert out.details[0].outcome.category == out.comparison.cases[0].category
+        assert out.details[0].applied_rule_id == .Some("e_r4_verify")
+        assert out.details[0].expected_canonical == .Some("{\"stock\":7}")
+
+        let red = verify_subject_live_recorded(suite, cat, "inv_apply_all", rs)?
+        assert red.details.len() == red.comparison.cases.len()
+        assert red.details[0].outcome.category == .Violation
+        assert red.details[0].outcome.category == red.comparison.cases[0].category
+        assert red.comparison.exit_code == EXIT_VIOLATION
+    }
+}
+
+
+test "r6_verify_partial_deadline_and_retained_budget_preserve_completed_and_skip_rest" {
+    provide { std.os.Libc, std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }]
+        }
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let inp2 = parse_strict_json("{\"initial_stock\":11,\"events\":[]}")?
+        let exp1 = parse_strict_json("{\"stock\":10}")?
+        let exp2 = parse_strict_json("{\"stock\":11}")?
+        let suite = RegressionSuite {
+            scope: "inventario"
+            domain: "orders-1"
+            policy: PROFILE_VALUE
+            cases: [
+                RegressionCase { rule_id: "r1", rule_scope: rs.clone(), input: inp1.clone(), expected: exp1.clone() }
+                RegressionCase { rule_id: "r2", rule_scope: rs.clone(), input: inp2.clone(), expected: exp2.clone() }
+            ]
+        }
+        // Preflight budget rejection remains a rejected error (not a partial report).
+        let low_budget = try verify_subject_live_recorded_configured(
+            suite, cat, "inv_dedup", rs, 3, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
+        )
+        match low_budget {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("essential invocations")
+        }
+
+        // Choose a retained budget that fits case 1 exactly but not case 2's input.
+        let rc1 = RecordedCase {
+            id: "r1"
+            input: inp1.clone()
+            series: [SubjectSeries {
+                subject: "inv_dedup"
+                attempts: [
+                    Attempt.Val(exp1.clone())
+                    Attempt.Val(exp1.clone())
+                    Attempt.Val(exp1)
+                ]
+            }]
+        }
+        let retained = retained_value_bytes(inp1) + retained_recorded_bytes(rc1) + retained_value_bytes(inp2) - 1
+        let partial = verify_subject_live_recorded_configured(
+            suite, cat, "inv_dedup", rs, DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, retained,
+        )?
+        assert partial.comparison.counts.planned == 2
+        assert partial.comparison.counts.ok == 1
+        assert partial.comparison.counts.skipped == 1
+        assert partial.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert partial.details.len() == 1
+        assert !partial.recording_json.is_empty()
+        let parsed_partial = parse_verification_recording(partial.recording_json)
+        assert parsed_partial.is_some()
+        if parsed_partial is .Some(pr) {
+            assert pr.skipped == 1
+            let replayed = evaluate_recording(pr)
+            assert replayed.counts.planned == 2
+            assert replayed.counts.ok == 1
+            assert replayed.counts.skipped == 1
+            assert replayed.exit_code == EXIT_INCONCLUSIVE
+        }
+
+        // Expired deadline before the first case: all planned cases skipped, exit 3, no
+        // unparseable zero-case verification evidence is emitted.
+        let all_skipped = verify_subject_live_recorded_configured(
+            suite, cat, "inv_dedup", rs, DEFAULT_MAX_INVOCATIONS, 0, MAX_CAMPAIGN_RETAINED_BYTES,
+        )?
+        assert all_skipped.comparison.counts.planned == 2
+        assert all_skipped.comparison.counts.skipped == 2
+        assert all_skipped.comparison.counts.ok == 0
+        assert all_skipped.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert all_skipped.details.len() == 0
+        assert all_skipped.recording_json.is_empty()
+    }
+}
+
+test "r8_verify_executed_over_budget_case_is_retained_not_relabelled_skipped" {
+    provide { std.os.Libc, std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }]
+        }
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp1 = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let inp2 = parse_strict_json("{\"initial_stock\":11,\"events\":[]}")?
+        let exp1 = parse_strict_json("{\"stock\":10}")?
+        let exp2 = parse_strict_json("{\"stock\":11}")?
+        let suite = RegressionSuite {
+            scope: "inventario"
+            domain: "orders-1"
+            policy: PROFILE_VALUE
+            cases: [
+                RegressionCase { rule_id: "r1", rule_scope: rs.clone(), input: inp1.clone(), expected: exp1.clone() }
+                RegressionCase { rule_id: "r2", rule_scope: rs.clone(), input: inp2.clone(), expected: exp2.clone() }
+            ]
+        }
+        let rc1 = RecordedCase {
+            id: "r1"
+            input: inp1.clone()
+            series: [SubjectSeries {
+                subject: "inv_dedup"
+                attempts: [
+                    Attempt.Val(exp1.clone())
+                    Attempt.Val(exp1.clone())
+                    Attempt.Val(exp1)
+                ]
+            }]
+        }
+        // Budget admits case 1's input, but case 1's recorded bytes push it over after
+        // execution: the executed case stays in report/evidence and only case 2 is skipped.
+        let retained = retained_value_bytes(inp1) + retained_recorded_bytes(rc1) - 1
+        assert retained >= retained_value_bytes(inp1)
+        let partial = verify_subject_live_recorded_configured(
+            suite, cat, "inv_dedup", rs, DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, retained,
+        )?
+        assert partial.comparison.counts.planned == 2
+        assert partial.comparison.counts.ok == 1
+        assert partial.comparison.counts.skipped == 1
+        assert partial.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert partial.details.len() == 1
+        assert !partial.recording_json.is_empty()
+        let parsed = parse_verification_recording(partial.recording_json)
+        assert parsed.is_some()
+        if parsed is .Some(pr) {
+            assert pr.cases.len() == 1
+            assert pr.cases[0].id == "r1"
+            assert pr.skipped == 1
+        }
+    }
+}
