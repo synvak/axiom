@@ -3,7 +3,7 @@
 **Fecha:** 2026-12-29  
 **Rama activa (PR en curso):** `feat/f02-intent-memory`  
 **Base limpia (`main` / `origin/main`):** `b526386` (NO tocar ni fusionar a `main` hasta cerrar la puerta de calidad)  
-**Último commit de código en la rama:** `027dacb` (Ronda 8)  
+**Último commit de código en la rama:** `b4b0434` (Ronda 9)  
 **Compilador obligatorio:** Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`)
 
 ---
@@ -20,13 +20,14 @@
 - **Ronda 6 (auto-revisión ciega propia sobre `6d9b2d5`):** presupuestos guía 05 (10 000 invocaciones por defecto hasta 3 000 000 con `--max-invocations`, `--deadline-ms`, 256 candidatos de reducción, 3 000 invocaciones secundarias, 256 MiB retenidos), referencia `run_id` del informe resoluble por `replay/resolve --run`, marcador físico de store solo-evidencia fixture, orden de publicación log→marcadores y registro durable 0600, backfill legacy, `prev == current`, terminación del grupo de procesos en éxito normal, workdir privado único, preflight de deadline y verify parcial con `skipped` → **corregidos y commiteados en `ec65f1b`** con tests de regresión.
 - **Ronda 7 (auto-revisión ciega propia sobre `ec65f1b`/`9191e29`):** evidencia parcial conserva `skipped` en `recording/1` y `verification/1` (replay/resolve sin falsos verdes), límites de 16 MiB para grabaciones/evidencia/log de decisiones con 1 MiB y profundidad 32 por valor embebido (sobres admiten contenedor sin rechazar valores válidos), aislamiento fixture completo (metadatos fixture en `--recorded`, `replay --store` exige `--fixture-demo`, `resolve --recorded` legible, marcador tras bundle válido y upgrade a marcador de decisión), catálogo máximo 256 sujetos y pinning solo de seleccionados con deadline y un solo hash por intento, `run_id`/`evidence_id` en informes de texto, `--deadline-ms` acotado a 120000 ms, directorios 0700/locks y propuestas 0600, witness huérfano rechazado en put idempotente, origen correcto en vista privada y summaries de replay observation-only recomputados, perfil degradado de memoria/supervisión declarado → **corregidos y commiteados en `9688b35`** con tests de regresión.
 - **Ronda 8 (auto-revisión ciega propia sobre `9688b35`/`8924f8c`):** metadatos hermanos `recording_meta/1` importados son no confiables (I03/I07): sus `active_rules` nunca conceden autoridad de expectativa en compare/replay/resolve; replay importado queda observation-only y `verification/1` exige reglas de un decision store confiable; `recording/1` vuelve a ser contrato cerrado (sin `skipped`; cobertura parcial en `recording_meta/1` y `verification/1`); límites de 1 MiB por valor embebido (no por caso) manteniendo sobre de 16 MiB; directorios existentes gestionados 0700 reales (sin symlinks), locks existentes 0600 regulares y recheck en creación concurrente; topes de 16 MiB compartidos para evidencia/metadatos/witness/propuesta/approval; compare/verify conservan el caso ejecutado al exceder presupuesto retenido y cuentan solo casos nunca iniciados como `skipped`; replay `--store` verifica el marcador físico fixture y rechaza evidencia producción en store fixture incluso con `--fixture-demo`; `resolve --recorded` con metadatos fixture exige `--fixture-demo`; carga lineal del log de decisiones y ordenación `O(n log n)` en verify; validación pre-publicación con parser estricto; tope `report/1` de `planned` (3 000 000) → **corregidos y commiteados en `027dacb`** con tests de regresión.
+- **Ronda 9 (auto-revisión ciega propia sobre `027dacb`):** tope de 65 536 nodos por valor embebido (no por sobre de 16 MiB) con `value_nodes_ok` y parser parametrizado; aislamiento fixture/producción en el mismo almacén (compare/verify/confirm-fixture no contaminan un store con evidencia de otra zona; `resolve --store` aplica la misma regla física que `replay --store`); fallos de persistencia (`resolve --out`, bloqueo del almacén en `confirm-fixture`) salen como inconcluso (exit 3); identidad de artefacto ligada al fd abierto (hash+stat del mismo fd y ejecución del inodo verificado: ELF vía `/proc/self/fd/<raw>`, scripts vía copia privada verificada, recheck `stat_fd` post-spawn) → **corregidos y commiteados en `b4b0434`** con tests de regresión.
 - **Estado local (verificado tras los últimos tests):**
   - `blood check` → `ok: check`
   - `blood lint` → `ok: 0 lint findings`
-  - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=143 executed=143 passed=143 failed=0 skipped=0 refused=0`
+  - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=148 executed=148 passed=148 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
 - **Pendiente antes de fusionar a `main`:**
-  1. Relanzar auto-revisión adversarial ciega sobre el HEAD resultante (`027dacb`) y repetir hasta 0C/0A/0M.
+  1. Relanzar auto-revisión adversarial ciega sobre el HEAD resultante (`b4b0434`) y repetir hasta 0C/0A/0M.
   2. Revisión adversarial ciega externa (modelo indicado por el usuario).
   3. Actualizar PR hacia `main` y fusionar solo con CI verde.
 
@@ -80,7 +81,14 @@
 - **Escala/límites:** carga lineal del log (`EventLogLoadState`, mapa ordenado), ordenación `O(n log n)` en verify, validación pre-publicación con parser estricto y tope `report/1` de `planned` (3 000 000).
 - **Tests r8:** esquema cerrado/límites por valor, permisos/symlink/lock de almacén, framing LF con entrada de tamaño máximo, retención de caso ejecutado sobre presupuesto en compare/verify, rechazo de evidencia producción en store fixture, y metadatos hermanos no confiables.
 
-Detalle completo en `docs/progress/0.2.0.md` (secciones Ronda 5–8) y `CHANGELOG.md`.
+## 3e. Resumen de correcciones de Ronda 9 (commit `b4b0434`)
+
+- **Límite por valor embebido:** los sobres (`recording/1`, `verification/1`, `proposal/1`, `decision_log/1`, approval) quedan acotados por su tope documental de 16 MiB; el límite de 65 536 nodos de `strict-int-v1` se aplica por valor embebido (`value_nodes_ok`), no al sobre completo. Parser parametrizado por `max_nodes`.
+- **Zonas de confianza fixture/producción:** un almacén no puede mezclar evidencia fixture-demo y producción. `compare`/`verify`/`confirm-fixture` rechazan escrituras de la otra zona antes de mutar el almacén; `resolve --store` exige `--fixture-demo` ante marcador fixture y rechaza evidencia producción en store fixture.
+- **Persistencia inconclusa:** los fallos de escritura `resolve --out` y de E/S del almacén en `confirm-fixture` devuelven exit 3 (inconcluso), no 4 (rechazado).
+- **Runner ligado al fd:** el artefacto resuelto se abre una sola vez; el mismo fd se estatifica y hashea (sin carrera path/stat), y se ejecuta el inodo verificado: ELF por `/proc/self/fd/<raw>` y scripts por copia privada verificada; recheck `stat_fd` tras el spawn para detectar modificación in-place; el fd se cierra en todas las salidas.
+
+Detalle completo en `docs/progress/0.2.0.md` (secciones Ronda 5–9) y `CHANGELOG.md`.
 
 ---
 
