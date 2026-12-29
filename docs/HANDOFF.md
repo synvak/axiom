@@ -3,7 +3,7 @@
 **Fecha:** 2026-12-29  
 **Rama activa (PR en curso):** `feat/f02-intent-memory`  
 **Base limpia (`main` / `origin/main`):** `b526386` (NO tocar ni fusionar a `main` hasta cerrar la puerta de calidad)  
-**Último commit de código en la rama:** `9688b35` (Ronda 7)  
+**Último commit de código en la rama:** `027dacb` (Ronda 8)  
 **Compilador obligatorio:** Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`)
 
 ---
@@ -19,15 +19,16 @@
 - **Ronda 5 (auto-revisión ciega propia sobre `784f545`):** 0C / 4 altos únicos / ~9 medios únicos / ~8 bajos (contrato `ax-json-1`, `write_some` con topes vivos, lock del almacén nunca desenlazado + recarga dentro del lock, escritura de evidencia en store producción, `approval_source/2` firmada Ed25519 con clave pública out-of-band, `events.prev.json` ausente/vacío, escrituras durables, deadline 120 s, presupuesto de verify, flags huérfanos de resolve) → **corregidos y commiteados en `6d9b2d5`**.
 - **Ronda 6 (auto-revisión ciega propia sobre `6d9b2d5`):** presupuestos guía 05 (10 000 invocaciones por defecto hasta 3 000 000 con `--max-invocations`, `--deadline-ms`, 256 candidatos de reducción, 3 000 invocaciones secundarias, 256 MiB retenidos), referencia `run_id` del informe resoluble por `replay/resolve --run`, marcador físico de store solo-evidencia fixture, orden de publicación log→marcadores y registro durable 0600, backfill legacy, `prev == current`, terminación del grupo de procesos en éxito normal, workdir privado único, preflight de deadline y verify parcial con `skipped` → **corregidos y commiteados en `ec65f1b`** con tests de regresión.
 - **Ronda 7 (auto-revisión ciega propia sobre `ec65f1b`/`9191e29`):** evidencia parcial conserva `skipped` en `recording/1` y `verification/1` (replay/resolve sin falsos verdes), límites de 16 MiB para grabaciones/evidencia/log de decisiones con 1 MiB y profundidad 32 por valor embebido (sobres admiten contenedor sin rechazar valores válidos), aislamiento fixture completo (metadatos fixture en `--recorded`, `replay --store` exige `--fixture-demo`, `resolve --recorded` legible, marcador tras bundle válido y upgrade a marcador de decisión), catálogo máximo 256 sujetos y pinning solo de seleccionados con deadline y un solo hash por intento, `run_id`/`evidence_id` en informes de texto, `--deadline-ms` acotado a 120000 ms, directorios 0700/locks y propuestas 0600, witness huérfano rechazado en put idempotente, origen correcto en vista privada y summaries de replay observation-only recomputados, perfil degradado de memoria/supervisión declarado → **corregidos y commiteados en `9688b35`** con tests de regresión.
+- **Ronda 8 (auto-revisión ciega propia sobre `9688b35`/`8924f8c`):** metadatos hermanos `recording_meta/1` importados son no confiables (I03/I07): sus `active_rules` nunca conceden autoridad de expectativa en compare/replay/resolve; replay importado queda observation-only y `verification/1` exige reglas de un decision store confiable; `recording/1` vuelve a ser contrato cerrado (sin `skipped`; cobertura parcial en `recording_meta/1` y `verification/1`); límites de 1 MiB por valor embebido (no por caso) manteniendo sobre de 16 MiB; directorios existentes gestionados 0700 reales (sin symlinks), locks existentes 0600 regulares y recheck en creación concurrente; topes de 16 MiB compartidos para evidencia/metadatos/witness/propuesta/approval; compare/verify conservan el caso ejecutado al exceder presupuesto retenido y cuentan solo casos nunca iniciados como `skipped`; replay `--store` verifica el marcador físico fixture y rechaza evidencia producción en store fixture incluso con `--fixture-demo`; `resolve --recorded` con metadatos fixture exige `--fixture-demo`; carga lineal del log de decisiones y ordenación `O(n log n)` en verify; validación pre-publicación con parser estricto; tope `report/1` de `planned` (3 000 000) → **corregidos y commiteados en `027dacb`** con tests de regresión.
 - **Estado local (verificado tras los últimos tests):**
   - `blood check` → `ok: check`
   - `blood lint` → `ok: 0 lint findings`
-  - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=137 executed=137 passed=137 failed=0 skipped=0 refused=0`
+  - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=143 executed=143 passed=143 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
 - **Pendiente antes de fusionar a `main`:**
-  1. Relanzar auto-revisión adversarial ciega sobre el HEAD resultante (`9688b35`) y repetir hasta 0C/0A/0M.
-  3. Revisión adversarial ciega externa (modelo indicado por el usuario).
-  4. Actualizar PR hacia `main` y fusionar solo con CI verde.
+  1. Relanzar auto-revisión adversarial ciega sobre el HEAD resultante (`027dacb`) y repetir hasta 0C/0A/0M.
+  2. Revisión adversarial ciega externa (modelo indicado por el usuario).
+  3. Actualizar PR hacia `main` y fusionar solo con CI verde.
 
 ---
 
@@ -69,7 +70,17 @@
 - **Privacidad/CLI:** `--deadline-ms` máximo 120000 ms; directorios 0700, locks y propuestas `--out` 0600; `run_id`/`evidence_id` en informes de texto; origen correcto en inbox; summaries observation-only recomputados; witness huérfano rechazado en put idempotente.
 - **Perfil degradado:** documentado que Blood std no impone cgroup/rlimit de memoria ni captura descendientes con `setsid`; usar aislamiento OS y binarios de confianza.
 
-Detalle completo en `docs/progress/0.2.0.md` (secciones Ronda 5 y Ronda 6) y `CHANGELOG.md`.
+## 3d. Resumen de correcciones de Ronda 8 (commit `027dacb`)
+
+- **Metadatos importados no confiables (I03/I07):** `recording_meta/1` hermano de `--recorded` es dato importado; sus `active_rules` no conceden autoridad en compare/replay/resolve. Replay importado es observation-only (inconcluso forzado) y `verification/1` requiere reglas activas de un decision store confiable.
+- **Contrato cerrado `recording/1`:** sin campo `skipped` (coincide con `contratos/recording.schema.json`); cobertura parcial en `recording_meta/1` y `verification/1`, preservada en store/replay. Límites por valor embebido (`MAX_JSON_BYTES`), no por caso completo; sobre documental 16 MiB.
+- **Endurecimiento de almacén:** directorios gestionados existentes reales 0700 (symlinks rechazados), locks existentes 0600 regulares, recheck en creación concurrente; `MemFs` sin bits POSIX sigue soportado.
+- **Límites y contabilidad de campaña:** witness/evidencia/metadatos/propuesta/approval comparten tope 16 MiB; compare/verify se detienen antes de superar el tope documental y conservan el caso ejecutado aunque exceda el presupuesto retenido (solo los nunca iniciados cuentan como `skipped`).
+- **Aislamiento fixture en replay:** `replay --store` verifica el marcador físico fixture y rechaza evidencia producción en store fixture incluso con `--fixture-demo`; `resolve --recorded` con metadatos fixture exige `--fixture-demo`.
+- **Escala/límites:** carga lineal del log (`EventLogLoadState`, mapa ordenado), ordenación `O(n log n)` en verify, validación pre-publicación con parser estricto y tope `report/1` de `planned` (3 000 000).
+- **Tests r8:** esquema cerrado/límites por valor, permisos/symlink/lock de almacén, framing LF con entrada de tamaño máximo, retención de caso ejecutado sobre presupuesto en compare/verify, rechazo de evidencia producción en store fixture, y metadatos hermanos no confiables.
+
+Detalle completo en `docs/progress/0.2.0.md` (secciones Ronda 5–8) y `CHANGELOG.md`.
 
 ---
 

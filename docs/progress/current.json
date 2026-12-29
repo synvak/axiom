@@ -3,7 +3,7 @@
   "active": "0.2.0",
   "status": "in_review",
   "last_verified": "0.1.9",
-  "revision": "feat/f02-intent-memory@9688b35",
+  "revision": "feat/f02-intent-memory@027dacb",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -13,7 +13,8 @@
     "Round 4 self blind reviews on eec595d: 14 findings -> fixed in 784f545 with regression tests (106/106 passed)",
     "Round 5 self blind reviews on 784f545: 0C / 4 unique High / ~9 unique Medium / ~8 Low (ax-json-1 contract, write_some live bounds, lock inode relinking/stale snapshot, read-only production writes, signed approval source, prev generation, durable writes, campaign deadline, verify budget, orphan resolve flags) -> all C/A/M fixed in working tree with regression tests; check ok, lint 0 findings, test 115/115 passed (cold cache), build ok",
     "Round 6 self blind reviews on 6d9b2d5: guide-05 budgets (default 10000 essential invocations, configurable up to 3000000 via --max-invocations; 120 s --deadline-ms; 256 shrink candidates/finding, 3000 secondary invocations; 256 MiB retained), report run_id -> evidence reference aliases for replay/resolve --run, physical fixture marker for evidence-only stores with production isolation, robust 0600 durable_write_private + commit-order markers after log publish, legacy .initialized/marker backfill, prev==current interrupted-backup recovery, normal-completion process-group termination, private unique attempt workdirs, pre-expiry checks, verify deadline before pinning with partial/skipped accounting -> all fixed in ec65f1b with regression tests; check ok, lint 0 findings, test 127/127 passed (cold cache), build ok",
-    "Round 7 self blind reviews on ec65f1b/9191e29: partial evidence skipped persisted, 16 MiB recording/evidence/decision-log limits with 1 MiB/32-depth embedded values and envelope depth, complete fixture isolation (recorded metadata, replay --fixture-demo, resolve recorded, marker ordering/upgrade), catalog cap 256 + selected pinning/deadline/single hash, text report run_id/evidence_id, deadline max 120000, 0700/0600 private dirs/locks/proposals, orphan witness rejection, resolve origin and observation-only summaries, degraded memory/supervision profile documented -> all fixed in 9688b35 with regression tests; check ok, lint 0 findings, test 137/137 passed (cold cache), build ok"
+    "Round 7 self blind reviews on ec65f1b/9191e29: partial evidence skipped persisted, 16 MiB recording/evidence/decision-log limits with 1 MiB/32-depth embedded values and envelope depth, complete fixture isolation (recorded metadata, replay --fixture-demo, resolve recorded, marker ordering/upgrade), catalog cap 256 + selected pinning/deadline/single hash, text report run_id/evidence_id, deadline max 120000, 0700/0600 private dirs/locks/proposals, orphan witness rejection, resolve origin and observation-only summaries, degraded memory/supervision profile documented -> all fixed in 9688b35 with regression tests; check ok, lint 0 findings, test 137/137 passed (cold cache), build ok",
+    "Round 8 self blind reviews on 9688b35/8924f8c: untrusted imported recording_meta/1 never grants rule authority (replay observation-only, verification/1 requires trusted decision store), recording/1 closed contract without skipped (partial coverage in recording_meta/1 and verification/1), per-value 1 MiB limits with 16 MiB document envelopes, private existing store dirs/locks and symlink rejection, shared 16 MiB witness/evidence/meta/proposal/approval caps, executed-over-budget cases retained with only never-started skipped, fixture marker cross-check in replay --store, fixture metadata requires --fixture-demo in resolve --recorded, linear decision-log load/active fold and O(n log n) verify sorting, pre-publish strict parse validation, report/1 planned cap 3000000 -> all fixed in 027dacb with regression tests; check ok, lint 0 findings, test 143/143 passed (cold cache), build ok"
   ],
   "open_questions": [],
   "external_gates": [
@@ -21,5 +22,5 @@
     "External blind adversarial review (next round, model indicated by user) on the next HEAD",
     "Update PR to main and merge only after CI green and external review clean"
   ],
-  "next_action": "Relanzar auto-revisión adversarial ciega sobre 9688b35 hasta 0C/0A/0M, luego revisión externa y actualizar PR a main. Leer docs/HANDOFF.md."
+  "next_action": "Relanzar auto-revisión adversarial ciega sobre 027dacb hasta 0C/0A/0M, luego revisión externa y actualizar PR a main. Leer docs/HANDOFF.md."
 }
