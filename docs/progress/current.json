@@ -1,17 +1,18 @@
 {
   "format": "progress/1",
-  "active": "0.0.3",
+  "active": "0.0.4",
   "status": "active",
-  "last_verified": "0.0.2",
+  "last_verified": "0.0.3",
   "revision": "pending-commit",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "0.0.1: E001, E002, ADR-004 verified",
-    "0.0.2: blood check, blood lint (0 findings), blood test (2/2), binary E003 & E004 from empty dir"
+    "0.0.2: E003, E004 verified",
+    "0.0.3: blood check, blood lint (0 findings), blood test (5/5), E005 & E006 verified"
   ],
   "open_questions": [],
   "external_gates": [
     "Publicación externa y git push requieren autorización explícita del usuario"
   ],
-  "next_action": "Implementar 0.0.3 · Lector de valores (strict-int-v1, duplicados tras escapes, límites de entero y profundidad, E005, E006)."
+  "next_action": "Implementar 0.0.4 · Diferencia estructural (canonización ax-json-1, JSON Pointer RFC 6901, primera diferencia tipada, E007, E008)."
 }

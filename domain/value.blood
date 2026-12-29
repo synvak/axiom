@@ -1,0 +1,440 @@
+namespace axiom
+
+pub const STRICT_INT_MIN: i64 = -9007199254740991
+pub const STRICT_INT_MAX: i64 = 9007199254740991
+pub const STRICT_INT_MAX_U64: u64 = 9007199254740991
+pub const MAX_JSON_BYTES: u64 = 1048576
+pub const MAX_JSON_DEPTH: u64 = 32
+pub const MAX_JSON_NODES: u64 = 65536
+pub const MAX_STRING_BYTES: u64 = 65536
+
+@derive(Eq)
+pub struct ObjectEntry {
+    pub key: str
+    pub value: Value
+}
+
+@derive(Eq)
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Str(str)
+    Array(Vec<Value>)
+    Object(Vec<ObjectEntry>)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParseErrorKind {
+    EmptyInput
+    Utf8Bom
+    InvalidUtf8
+    InputTooLarge
+    MaxDepthExceeded
+    MaxNodesExceeded
+    StringTooLarge
+    InvalidSyntax
+    InvalidNumber
+    IntOutOfRange
+    InvalidEscape
+    InvalidSurrogate
+    UnescapedControl
+    DuplicateKey
+    TrailingData
+}
+
+@derive(Eq, Show)
+pub struct ParseError {
+    pub kind: ParseErrorKind
+    pub offset: u64
+    pub message: str
+}
+
+@derive(Copy)
+priv struct ParserState {
+    pos: u64
+    nodes: u64
+}
+
+priv fn err(kind: ParseErrorKind, offset: u64, message: str) -> ParseError {
+    ParseError { kind, offset, message: message.clone() }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn skip_ws(data: [u8], mut st: ParserState) {
+    while st.pos < data.len() && is_ws(data[st.pos]) {
+        st.pos += 1
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u32())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 55u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 87u8).to_u32())
+    }
+    .None
+}
+
+priv fn parse_hex4(data: [u8], mut st: ParserState) -> u32 fails { ParseError } {
+    if st.pos + 4 > data.len() {
+        fail err(.InvalidEscape, st.pos, "truncated unicode escape")
+    }
+    let acc: u32 = 0
+    for i in 0..4 {
+        let .Some(d) = hex_val(data[st.pos + i]) else {
+            fail err(.InvalidEscape, st.pos + i, "invalid hex digit in unicode escape")
+        }
+        acc = acc * 16 + d
+    }
+    st.pos += 4
+    acc
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32, offset: u64) fails { ParseError } {
+    if cp <= 127 {
+        if out.len() + 1 > MAX_STRING_BYTES {
+            fail err(.StringTooLarge, offset, "decoded string exceeds 65536 bytes")
+        }
+        out.push_byte(cp.to_u8())
+        return ()
+    }
+    if cp <= 2047 {
+        if out.len() + 2 > MAX_STRING_BYTES {
+            fail err(.StringTooLarge, offset, "decoded string exceeds 65536 bytes")
+        }
+        out.push_byte((192 + (cp / 64)).to_u8())
+        out.push_byte((128 + (cp % 64)).to_u8())
+        return ()
+    }
+    if cp <= 65535 {
+        if out.len() + 3 > MAX_STRING_BYTES {
+            fail err(.StringTooLarge, offset, "decoded string exceeds 65536 bytes")
+        }
+        out.push_byte((224 + (cp / 4096)).to_u8())
+        out.push_byte((128 + ((cp / 64) % 64)).to_u8())
+        out.push_byte((128 + (cp % 64)).to_u8())
+        return ()
+    }
+    if out.len() + 4 > MAX_STRING_BYTES {
+        fail err(.StringTooLarge, offset, "decoded string exceeds 65536 bytes")
+    }
+    out.push_byte((240 + (cp / 262144)).to_u8())
+    out.push_byte((128 + ((cp / 4096) % 64)).to_u8())
+    out.push_byte((128 + ((cp / 64) % 64)).to_u8())
+    out.push_byte((128 + (cp % 64)).to_u8())
+}
+
+priv fn parse_string(data: [u8], mut st: ParserState) -> str fails { ParseError } {
+    let start = st.pos
+    if st.pos >= data.len() || data[st.pos] != 34u8 {
+        fail err(.InvalidSyntax, st.pos, "expected '\"'")
+    }
+    st.pos += 1
+    let out = std.bytes.Bytes.new()
+    while st.pos < data.len() {
+        let b = data[st.pos]
+        if b == 34u8 {
+            st.pos += 1
+            let s = try { out.to_str()? } catch {
+                std.Malformed { .. } => fail err(.InvalidUtf8, start, "invalid UTF-8 in decoded string")
+            }
+            return s
+        }
+        if b < 32u8 {
+            fail err(.UnescapedControl, st.pos, "unescaped control character in string")
+        }
+        if b == 92u8 {
+            let esc_off = st.pos
+            st.pos += 1
+            if st.pos >= data.len() {
+                fail err(.InvalidEscape, esc_off, "unterminated escape sequence")
+            }
+            let esc = data[st.pos]
+            st.pos += 1
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 {
+                if out.len() + 1 > MAX_STRING_BYTES {
+                    fail err(.StringTooLarge, esc_off, "decoded string exceeds 65536 bytes")
+                }
+                out.push_byte(esc)
+            } else if esc == 98u8 {
+                if out.len() + 1 > MAX_STRING_BYTES {
+                    fail err(.StringTooLarge, esc_off, "decoded string exceeds 65536 bytes")
+                }
+                out.push_byte(8u8)
+            } else if esc == 102u8 {
+                if out.len() + 1 > MAX_STRING_BYTES {
+                    fail err(.StringTooLarge, esc_off, "decoded string exceeds 65536 bytes")
+                }
+                out.push_byte(12u8)
+            } else if esc == 110u8 {
+                if out.len() + 1 > MAX_STRING_BYTES {
+                    fail err(.StringTooLarge, esc_off, "decoded string exceeds 65536 bytes")
+                }
+                out.push_byte(10u8)
+            } else if esc == 114u8 {
+                if out.len() + 1 > MAX_STRING_BYTES {
+                    fail err(.StringTooLarge, esc_off, "decoded string exceeds 65536 bytes")
+                }
+                out.push_byte(13u8)
+            } else if esc == 116u8 {
+                if out.len() + 1 > MAX_STRING_BYTES {
+                    fail err(.StringTooLarge, esc_off, "decoded string exceeds 65536 bytes")
+                }
+                out.push_byte(9u8)
+            } else if esc == 117u8 {
+                let code = parse_hex4(data, mut st)?
+                if code >= 55296 && code <= 56319 {
+                    if st.pos + 2 > data.len() || data[st.pos] != 92u8 || data[st.pos + 1] != 117u8 {
+                        fail err(.InvalidSurrogate, esc_off, "lone high surrogate")
+                    }
+                    st.pos += 2
+                    let low = parse_hex4(data, mut st)?
+                    if low < 56320 || low > 57343 {
+                        fail err(.InvalidSurrogate, esc_off, "invalid low surrogate")
+                    }
+                    let combined = 65536 + (code - 55296) * 1024 + (low - 56320)
+                    push_utf8_cp(mut out, combined, esc_off)?
+                } else if code >= 56320 && code <= 57343 {
+                    fail err(.InvalidSurrogate, esc_off, "lone low surrogate")
+                } else {
+                    push_utf8_cp(mut out, code, esc_off)?
+                }
+            } else {
+                fail err(.InvalidEscape, esc_off, "invalid escape character")
+            }
+        } else {
+            if out.len() + 1 > MAX_STRING_BYTES {
+                fail err(.StringTooLarge, st.pos, "decoded string exceeds 65536 bytes")
+            }
+            out.push_byte(b)
+            st.pos += 1
+        }
+    }
+    fail err(.InvalidSyntax, start, "unterminated string")
+}
+
+priv fn parse_number(data: [u8], mut st: ParserState) -> Value fails { ParseError } {
+    let start = st.pos
+    let neg = false
+    if st.pos < data.len() && data[st.pos] == 45u8 {
+        neg = true
+        st.pos += 1
+    }
+    if st.pos >= data.len() || !is_digit(data[st.pos]) {
+        fail err(.InvalidNumber, start, "expected digit in integer")
+    }
+    let mag: u64 = 0
+    if data[st.pos] == 48u8 {
+        st.pos += 1
+        if st.pos < data.len() && is_digit(data[st.pos]) {
+            fail err(.InvalidNumber, start, "leading zero in integer")
+        }
+    } else {
+        while st.pos < data.len() && is_digit(data[st.pos]) {
+            let d = (data[st.pos] - 48u8).to_u64()
+            if mag > (STRICT_INT_MAX_U64 - d) / 10 {
+                fail err(.IntOutOfRange, start, "integer outside strict-int-v1 range")
+            }
+            mag = mag * 10 + d
+            st.pos += 1
+        }
+    }
+    if st.pos < data.len() {
+        let next = data[st.pos]
+        if next == 46u8 || next == 101u8 || next == 69u8 {
+            fail err(.InvalidNumber, st.pos, "fractions and exponents are forbidden in strict-int-v1")
+        }
+    }
+    if mag == 0 {
+        return Value.Int(0)
+    }
+    let signed = mag.to_i64()
+    if neg {
+        Value.Int(0 - signed)
+    } else {
+        Value.Int(signed)
+    }
+}
+
+priv fn compare_str_bytes(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let min_len = if al < bl { al } else { bl }
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn match_literal(data: [u8], mut st: ParserState, lit: str) -> bool {
+    let n = lit.len()
+    if st.pos + n > data.len() {
+        return false
+    }
+    for i in 0..n {
+        if data[st.pos + i] != lit.byte(i) {
+            return false
+        }
+    }
+    st.pos += n
+    true
+}
+
+priv fn parse_value(data: [u8], mut st: ParserState, depth: u64) -> Value fails { ParseError } {
+    if depth > MAX_JSON_DEPTH {
+        fail err(.MaxDepthExceeded, st.pos, "JSON nesting exceeds maximum depth 32")
+    }
+    skip_ws(data, mut st)
+    if st.pos >= data.len() {
+        fail err(.InvalidSyntax, st.pos, "unexpected end of input")
+    }
+    st.nodes += 1
+    if st.nodes > MAX_JSON_NODES {
+        fail err(.MaxNodesExceeded, st.pos, "JSON node count exceeds 65536")
+    }
+
+    let b = data[st.pos]
+    if b == 110u8 {
+        if match_literal(data, mut st, "null") {
+            return Value.Null
+        }
+        fail err(.InvalidSyntax, st.pos, "invalid literal")
+    }
+    if b == 116u8 {
+        if match_literal(data, mut st, "true") {
+            return Value.Bool(true)
+        }
+        fail err(.InvalidSyntax, st.pos, "invalid literal")
+    }
+    if b == 102u8 {
+        if match_literal(data, mut st, "false") {
+            return Value.Bool(false)
+        }
+        fail err(.InvalidSyntax, st.pos, "invalid literal")
+    }
+    if b == 34u8 {
+        let s = parse_string(data, mut st)?
+        return Value.Str(move s)
+    }
+    if b == 45u8 || is_digit(b) {
+        return parse_number(data, mut st)?
+    }
+    if b == 91u8 {
+        st.pos += 1
+        skip_ws(data, mut st)
+        let items: Vec<Value> = []
+        if st.pos < data.len() && data[st.pos] == 93u8 {
+            st.pos += 1
+            return Value.Array(move items)
+        }
+        loop () {
+            let elem = parse_value(data, mut st, depth + 1)?
+            items.push(move elem)
+            skip_ws(data, mut st)
+            if st.pos >= data.len() {
+                fail err(.InvalidSyntax, st.pos, "unterminated array")
+            }
+            if data[st.pos] == 93u8 {
+                st.pos += 1
+                return Value.Array(move items)
+            }
+            if data[st.pos] != 44u8 {
+                fail err(.InvalidSyntax, st.pos, "expected ',' or ']' in array")
+            }
+            st.pos += 1
+        }
+    }
+    if b == 123u8 {
+        st.pos += 1
+        skip_ws(data, mut st)
+        let entries: Vec<ObjectEntry> = []
+        if st.pos < data.len() && data[st.pos] == 125u8 {
+            st.pos += 1
+            return Value.Object(move entries)
+        }
+        let seen: Set<str> = Set.new()
+        loop () {
+            skip_ws(data, mut st)
+            let key_off = st.pos
+            let key = parse_string(data, mut st)?
+            if !seen.insert(key.clone()) {
+                fail err(.DuplicateKey, key_off, "duplicate object key after escape decoding")
+            }
+            skip_ws(data, mut st)
+            if st.pos >= data.len() || data[st.pos] != 58u8 {
+                fail err(.InvalidSyntax, st.pos, "expected ':' after object key")
+            }
+            st.pos += 1
+            let val = parse_value(data, mut st, depth + 1)?
+            entries.push(ObjectEntry { key: move key, value: move val })
+            skip_ws(data, mut st)
+            if st.pos >= data.len() {
+                fail err(.InvalidSyntax, st.pos, "unterminated object")
+            }
+            if data[st.pos] == 125u8 {
+                st.pos += 1
+                entries.sort_by { a, b => compare_str_bytes(a.key, b.key) }
+                return Value.Object(move entries)
+            }
+            if data[st.pos] != 44u8 {
+                fail err(.InvalidSyntax, st.pos, "expected ',' or '}' in object")
+            }
+            st.pos += 1
+        }
+    }
+    fail err(.InvalidSyntax, st.pos, "unexpected token")
+}
+
+priv fn parse_strict_json_bytes(input: [u8]) -> Value fails { ParseError } {
+    if input.len() > MAX_JSON_BYTES {
+        fail err(.InputTooLarge, MAX_JSON_BYTES, "input exceeds 1 MiB limit")
+    }
+    if input.len() >= 3 && input[0] == 239u8 && input[1] == 187u8 && input[2] == 191u8 {
+        fail err(.Utf8Bom, 0, "UTF-8 BOM is forbidden in strict-int-v1")
+    }
+    try {
+        std.bytes.validate_utf8(input)?
+    } catch {
+        std.Malformed { .. } => fail err(.InvalidUtf8, 0, "input is not valid UTF-8")
+    }
+    let st = ParserState { pos: 0, nodes: 0 }
+    skip_ws(input, mut st)
+    if st.pos >= input.len() {
+        fail err(.EmptyInput, st.pos, "empty JSON input")
+    }
+    let val = parse_value(input, mut st, 0)?
+    skip_ws(input, mut st)
+    if st.pos < input.len() {
+        fail err(.TrailingData, st.pos, "trailing tokens after JSON document")
+    }
+    val
+}
+
+priv fn parse_strict_json(input: str) -> Value fails { ParseError } {
+    parse_strict_json_bytes(std.bytes.of_str(input))?
+}

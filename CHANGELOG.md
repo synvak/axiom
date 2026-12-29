@@ -3,6 +3,10 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.0.3] - 2026-12-29
+### Added
+- Strict JSON value reader (`strict-int-v1`) in `domain/value.blood` with zero-loss 53-bit integer bounds, `-0` normalization, duplicate-key rejection after escape decoding, UTF-16 surrogate pair decoding, UTF-8 BOM rejection, and depth/node/size/string limits (E005, E006).
+
 ## [0.0.2] - 2026-12-29
 ### Added
 - Blood package `axiom` (`package.blood`) with explicit host capabilities (`Stdio`, `Env`, `Fs`, `Process`, `Clock`).

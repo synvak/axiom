@@ -1,0 +1,92 @@
+namespace axiom
+
+priv fn expect_parse_err(input: str, expected: ParseErrorKind) {
+    let res = try parse_strict_json(input)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == expected
+    }
+}
+
+test "e005_duplicate_keys_via_escapes_rejected" {
+    expect_parse_err("{\"a\":1,\"a\":2}", .DuplicateKey)
+    expect_parse_err("{\"a\":1,\"\\u0061\":2}", .DuplicateKey)
+    expect_parse_err("{\"\\u0061\":1,\"a\":2}", .DuplicateKey)
+}
+
+test "e006_strict_int_bounds_and_normalization" {
+    let max_v = parse_strict_json("9007199254740991")?
+    assert max_v == Value.Int(9007199254740991)
+
+    let min_v = parse_strict_json("-9007199254740991")?
+    assert min_v == Value.Int(-9007199254740991)
+
+    let neg_zero = parse_strict_json("-0")?
+    assert neg_zero == Value.Int(0)
+
+    expect_parse_err("9007199254740992", .IntOutOfRange)
+    expect_parse_err("-9007199254740992", .IntOutOfRange)
+    expect_parse_err("1.0", .InvalidNumber)
+    expect_parse_err("1e0", .InvalidNumber)
+    expect_parse_err("1E2", .InvalidNumber)
+    expect_parse_err("01", .InvalidNumber)
+    expect_parse_err("-01", .InvalidNumber)
+}
+
+test "strict_json_escapes_surrogates_and_limits" {
+    // Valid surrogate pair U+1F600 (😀) = \uD83D\uDE00
+    let emoji = parse_strict_json("\"\\uD83D\\uDE00\"")?
+    assert emoji == Value.Str("😀")
+
+    // Lone surrogates rejected
+    expect_parse_err("\"\\uD800\"", .InvalidSurrogate)
+    expect_parse_err("\"\\uDC00\"", .InvalidSurrogate)
+    expect_parse_err("\"\\uD83D\\u0041\"", .InvalidSurrogate)
+
+    // Unescaped control char rejected
+    expect_parse_err("\"a\nb\"", .UnescapedControl)
+
+    // Trailing data rejected
+    expect_parse_err("123 456", .TrailingData)
+
+    // UTF-8 BOM rejected
+    let bom_bytes: Vec<u8> = [239u8, 187u8, 191u8, 48u8]
+    let res = try parse_strict_json_bytes(bom_bytes)
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .Utf8Bom
+    }
+
+    // Depth 32 allowed (root at depth 0, 0 at depth 32), depth 33 rejected
+    let ok32 = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+    let _ = parse_strict_json(ok32)?
+    let bad33 = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+    expect_parse_err(bad33, .MaxDepthExceeded)
+
+    // Invalid UTF-8 bytes rejected
+    let bad_utf8: Vec<u8> = [255u8, 254u8]
+    let res2 = try parse_strict_json_bytes(bad_utf8)
+    match res2 {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .InvalidUtf8
+    }
+
+    // Empty, NaN, Infinity, +1, trailing comma rejected
+    expect_parse_err("", .EmptyInput)
+    expect_parse_err("   \n\t ", .EmptyInput)
+    expect_parse_err("NaN", .InvalidSyntax)
+    expect_parse_err("Infinity", .InvalidSyntax)
+    expect_parse_err("+1", .InvalidSyntax)
+    expect_parse_err("[1,]", .InvalidSyntax)
+
+    // Valid nested structure
+    let nested = parse_strict_json("{\"b\":true,\"a\":[null,false,-42,\"ok\"]}")?
+    match nested {
+        .Object(entries) => {
+            assert entries.len() == 2
+            assert entries[0].key == "a"
+            assert entries[1].key == "b"
+        }
+        _ => assert false
+    }
+}
