@@ -20,12 +20,13 @@
     "Round 11 focused self blind review on 31f1a86 (R9/R10 diff + runner/store/fixture-isolation/CLI/value-parser surfaces): 0 Critical / 0 High / 0 Medium; no code changes; check ok, lint 0 findings, test 148/148 passed (cold cache), build ok",
     "Round 12 external blind adversarial review (Gemini Neon Medium on 31f1a86): NO APTO 0C/2H/4M/2L (REV-A01..B02) -> ALL findings fixed in b1ee359 with 9 new regression tests (157 total): non-blocking no-follow bounded reads and store symlink rejection, inherited fd close-on-exec, uniform verification/1 handling and verify replay mode, SHA-256 pins/evidence digests/ids, read-only inspect command, ax-gen-1 sampler with dedup/exhaustion, evidence quota + deadline-aware pinning, O(n) contradiction index and single store load; check ok, lint 0 findings, test 157/157 passed (cold cache), build ok",
     "Round 13 external re-review (Gemini Neon Medium on b1ee359): all Round 12 findings verified fixed; 0C/0H/1M/1L residuals (REV2-M01 symlinked store dirs on read paths, REV2-B01 16 MiB evidence quota overflow) -> fixed in 5a38e2b with 2 regression tests (159 total): lstat real-0700 validation of store/decisions/evidence on every read path, retained prefix + skipped accounting + propagated evidence-limit diagnostic; check ok, lint 0 findings, test 159/159 passed (cold cache), build ok",
-    "Round 14 external re-review (Gemini Neon Medium on 5a38e2b): REV2-B01 and REV2-M01 (non-trailing-slash paths) verified fixed; 0C/0H/1M/0L residual REV3-M01 (store symlink validation bypass via trailing slash, '///' or '/.') -> fixed in 3e72c80 with 1 regression test (160 total): lexical std.path.normalize before every lstat/join across store validators, path builders and entry points for read and write paths, including symlinked decisions/ with trailing-slash root variants; check ok, lint 0 findings, test 160/160 passed (cold cache), build ok"
+    "Round 14 external re-review (Gemini Neon Medium on 5a38e2b): REV2-B01 and REV2-M01 (non-trailing-slash paths) verified fixed; 0C/0H/1M/0L residual REV3-M01 (store symlink validation bypass via trailing slash, '///' or '/.') -> fixed in 3e72c80 with 1 regression test (160 total): lexical std.path.normalize before every lstat/join across store validators, path builders and entry points for read and write paths, including symlinked decisions/ with trailing-slash root variants; check ok, lint 0 findings, test 160/160 passed (cold cache), build ok",
+    "Round 15 external re-review (Gemini Neon Medium on 3e72c80): APTO 0C/0H/0M/0L; REV3-M01 verified fixed by code and black-box (trailing slash, ///, /., /./, symlink+.. , dangling/file symlinks, linked decisions/evidence, valid real stores) with contract exit codes and no destination writes; check ok, lint 0 findings, test 160/160 passed, build ok"
   ],
   "open_questions": [],
   "external_gates": [
-    "Re-run external blind adversarial review (model indicated by user) on 3e72c80 after Round 14 fixes",
-    "Update PR to main and merge only after CI green and external review clean"
+    "External blind adversarial review on 3e72c80: APTO (0C/0H/0M/0L) — clean",
+    "Publish feat/f02-intent-memory, open/update PR to main and merge only after CI green"
   ],
-  "next_action": "Repetir la revisión adversarial ciega externa sobre 3e72c80; luego actualizar PR a main y fusionar solo con CI verde. Leer docs/HANDOFF.md."
+  "next_action": "Publicar la rama, crear el PR hacia main con descripción técnica y rondas adversarias, esperar CI verde y fusionar. Leer docs/HANDOFF.md."
 }

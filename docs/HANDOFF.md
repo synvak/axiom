@@ -26,14 +26,15 @@
 - **Ronda 12 (revisión adversarial ciega externa — Gemini Neon Medium sobre `31f1a86`):** veredicto inicial **NO APTO** con 0C / 2 Altos / 4 Medios / 2 Bajos (`REV-A01` FIFO + symlinks internos del almacén/locks, `REV-A02` fuga de descriptores heredados `fd>=3` a sujetos, `REV-M01` desajustes `verification/1` entre verify/replay/compare, `REV-M02` FNV-1a no criptográfico en identidad de binarios/evidencia/ids, `REV-M03` `inspect` no implementado, `REV-M04` generador SplitMix64 divergente de `ax-gen-1` y sin dedup/agotamiento, `REV-B01` cuota preventiva de evidencia/deadline en pinning, `REV-B02` contradicciones `O(n²)` y doble carga del almacén en resolve) → **todos corregidos y commiteados en `b1ee359`** con 9 tests de regresión nuevos.
 - **Ronda 13 (re-revisión adversarial ciega externa — Gemini Neon Medium sobre `b1ee359`):** confirmó corregidos `REV-A01`, `REV-A02`, `REV-M01..M04`, `REV-B01`, `REV-B02` y detectó 0C / 0A / 1 Medio / 1 Bajo residuales: `REV2-M01` (rutas de lectura seguían symlinks en directorios `<store>`, `decisions/`, `evidence/`) y `REV2-B01` (desbordamiento de la cuota de 16 MiB de evidencia descartaba el prefijo válido y ocultaba el motivo). → **corregidos y commiteados en `5a38e2b`** con 2 tests de regresión nuevos.
 - **Ronda 14 (re-revisión adversarial ciega externa — Gemini Neon Medium sobre `5a38e2b`):** confirmó corregidos `REV2-B01` y `REV2-M01` sin barra final, y detectó 0C / 0A / 1 Medio / 0B: `REV3-M01` (`--store <symlink>/`, `<symlink>///`, `<symlink>/.` evadían la validación `lstat` al resolver el enlace) → **corregido y commiteado en `3e72c80`** con normalización léxica (`std.path.normalize`) en validadores, helpers de rutas y puntos de entrada del almacén + test de regresión para lecturas y escrituras.
+- **Ronda 15 (re-revisión adversarial ciega externa — Gemini Neon Medium sobre `3e72c80`):** veredicto **APTO** — 0 Críticos / 0 Altos / 0 Medios / 0 Bajos; `blood check` ok, `blood lint` 0 findings, `blood test` 160/160 (cached 47), `blood build` ok; caja negra de `<symlink>/`, `<symlink>///`, `<symlink>/.`, `<symlink>/./`, `<symlink>/sub/..`, symlinks colgantes/a archivo, `decisions/`/`evidence/` enlazados y stores reales válidos conforme al contrato (`exit=4` lecturas, `exit=3` `confirm-fixture` por `IoFailure`), sin mutar destinos.
 - **Estado local (verificado tras los últimos tests):**
   - `blood check` → `ok: check`
   - `blood lint` → `ok: 0 lint findings`
   - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=160 executed=160 passed=160 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
 - **Pendiente antes de fusionar a `main`:**
-  1. Repetir la revisión adversarial ciega externa (modelo indicado por el usuario) sobre `3e72c80`.
-  2. Actualizar PR hacia `main` y fusionar solo con CI verde y revisión externa limpia.
+  1. Publicar la rama y crear/actualizar el PR hacia `main` con descripción técnica, rondas adversarias y estado de verificación.
+  2. Fusionar solo con CI verde y revisión externa limpia (Ronda 15 APTO).
 
 ---
 
