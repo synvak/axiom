@@ -3,7 +3,7 @@
 **Fecha:** 2026-12-29  
 **Rama activa (PR en curso):** `feat/f02-intent-memory`  
 **Base limpia (`main` / `origin/main`):** `b526386` (NO tocar ni fusionar a `main` hasta cerrar la puerta de calidad)  
-**Último commit de código en la rama:** `9191e29` (docs Ronda 6) + correcciones de Ronda 7 en el árbol de trabajo (pendientes de commit)  
+**Último commit de código en la rama:** `9688b35` (Ronda 7)  
 **Compilador obligatorio:** Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`)
 
 ---
@@ -18,15 +18,14 @@
 - **Ronda 4 (auto-revisión ciega propia sobre `eec595d`):** 14 hallazgos → corregidos y commiteados en `784f545` (106/106 tests).
 - **Ronda 5 (auto-revisión ciega propia sobre `784f545`):** 0C / 4 altos únicos / ~9 medios únicos / ~8 bajos (contrato `ax-json-1`, `write_some` con topes vivos, lock del almacén nunca desenlazado + recarga dentro del lock, escritura de evidencia en store producción, `approval_source/2` firmada Ed25519 con clave pública out-of-band, `events.prev.json` ausente/vacío, escrituras durables, deadline 120 s, presupuesto de verify, flags huérfanos de resolve) → **corregidos y commiteados en `6d9b2d5`**.
 - **Ronda 6 (auto-revisión ciega propia sobre `6d9b2d5`):** presupuestos guía 05 (10 000 invocaciones por defecto hasta 3 000 000 con `--max-invocations`, `--deadline-ms`, 256 candidatos de reducción, 3 000 invocaciones secundarias, 256 MiB retenidos), referencia `run_id` del informe resoluble por `replay/resolve --run`, marcador físico de store solo-evidencia fixture, orden de publicación log→marcadores y registro durable 0600, backfill legacy, `prev == current`, terminación del grupo de procesos en éxito normal, workdir privado único, preflight de deadline y verify parcial con `skipped` → **corregidos y commiteados en `ec65f1b`** con tests de regresión.
-- **Ronda 7 (auto-revisión ciega propia sobre `ec65f1b`/`9191e29`):** evidencia parcial conserva `skipped` en `recording/1` y `verification/1` (replay/resolve sin falsos verdes), límites de 16 MiB para grabaciones/evidencia/log de decisiones con 1 MiB y profundidad 32 por valor embebido (sobres admiten contenedor sin rechazar valores válidos), aislamiento fixture completo (metadatos fixture en `--recorded`, `replay --store` exige `--fixture-demo`, `resolve --recorded` legible, marcador tras bundle válido y upgrade a marcador de decisión), catálogo máximo 256 sujetos y pinning solo de seleccionados con deadline y un solo hash por intento, `run_id`/`evidence_id` en informes de texto, `--deadline-ms` acotado a 120000 ms, directorios 0700/locks y propuestas 0600, witness huérfano rechazado en put idempotente, origen correcto en vista privada y summaries de replay observation-only recomputados, perfil degradado de memoria/supervisión declarado → **corregidos en el árbol de trabajo con tests de regresión**, pendientes de commit.
+- **Ronda 7 (auto-revisión ciega propia sobre `ec65f1b`/`9191e29`):** evidencia parcial conserva `skipped` en `recording/1` y `verification/1` (replay/resolve sin falsos verdes), límites de 16 MiB para grabaciones/evidencia/log de decisiones con 1 MiB y profundidad 32 por valor embebido (sobres admiten contenedor sin rechazar valores válidos), aislamiento fixture completo (metadatos fixture en `--recorded`, `replay --store` exige `--fixture-demo`, `resolve --recorded` legible, marcador tras bundle válido y upgrade a marcador de decisión), catálogo máximo 256 sujetos y pinning solo de seleccionados con deadline y un solo hash por intento, `run_id`/`evidence_id` en informes de texto, `--deadline-ms` acotado a 120000 ms, directorios 0700/locks y propuestas 0600, witness huérfano rechazado en put idempotente, origen correcto en vista privada y summaries de replay observation-only recomputados, perfil degradado de memoria/supervisión declarado → **corregidos y commiteados en `9688b35`** con tests de regresión.
 - **Estado local (verificado tras los últimos tests):**
   - `blood check` → `ok: check`
   - `blood lint` → `ok: 0 lint findings`
   - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=137 executed=137 passed=137 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
 - **Pendiente antes de fusionar a `main`:**
-  1. Commitear las correcciones de Ronda 7 en `feat/f02-intent-memory`.
-  2. Relanzar auto-revisión adversarial ciega sobre el HEAD resultante y repetir hasta 0C/0A/0M.
+  1. Relanzar auto-revisión adversarial ciega sobre el HEAD resultante (`9688b35`) y repetir hasta 0C/0A/0M.
   3. Revisión adversarial ciega externa (modelo indicado por el usuario).
   4. Actualizar PR hacia `main` y fusionar solo con CI verde.
 
@@ -61,7 +60,7 @@
 - **Runner:** terminación del grupo de procesos en éxito normal, workdir privado único por intento, preflight de deadline y rechazo de trabajo ya vencido.
 - **Verify parcial:** deadline antes de pinning/hash; agotamiento conserva casos completados y cuenta el resto como `skipped` (exit 3), sin evidencia vacía.
 
-## 3c. Resumen de correcciones de Ronda 7 (en árbol antes de commit)
+## 3c. Resumen de correcciones de Ronda 7 (commit `9688b35`)
 
 - **Evidencia parcial honesta:** `recording/1` y `verification/1` admiten `skipped`; replay/resolve lo conservan; el caso que excede el presupuesto retenido no se retiene y cuenta como skipped junto al resto.
 - **Límites y sobres:** `MAX_RECORDING_BYTES=16 MiB` para grabaciones/evidencia/log de decisiones, 1 MiB y profundidad 32 por valor embebido (`value_depth_ok`), parser con profundidad de sobre y `validate_decision_event` valida tamaño/profundidad de valores.
