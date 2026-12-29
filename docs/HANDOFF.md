@@ -27,6 +27,7 @@
 - **Ronda 13 (re-revisión adversarial ciega externa — Gemini Neon Medium sobre `b1ee359`):** confirmó corregidos `REV-A01`, `REV-A02`, `REV-M01..M04`, `REV-B01`, `REV-B02` y detectó 0C / 0A / 1 Medio / 1 Bajo residuales: `REV2-M01` (rutas de lectura seguían symlinks en directorios `<store>`, `decisions/`, `evidence/`) y `REV2-B01` (desbordamiento de la cuota de 16 MiB de evidencia descartaba el prefijo válido y ocultaba el motivo). → **corregidos y commiteados en `5a38e2b`** con 2 tests de regresión nuevos.
 - **Ronda 14 (re-revisión adversarial ciega externa — Gemini Neon Medium sobre `5a38e2b`):** confirmó corregidos `REV2-B01` y `REV2-M01` sin barra final, y detectó 0C / 0A / 1 Medio / 0B: `REV3-M01` (`--store <symlink>/`, `<symlink>///`, `<symlink>/.` evadían la validación `lstat` al resolver el enlace) → **corregido y commiteado en `3e72c80`** con normalización léxica (`std.path.normalize`) en validadores, helpers de rutas y puntos de entrada del almacén + test de regresión para lecturas y escrituras.
 - **Ronda 15 (re-revisión adversarial ciega externa — Gemini Neon Medium sobre `3e72c80`):** veredicto **APTO** — 0 Críticos / 0 Altos / 0 Medios / 0 Bajos; `blood check` ok, `blood lint` 0 findings, `blood test` 160/160 (cached 47), `blood build` ok; caja negra de `<symlink>/`, `<symlink>///`, `<symlink>/.`, `<symlink>/./`, `<symlink>/sub/..`, symlinks colgantes/a archivo, `decisions/`/`evidence/` enlazados y stores reales válidos conforme al contrato (`exit=4` lecturas, `exit=3` `confirm-fixture` por `IoFailure`), sin mutar destinos.
+- **Ronda 17 (re-revisión adversarial ciega externa — Gemini Neon Medium sobre `d3caf83`):** veredicto **APTO** — 0 Críticos / 0 Altos / 0 Medios / 1 Bajo informativo (`REV5-B01`: falta test unitario directo de `argv[0]` basename/intersección con `observe_subject_process`; no bloqueante para 0.2.0). Caja negra verificó basename preservado directo y vía symlink, `leaked_fds == 0`, `stat(argv[0])` ENOENT tras exec (CLOEXEC), nombres ELF raros/200 chars/colisiones, cleanup 0 `/tmp/axiom_attempt_*`, `/bin/cat`, binarios propios, scripts y rechazo de store symlink `REV3-M01`.
 - **Ronda 16 (hallazgo de CI en PR #1 — Ubuntu 26.04 rust-coreutils):** el runner ejecutaba ELF con `argv[0] = /proc/self/fd/<raw>`; rust-coreutils exige que el basename de `argv[0]` coincida con `/proc/self/exe` y rechazaba `/bin/cat` y `/bin/echo` con `Security violation: Requested utility ... does not match executable name`, vaciando stdout en campañas y rompiendo 2 tests. Corregido en `d3caf83`: symlink privado en workdir 0700 con el basename del binario resuelto apuntando a `/proc/self/fd/<raw>`, preservando `argv[0]` e identidad fd-bound sin copiar binarios; test de swap de path portado a `/bin/sh -c`. CI del PR #1 **verde** (check, lint, 160/160, smoke).
 - **Estado local (verificado tras los últimos tests):**
   - `blood check` → `ok: check`
@@ -35,8 +36,8 @@
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
   - CI GitHub Actions PR #1 (head `d3caf83`) → **verde** (check, lint, blood test 160/160, smoke)
 - **Pendiente antes de fusionar a `main`:**
-  1. Repetir la revisión adversarial ciega externa (modelo indicado por el usuario) sobre `d3caf83` tras el cambio de runner por CI.
-  2. Fusionar el PR #1 solo con CI verde y revisión externa limpia.
+  1. Fusionar el PR #1 con CI verde y revisión externa limpia (Rondas 15 y 17 APTO).
+  2. Registrar la fusión y verificar CI de `main`; dejar `REV5-B01` anotado como mejora futura no bloqueante.
 
 ---
 
