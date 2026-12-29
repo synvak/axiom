@@ -30,14 +30,15 @@
 - **Ronda 17 (re-revisión adversarial ciega externa — Gemini Neon Medium sobre `d3caf83`):** veredicto **APTO** — 0 Críticos / 0 Altos / 0 Medios / 1 Bajo informativo (`REV5-B01`: falta test unitario directo de `argv[0]` basename/intersección con `observe_subject_process`; no bloqueante para 0.2.0). Caja negra verificó basename preservado directo y vía symlink, `leaked_fds == 0`, `stat(argv[0])` ENOENT tras exec (CLOEXEC), nombres ELF raros/200 chars/colisiones, cleanup 0 `/tmp/axiom_attempt_*`, `/bin/cat`, binarios propios, scripts y rechazo de store symlink `REV3-M01`.
 - **Ronda 16 (hallazgo de CI en PR #1 — Ubuntu 26.04 rust-coreutils):** el runner ejecutaba ELF con `argv[0] = /proc/self/fd/<raw>`; rust-coreutils exige que el basename de `argv[0]` coincida con `/proc/self/exe` y rechazaba `/bin/cat` y `/bin/echo` con `Security violation: Requested utility ... does not match executable name`, vaciando stdout en campañas y rompiendo 2 tests. Corregido en `d3caf83`: symlink privado en workdir 0700 con el basename del binario resuelto apuntando a `/proc/self/fd/<raw>`, preservando `argv[0]` e identidad fd-bound sin copiar binarios; test de swap de path portado a `/bin/sh -c`. CI del PR #1 **verde** (check, lint, 160/160, smoke).
 - **Ronda 18 (dogfooding harness 0.2.x en `feat/dogfood-differential` sobre `35af454`):** AXIOM se audita a sí mismo con su propio `compare`/`inspect`/`replay`: corpus dorado de `inventario`/`descuentos`/`errores` (evidencia fixture verificada + replay con mismos recuentos) y auditoría diferencial del `canonical_json` de producción frente a una implementación independiente de `ax-json-1` (60 casos × 2 sujetos × 3 intentos = 360 intentos, `observed_ok`, 0 violaciones). Sujetos en `dogfood/{export,current,reference}.blood`, dominio en `tests/fixtures/dogfood_canon_schema.json`, tests en `dogfood_tests.blood`, comandos/datos persistentes en `dogfood/README.md`; CI/README/CONTRIBUTING/HANDOFF construyen los sujetos dogfood antes de la suite.
-- **Estado local (verificado tras Ronda 18):**
+- **Ronda 19 (revisión externa sobre `70c61ed` — Gemini Neon Medium):** veredicto inicial **NO APTO** (0C / 1A / 2M / 2B: `REV6-A01` release.yml sin sujetos dogfood; `REV6-M01` corpus dorado sin recuentos exactos ni paridad completa; `REV6-M02` schema dogfood con puntos ciegos; `REV6-B01` catálogo temporal no aislado; `REV6-B02` comentario/estado PR #1) → **corregidos en `908c631`**; re-revisión sobre `908c631` **APTO** (0C / 0A / 0M / 1B no bloqueante `REV7-B01`), corregido en `d8f378d` con paridad completa de `replay` en el test diferencial. Caja negra: 8/8 valores `a_text`, longitudes 0–4, extremos `±9007199254740991`, `{}`/`[]`, claves especiales y 8 mutantes `ax-json-1` detectados.
+- **Estado local (verificado tras Ronda 19):**
   - `blood check` → `ok: check`
   - `blood lint` → `ok: 0 lint findings`
   - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=162 executed=162 passed=162 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
-  - CI GitHub Actions PR #1 (head `d3caf83`) → **verde** (check, lint, blood test 160/160, smoke) y PR #1 fusionado en `main` (`35af454`)
+  - CI GitHub Actions PR #1 (head `d3caf83`) → **verde** y PR #1 fusionado en `main` (`35af454`)
 - **Pendiente antes de fusionar a `main`:**
-  1. Revisar `feat/dogfood-differential` (PR de dogfooding), CI verde y puerta de calidad.
+  1. Push de `d8f378d` en `feat/dogfood-differential`, CI verde del PR #2 y fusión.
   2. Mantener 0.2.0 en revisión; `REV5-B01` queda anotado como mejora futura no bloqueante.
 
 ---
