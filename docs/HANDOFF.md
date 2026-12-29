@@ -1,9 +1,9 @@
 # AXIOM — Documento de Handoff y Continuación
 
-**Fecha:** 2026-12-29  
-**Rama activa:** `main` tras fusión del PR #2 (`46e2d10`)  
-**Base limpia (`main` / `origin/main`):** `46e2d10` (PR #2 de dogfooding fusionado con CI verde)  
-**Último hito de código:** `feat/dogfood-differential` (Rondas 18–19 — dogfooding harness: corpus dorado + auditoría diferencial `ax-json-1` + revisión externa APTO; 162/162 tests)  
+**Fecha:** 2026-12-30  
+**Rama activa:** `feat/f03-application-services` (F03 · 0.2.1)  
+**Base limpia (`main` / `origin/main`):** `23464f1` (0.2.0 cerrado; PR #1/#2/#3 fusionados con CI verde)  
+**Último hito de código:** Ficha 021 — servicios de aplicación compartidos (`app/services.blood`), CLI conectada, CI endurecida; 166/166 tests  
 **Compilador obligatorio:** Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`)
 
 ---
@@ -11,7 +11,7 @@
 ## 1. Dónde estamos exactamente
 
 - **Fase F01 (`0.0.1`–`0.1.0`):** Completa y publicada como `v0.1.0` en `main` (CI verde).
-- **Fase F02 (`0.1.1`–`0.2.0`):** Implementada en la rama `feat/f02-intent-memory`.
+- **Fase F02 (`0.1.1`–`0.2.0`):** Completa y cerrada en `main` (`23464f1`); `REV5-B01` queda como mejora futura no bloqueante.
 - **Ronda 1** (`gpt-6.3-astra`, `medium`, sobre `6eca1e5`): 5C / 14A / 14M / 5B → 5C + P0/P1/P2 corregidos en `60a68e8`.
 - **Ronda 2** (`gpt-6.3-astra`, `medium`, sobre `60a68e8`): 0C / 8A / 10M / 3B → corregidos en `667b292`.
 - **Ronda 3 (auto-revisión ciega propia):** corregida y commiteada en `eec595d`.
@@ -38,9 +38,10 @@
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
   - CI GitHub Actions PR #2 (head `e881688`, incluye `908c631` y `d8f378d`) → **verde** (check, lint, test 162/162, smoke); PR #2 fusionado en `main` (`46e2d10`).
   - Revisión externa final: **APTO** en `908c631` (0C / 0A / 0M / 1B no bloqueante `REV7-B01`, corregido en `d8f378d`).
+- **Ronda 20 (cierre 0.2.0 y arranque F03 · 0.2.1):** 0.2.0/F02 **cerrado** en `main` (`23464f1`) tras PR #1 (F02), PR #2 (dogfooding, revisión externa APTO) y PR #3 (docs), CI verde y 162 tests al cierre. En `feat/f03-application-services`: Ficha 021 extrae cinco operaciones de aplicación con DTO cerrados en `app/services.blood` (`compare_implementations`, `find_counterexample`, `list_unresolved_decisions`, `verify_behavior`, `explain_difference`), conecta `compare`/`resolve`/`verify` de la CLI sin cambiar salidas y añade ensayos E041 (paridad clasificación interna vs CLI), E042 (error de serialización no modifica `decisions/events.json`) y cobertura de las cinco operaciones (`services_tests.blood`); CI endurecida (checkout pinneado por SHA, concurrencia, timeouts, cache fría forzada, validación JSON de fixtures/progress, smoke CLI de dogfooding, verificación SHA-256 del archivo de release). Versión local `0.2.1`, suite 166/166 cold.
 - **Pendiente:**
-  1. Mantener 0.2.0 en revisión; `REV5-B01` queda anotado como mejora futura no bloqueante.
-  2. Decidir cierre de 0.2.0 / arranque de F03 (`0.2.1`) según `docs/HANDOFF.md` y `docs/progress/current.json`.
+  1. Completar revisión/PR de `feat/f03-application-services` (Ficha 021) y continuar F03 por Ficha 022 (`0.2.2` perfil MCP y transporte stdio).
+  2. `REV5-B01` permanece como mejora futura no bloqueante.
 
 ---
 

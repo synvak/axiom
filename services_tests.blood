@@ -1,0 +1,215 @@
+namespace axiom
+
+priv fn svc_top_str(raw: str, key: str) -> str {
+    let parsed = try {
+        parse_strict_json(raw)?
+    } catch {
+        ParseError { .. } => return ""
+    }
+    match parsed {
+        .Object(entries) => match obj_field(entries, key) {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+priv fn svc_top_int(raw: str, key: str) -> i64 {
+    let parsed = try {
+        parse_strict_json(raw)?
+    } catch {
+        ParseError { .. } => return -1
+    }
+    match parsed {
+        .Object(entries) => match obj_field(entries, key) {
+            .Some(.Int(n)) => n
+            _ => -1
+        }
+        _ => -1
+    }
+}
+
+priv fn svc_counts_int(raw: str, key: str) -> i64 {
+    let parsed = try {
+        parse_strict_json(raw)?
+    } catch {
+        ParseError { .. } => return -1
+    }
+    match parsed {
+        .Object(entries) => match obj_field(entries, "counts") {
+            .Some(.Object(counts)) => match obj_field(counts, key) {
+                .Some(.Int(n)) => n
+                _ => -1
+            }
+            _ => -1
+        }
+        _ => -1
+    }
+}
+
+test "e041_internal_compare_operation_matches_cli_classification" {
+    provide { std.os.Libc, std.sys.Host } {
+        let fixtures = ["inventario", "descuentos", "errores"]
+        for fixture in fixtures {
+            let raw = std.sys.Fs.read_text("tests/fixtures/${fixture}.json")?
+            let rec = parse_recording(raw)?
+            let internal = compare_implementations(CompareImplementationsRequest {
+                recording: rec
+                active_table: .None
+            }).comparison
+            let cli = dispatch_cli([
+                "compare", "--recorded", "tests/fixtures/${fixture}.json", "--format", "json",
+            ])
+            assert cli.exit_code == internal.exit_code
+            assert cli.stderr.is_empty()
+            assert svc_top_str(cli.stdout, "status") == internal.status
+            assert svc_top_int(cli.stdout, "attempts") == internal.attempts.to_i64()
+            assert svc_counts_int(cli.stdout, "planned") == internal.counts.planned.to_i64()
+            assert svc_counts_int(cli.stdout, "ok") == internal.counts.ok.to_i64()
+            assert svc_counts_int(cli.stdout, "needs_decision") == internal.counts.needs_decision.to_i64()
+            assert svc_counts_int(cli.stdout, "violation") == internal.counts.violation.to_i64()
+            assert svc_counts_int(cli.stdout, "inconclusive") == internal.counts.inconclusive.to_i64()
+            assert svc_counts_int(cli.stdout, "skipped") == internal.counts.skipped.to_i64()
+        }
+    }
+}
+
+test "e042_serialization_error_does_not_modify_decision_store" {
+    provide { std.os.Libc, std.sys.Host } {
+        let store = "target/test_f03_e042_store"
+        let valid_prop = "target/test_f03_e042_valid_proposal.json"
+        let bad_prop = "target/test_f03_e042_bad_proposal.json"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let _ = try std.sys.Fs.remove(valid_prop)
+        let _ = try std.sys.Fs.remove(bad_prop)
+        std.sys.write_text(
+            valid_prop,
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_f03_e042\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
+        )?
+        let conf = dispatch_cli([
+            "confirm-fixture", "--store", store.clone(), "--proposal", valid_prop.clone(),
+            "--event-id", "e_f03_e042", "--approval-ref", "demo_f03_e042", "--fixture-demo",
+        ])
+        assert conf.exit_code == EXIT_OK
+        let events_path = "${store}/decisions/events.json"
+        let before = std.sys.Fs.read_text(events_path)?
+        std.sys.write_text(bad_prop, "{\"format\":\"proposal/1\",\"proposal_id\":")?
+        let bad = dispatch_cli([
+            "confirm-fixture", "--store", store.clone(), "--proposal", bad_prop.clone(),
+            "--event-id", "e_f03_e042_bad", "--approval-ref", "demo_f03_bad", "--fixture-demo",
+        ])
+        assert bad.exit_code == EXIT_REJECTED
+        assert bad.stderr.contains("invalid proposal")
+        let after = std.sys.Fs.read_text(events_path)?
+        assert before == after
+        let _ = try std.sys.Fs.remove_tree(store)
+        let _ = try std.sys.Fs.remove(valid_prop)
+        let _ = try std.sys.Fs.remove(bad_prop)
+    }
+}
+
+test "f03_four_read_operations_work_on_closed_application_dtos" {
+    provide { std.os.Libc, std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/inventario.json")?
+        let rec = parse_recording(raw)?
+        let res = compare_implementations(CompareImplementationsRequest {
+            recording: rec
+            active_table: .None
+        }).comparison
+        let found = find_counterexample(FindCounterexampleRequest {
+            comparison: res.clone()
+            witnesses: []
+            group_id: "duplicate"
+        })
+        match found {
+            .Available { case_id, category, reduced, degree, signature, .. } => {
+                assert case_id == "duplicate"
+                assert category == .NeedsDecision
+                assert !reduced
+                assert degree == .None
+                assert signature.is_some()
+            }
+            .Unavailable { .. } => assert false
+        }
+        let missing = find_counterexample(FindCounterexampleRequest {
+            comparison: res.clone()
+            witnesses: []
+            group_id: "unknown_case"
+        })
+        match missing {
+            .Available { .. } => assert false
+            .Unavailable { reason } => assert reason == .UnknownGroup
+        }
+        let inbox = list_unresolved_decisions(ListUnresolvedDecisionsRequest {
+            comparison: res.clone()
+            source: "imported"
+        }).inbox
+        assert inbox.questions.len() == 1
+        assert inbox.questions[0].question_id == "q_1"
+        let explained = explain_difference(ExplainDifferenceRequest {
+            comparison: res
+            case_id: "duplicate"
+        })
+        match explained {
+            .Explained { category, first_diff_path, signature, .. } => {
+                assert category == .NeedsDecision
+                assert !first_diff_path.is_empty()
+                assert signature.is_some()
+            }
+            .Unavailable { .. } => assert false
+        }
+        let absent = explain_difference(ExplainDifferenceRequest {
+            comparison: compare_implementations(CompareImplementationsRequest {
+                recording: parse_recording(raw)?
+                active_table: .None
+            }).comparison
+            case_id: "nope"
+        })
+        match absent {
+            .Explained { .. } => assert false
+            .Unavailable { case_id } => assert case_id == "nope"
+        }
+    }
+}
+
+test "f03_verify_behavior_service_runs_shared_verification" {
+    provide { std.os.Libc, std.sys.Host } {
+        let store = "target/test_f03_services_store"
+        let prop = "target/test_f03_services_prop.json"
+        let catalog_path = "target/test_f03_services_catalog.json"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let _ = try std.sys.Fs.remove(prop)
+        let _ = try std.sys.Fs.remove(catalog_path)
+        std.sys.write_text(
+            prop,
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_f03_svc\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
+        )?
+        let conf = dispatch_cli([
+            "confirm-fixture", "--store", store.clone(), "--proposal", prop.clone(),
+            "--event-id", "e_f03_svc", "--approval-ref", "demo_f03_svc", "--fixture-demo",
+        ])
+        assert conf.exit_code == EXIT_OK
+        std.sys.write_text(
+            catalog_path,
+            "{\"subjects\":[{\"id\":\"inv_dedup\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        let log = decision_store_load_verified(store, .FixtureDemo, .None)?
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let suite = project_regression_suite(log, rs)
+        let cat = parse_trusted_catalog(std.sys.Fs.read_text(catalog_path)?)?
+        let vr = verify_behavior(VerifyBehaviorRequest {
+            suite: suite
+            catalog: cat
+            subject_id: "inv_dedup"
+            rule_scope: rs
+            max_invocations: DEFAULT_MAX_INVOCATIONS
+            deadline_ms: MAX_CAMPAIGN_DEADLINE_MS
+            retained_budget: MAX_CAMPAIGN_RETAINED_BYTES
+        })?
+        assert vr.output.comparison.exit_code == EXIT_OK
+        let _ = try std.sys.Fs.remove_tree(store)
+        let _ = try std.sys.Fs.remove(prop)
+        let _ = try std.sys.Fs.remove(catalog_path)
+    }
+}

@@ -1,6 +1,6 @@
 namespace axiom
 
-pub const AXIOM_VERSION: str = "0.2.0"
+pub const AXIOM_VERSION: str = "0.2.1"
 
 pub struct CliOutcome {
     pub exit_code: u8
@@ -101,17 +101,6 @@ priv fn load_approval_source_opt(path_opt: Option<str>, key_opt: Option<str>) ->
     }
 }
 
-
-priv fn evaluate_recorded_with_optional_table(rec: Recording, table: Option<ExpectationTable>) -> ComparisonResult {
-    match table {
-        .Some(t) => {
-            let base = evaluate_recording(rec)
-            let judged = judge_evaluated_comparison(base, rec.cases, t)
-            judged.comparison
-        }
-        .None => evaluate_recording(rec)
-    }
-}
 
 priv fn verification_rules_cover(rec: Recording, table_opt: Option<ExpectationTable>) -> bool {
     match table_opt {
@@ -402,7 +391,10 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
             }
         }
-        let res = evaluate_recorded_with_optional_table(rec, active_table)
+        let res = compare_implementations(CompareImplementationsRequest {
+            recording: rec
+            active_table: active_table.clone()
+        }).comparison
         let ev_id = if store_opt is .Some(sdir) {
             if read_only_store {
                 // R5: an external approval-source access is strictly read-only; never
@@ -1024,7 +1016,16 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
     }
     let deadline_ms = deadline_ms_opt ?? MAX_CAMPAIGN_DEADLINE_MS
     let ver = try {
-        verify_subject_live_recorded_configured(suite, cat, sid, rs, max_invocations, deadline_ms, MAX_CAMPAIGN_RETAINED_BYTES)?
+        let vr = verify_behavior(VerifyBehaviorRequest {
+            suite: suite
+            catalog: cat
+            subject_id: sid
+            rule_scope: rs
+            max_invocations: max_invocations
+            deadline_ms: deadline_ms
+            retained_budget: MAX_CAMPAIGN_RETAINED_BYTES
+        })?
+        vr.output
     } catch {
         VerifyError { message } => return rejected(message)
     }
@@ -1408,11 +1409,17 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
         }
     }
-    let judged_comp = evaluate_recorded_with_optional_table(rec, active_table)
+    let judged_comp = compare_implementations(CompareImplementationsRequest {
+        recording: rec
+        active_table: move active_table
+    }).comparison
     let violations = judged_comp.counts.violation
     let inconclusives = judged_comp.counts.inconclusive
     let skipped = judged_comp.counts.skipped
-    let inbox = build_question_inbox(judged_comp, resolve_source_tag)
+    let inbox = list_unresolved_decisions(ListUnresolvedDecisionsRequest {
+        comparison: judged_comp
+        source: resolve_source_tag
+    }).inbox
 
     // Count explicit choice flags; if none given, list the neutral private view (never auto-decide!)
     let choice_count: u64 = 0

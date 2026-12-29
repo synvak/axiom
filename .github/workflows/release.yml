@@ -8,16 +8,25 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   package-linux-x86_64:
     name: Build & Publish Linux x86_64 Artifact
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BLOOD_NO_VERDICT_CACHE: "1"
     steps:
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Clang
-        run: sudo apt-get update && sudo apt-get install -y clang
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y clang
 
       - name: Install pinned Blood 0.0.26 (SHA-256 verified)
         run: |
@@ -36,6 +45,11 @@ jobs:
 
       - name: Verify full quality gate before packaging
         run: |
+          set -euo pipefail
+          python3 -m json.tool docs/progress/current.json >/dev/null
+          for f in tests/fixtures/*.json; do
+            python3 -m json.tool "$f" >/dev/null
+          done
           blood check
           blood lint
           mkdir -p target/subjects
@@ -60,7 +74,7 @@ jobs:
           rm -rf "${empty_dir}"
           archive="axiom-${tag}-linux-x86_64.tar.gz"
           tar -C dist/stage -czf "dist/${archive}" axiom README.md CHANGELOG.md SECURITY.md
-          (cd dist && sha256sum "${archive}" > SHA256SUMS.txt)
+          (cd dist && sha256sum "${archive}" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release

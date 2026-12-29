@@ -1,9 +1,9 @@
 {
   "format": "progress/1",
-  "active": "0.2.0",
-  "status": "in_review",
-  "last_verified": "0.1.9",
-  "revision": "main@46e2d10",
+  "active": "0.2.1",
+  "status": "in_progress",
+  "last_verified": "0.2.0",
+  "revision": "feat/f03-application-services",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -25,14 +25,16 @@
     "Round 16 CI portability fix on d3caf83: Ubuntu 26.04 rust-coreutils rejects argv[0]=/proc/self/fd/<raw> basename mismatch; fd-bound ELF execution now uses a private 0700 workdir symlink named after the resolved binary basename targeting /proc/self/fd/<raw> (preserves argv0 semantics and fd-bound identity without copying); fd-swap runner test ported to /bin/sh -c; local check ok, lint 0 findings, test 160/160 cold, build ok; PR #1 CI green (check, lint, test 160/160, smoke)",
     "Round 17 external re-review (Gemini Neon Medium on d3caf83): APTO 0C/0H/0M/1 low informational REV5-B01 (no direct unit test for argv0 basename via observe_subject_process; non-blocking); black-box verified argv0/exe basename preservation direct and via symlink, leaked_fds=0, ENOENT after CLOEXEC exec, weird/200-char names, cleanup, cat/custom ELF/scripts, REV3-M01; check ok, lint 0 findings, test 160/160; PR #1 CI green on 57d0885",
     "Round 18 dogfooding harness on feat/dogfood-differential (base 35af454): dogfood subjects (production canonical_json vs independent ax-json-1 reference) + 2 E2E tests; golden corpus records/inspects/replays inventario+descuentos (needs_decision exit 1) and errores (inconclusive exit 3) with verified fixture evidence; differential 60 cases x 2 subjects x 3 attempts = 360 attempts observed_ok 60/60 zero violations; CI/README/CONTRIBUTING/HANDOFF build dogfood subjects; check ok, lint 0 findings, test 162/162 cold, build ok",
-    "Round 19 external review on 70c61ed (Gemini Neon Medium): NO APTO 0C/1A/2M/2B -> fixed in 908c631 (release.yml dogfood subject builds, exact golden corpus assertions + bool parser + full compare/replay parity, expanded schema extremes/empty array+object/special keys/8 a_text values verified in 60 seed-42 cases, isolated test catalog cleanup, comment/docs fixes); re-review on 908c631 APTO 0C/0A/0M/1B REV7-B01 fixed in d8f378d (full replay parity assertions in differential test); check ok, lint 0 findings, test 162/162 cold, build ok"
+    "Round 19 external review on 70c61ed (Gemini Neon Medium): NO APTO 0C/1A/2M/2B -> fixed in 908c631 (release.yml dogfood subject builds, exact golden corpus assertions + bool parser + full compare/replay parity, expanded schema extremes/empty array+object/special keys/8 a_text values verified in 60 seed-42 cases, isolated test catalog cleanup, comment/docs fixes); re-review on 908c631 APTO 0C/0A/0M/1B REV7-B01 fixed in d8f378d (full replay parity assertions in differential test); check ok, lint 0 findings, test 162/162 cold, build ok",
+    "Round 20 (2026-12-30): 0.2.0/F02 CLOSED after PR #1 (F02), PR #2 (dogfooding, 162 tests, external review APTO) and PR #3 docs all merged with green main CI; F03 started on feat/f03-application-services with Ficha 021 (0.2.1): five shared application operations with closed DTOs in app/services.blood (compare_implementations, find_counterexample, list_unresolved_decisions, verify_behavior, explain_difference), CLI compare/resolve/verify wired to them, E041/E042 + service tests (166/166 cold), CI hardened (pinned checkout SHA, concurrency, timeouts, BLOOD_NO_VERDICT_CACHE, tracked JSON validation, dogfood CLI smoke, release checksum verify)"
   ],
   "open_questions": [],
   "external_gates": [
     "External blind adversarial review on 3e72c80: APTO (0C/0H/0M/0L)",
     "External blind adversarial review on d3caf83: APTO (0C/0H/0M/1L REV5-B01 non-blocking)",
     "PR #1 CI green and merged into main as 35af454",
-    "PR #2 dogfooding CI green and merged into main as 46e2d10 (external re-review APTO on 908c631; REV7-B01 fixed in d8f378d)"
+    "PR #2 dogfooding CI green and merged into main as 46e2d10 (external re-review APTO on 908c631; REV7-B01 fixed in d8f378d)",
+    "0.2.0 closed on main 23464f1 with F02 complete, dogfooding merged and CI green; REV5-B01 deferred as future non-blocking improvement"
   ],
-  "next_action": "Dogfooding PR #2 fusionado en main (46e2d10) con CI verde y revisión externa APTO; 0.2.0 sigue en revisión. Próximo paso: decidir cierre de 0.2.0 / arranque de F03 (0.2.1) y mantener REV5-B01 como mejora futura no bloqueante. Leer docs/HANDOFF.md."
+  "next_action": "Complete Ficha 021 (PR/CI + external review) and continue F03 at Ficha 022 (0.2.2 MCP profile and stdio transport). REV5-B01 remains future non-blocking; 0.2.0 is closed."
 }

@@ -175,8 +175,8 @@ flowchart TD
 | Phase | Versions | Goal | Status |
 |---|---|---|---|
 | **F01** | `0.0.1` – `0.1.0` | Viability, strict JSON, canonical diff, supervised runner, shrinking & live CLI | Verified (`v0.1.0`) |
-| **F02** | `0.1.1` – `0.2.0` | Intent Memory: private evidence store, data replay, proposals, human authority & `verify` | In review (`0.2.0` PR) |
-| **F03** | `0.2.1` – `0.3.0` | Bounded local stdio MCP server reusing the exact same engine | Planned |
+| **F02** | `0.1.1` – `0.2.0` | Intent Memory: private evidence store, data replay, proposals, human authority & `verify` | Verified (`0.2.0`) |
+| **F03** | `0.2.1` – `0.3.0` | Bounded local stdio MCP server reusing the exact same engine | In progress (`0.2.1`) |
 | **F04** | `0.3.1` – `0.4.0` | PR summary, strict CI profile & protected rule provenance | Planned |
 | **F05–F06** | `0.4.1` – `0.6.0` | Boundary generation, stateful sequences, block/tree shrinking & question grouping | Planned |
 | **F07–F08** | `0.6.1` – `0.8.0` | Multi-agent Git revisions, deterministic concurrency, crash-safe log & migrations | Planned |

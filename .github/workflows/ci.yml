@@ -5,20 +5,30 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
     name: Blood Check, Lint, Test & Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BLOOD_NO_VERDICT_CACHE: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Clang
-        run: sudo apt-get update && sudo apt-get install -y clang
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y clang
 
       - name: Install pinned Blood 0.0.26 (SHA-256 verified)
         run: |
@@ -38,6 +48,14 @@ jobs:
       - name: Show Blood version
         run: blood --version
 
+      - name: Validate tracked JSON fixtures and progress state
+        run: |
+          set -euo pipefail
+          python3 -m json.tool docs/progress/current.json >/dev/null
+          for f in tests/fixtures/*.json; do
+            python3 -m json.tool "$f" >/dev/null
+          done
+
       - name: Typecheck & ownership check
         run: blood check
 
@@ -46,6 +64,7 @@ jobs:
 
       - name: Build synthetic Blood subjects and CLI binary for tests
         run: |
+          set -euo pipefail
           mkdir -p target/subjects
           for s in inv_dedup inv_apply_all bad_trailing bad_hang noisy; do
             (cd "subjects/${s}" && blood build -o "${GITHUB_WORKSPACE}/target/subjects/${s}")
@@ -58,12 +77,14 @@ jobs:
       - name: Run full test suite
         run: blood test
 
-      - name: Smoke-test CLI binary from empty directory
+      - name: Smoke-test CLI binary, dogfood golden corpus and differential audit
         run: |
+          set -euo pipefail
           empty_dir="$(mktemp -d)"
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --help >/dev/null)
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --version)
           rm -rf "${empty_dir}"
+
           set +e
           ./target/axiom compare --recorded tests/fixtures/inventario.json --format json > /tmp/ci-inv.json
           rc=$?
@@ -71,6 +92,7 @@ jobs:
           test "${rc}" -eq 1
           grep -q '"format":"report/1"' /tmp/ci-inv.json
           grep -q '"planned":2' /tmp/ci-inv.json
+
           cat <<EOF > /tmp/ci-catalog.json
           {"subjects":[{"id":"old_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_apply_all"},{"id":"new_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_dedup"},{"id":"bad_a","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"},{"id":"bad_b","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"}]}
           EOF
@@ -83,3 +105,21 @@ jobs:
           test "${rc_e020}" -eq 1
           test "${rc_e019}" -eq 3
           grep -q '"source":"trusted_run"' /tmp/ci-e020.json
+
+          dogfood_store="$(mktemp -d)"
+          set +e
+          ./target/axiom compare --recorded tests/fixtures/errores.json --store "${dogfood_store}" --fixture-demo --format json > /tmp/ci-dogfood-errores.json
+          rc_err=$?
+          set -e
+          test "${rc_err}" -eq 3
+          grep -q '"status":"inconclusive"' /tmp/ci-dogfood-errores.json
+          cat <<EOF > /tmp/ci-dogfood-catalog.json
+          {"subjects":[{"id":"canon_ref","path":"${GITHUB_WORKSPACE}/target/subjects/dogfood_canon_reference"},{"id":"canon_cur","path":"${GITHUB_WORKSPACE}/target/subjects/dogfood_canon_current"}]}
+          EOF
+          ./target/axiom compare --old canon_ref --new canon_cur \
+            --schema tests/fixtures/dogfood_canon_schema.json \
+            --catalog /tmp/ci-dogfood-catalog.json \
+            --cases 60 --seed 42 --store "${dogfood_store}" --fixture-demo --format json > /tmp/ci-dogfood-canon.json
+          grep -q '"status":"observed_ok"' /tmp/ci-dogfood-canon.json
+          grep -q '"attempts":360' /tmp/ci-dogfood-canon.json
+          rm -rf "${dogfood_store}"

@@ -3,6 +3,13 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.2.1] - 2026-12-30
+### Added (F03 · Ficha 021 — Servicios de aplicación)
+- **Five shared application operations with closed DTOs** in `app/services.blood`: `compare_implementations`, `find_counterexample`, `list_unresolved_decisions`, `verify_behavior` and `explain_difference`; CLI `compare`/`resolve`/`verify` now call the shared operations without changing outputs.
+- **F03 acceptance tests**: `E041` internal compare operation vs CLI classification parity over `inventario`/`descuentos`/`errores`; `E042` serialization error (malformed proposal) leaves `decisions/events.json` byte-identical; all five operations covered (`services_tests.blood`, suite 166 tests).
+- **CI hardening:** pinned `actions/checkout` by commit SHA, `concurrency` cancellation for CI, job timeouts, forced cold test cache (`BLOOD_NO_VERDICT_CACHE=1`), tracked JSON fixture/progress validation, CLI dogfood smoke (golden error fixture + differential `observed_ok`/360 attempts) and release archive SHA-256 verification.
+- **0.2.0 closed:** F02 verified and merged (PR #1/#2/#3, main `23464f1`, 162 tests at closure), dogfooding external review APTO; `REV5-B01` remains a future non-blocking improvement.
+
 ## [0.2.0] - 2026-12-29
 ### Added (Dogfooding harness, 0.2.x experiment)
 - **Self-audit pipeline:** AXIOM now exercises its own `compare` / `inspect` / `replay` stack on two reproducible loops (`dogfood_tests.blood`): a golden corpus over the shipped fixture recordings (`inventario` -> `needs_decision`, `descuentos` -> `needs_decision`, `errores` -> `inconclusive`, with verified stored evidence and matching replay counts) and a differential audit of production `canonical_json` against an independent `ax-json-1` reference implementation over a bounded schema (60 cases x 2 subjects x 3 attempts = 360 attempts, `observed_ok`, zero violations).
