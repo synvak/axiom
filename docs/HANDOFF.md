@@ -22,15 +22,15 @@
 - **Ronda 8 (auto-revisión ciega propia sobre `9688b35`/`8924f8c`):** metadatos hermanos `recording_meta/1` importados son no confiables (I03/I07): sus `active_rules` nunca conceden autoridad de expectativa en compare/replay/resolve; replay importado queda observation-only y `verification/1` exige reglas de un decision store confiable; `recording/1` vuelve a ser contrato cerrado (sin `skipped`; cobertura parcial en `recording_meta/1` y `verification/1`); límites de 1 MiB por valor embebido (no por caso) manteniendo sobre de 16 MiB; directorios existentes gestionados 0700 reales (sin symlinks), locks existentes 0600 regulares y recheck en creación concurrente; topes de 16 MiB compartidos para evidencia/metadatos/witness/propuesta/approval; compare/verify conservan el caso ejecutado al exceder presupuesto retenido y cuentan solo casos nunca iniciados como `skipped`; replay `--store` verifica el marcador físico fixture y rechaza evidencia producción en store fixture incluso con `--fixture-demo`; `resolve --recorded` con metadatos fixture exige `--fixture-demo`; carga lineal del log de decisiones y ordenación `O(n log n)` en verify; validación pre-publicación con parser estricto; tope `report/1` de `planned` (3 000 000) → **corregidos y commiteados en `027dacb`** con tests de regresión.
 - **Ronda 9 (auto-revisión ciega propia sobre `027dacb`):** tope de 65 536 nodos por valor embebido (no por sobre de 16 MiB) con `value_nodes_ok` y parser parametrizado; aislamiento fixture/producción en el mismo almacén (compare/verify/confirm-fixture no contaminan un store con evidencia de otra zona; `resolve --store` aplica la misma regla física que `replay --store`); fallos de persistencia (`resolve --out`, bloqueo del almacén en `confirm-fixture`) salen como inconcluso (exit 3); identidad de artefacto ligada al fd abierto (hash+stat del mismo fd y ejecución del inodo verificado: ELF vía `/proc/self/fd/<raw>`, scripts vía copia privada verificada, recheck `stat_fd` post-spawn) → **corregidos y commiteados en `b4b0434`** con tests de regresión.
 - **Ronda 10 (auto-revisión ciega propia sobre `b4b0434`):** regresión introducida por R9 al abrir el artefacto antes de validar el tipo: `Fs.open(.Read)` podía bloquearse en un FIFO (o abrir un dispositivo) antes de `stat_fd`; ahora runner e identity pinner abren con `.ReadNonBlockNoFollow` y rechazan FIFO/dispositivo sin bloquear ni seguir symlinks cambiados → **corregido y commiteado en `31f1a86`** con test de regresión (FIFO + `/dev/null`).
+- **Ronda 11 (auto-revisión ciega focalizada sobre `31f1a86`):** revisados el diff R9/R10 y las superficies de runner (fd-bound + open no bloqueante), almacén de evidencia/decisiones, aislamiento fixture/producción, CLI, parser de valores y límites por valor embebido → **0C / 0A / 0M**; sin cambios de código.
 - **Estado local (verificado tras los últimos tests):**
   - `blood check` → `ok: check`
   - `blood lint` → `ok: 0 lint findings`
   - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=148 executed=148 passed=148 failed=0 skipped=0 refused=0`
   - `blood build -o target/axiom` → `ok: built axiom.main -> target/axiom`
 - **Pendiente antes de fusionar a `main`:**
-  1. Relanzar auto-revisión adversarial ciega sobre el HEAD resultante (`31f1a86`) y repetir hasta 0C/0A/0M.
-  2. Revisión adversarial ciega externa (modelo indicado por el usuario).
-  3. Actualizar PR hacia `main` y fusionar solo con CI verde.
+  1. Revisión adversarial ciega externa (modelo indicado por el usuario) sobre `31f1a86`.
+  2. Actualizar PR hacia `main` y fusionar solo con CI verde y revisión externa limpia.
 
 ---
 
