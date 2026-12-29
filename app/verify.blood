@@ -107,7 +107,22 @@ priv fn verify_subject_live_recorded(
     suite: RegressionSuite,
     cat: TrustedCatalog,
     subject_id: str,
+    rs: RuleScope,
+) -> VerifyOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+    verify_subject_live_recorded_configured(
+        suite, cat, subject_id, rs,
+        DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
+    )?
+}
+
+priv fn verify_subject_live_recorded_configured(
+    suite: RegressionSuite,
+    cat: TrustedCatalog,
+    subject_id: str,
     _rs: RuleScope,
+    max_invocations: u64,
+    deadline_ms: u64,
+    retained_budget: u64,
 ) -> VerifyOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
     if suite.cases.is_empty() {
         fail VerifyError { message: "regression suite has no applicable rules (empty suite rejected)" }
@@ -115,6 +130,15 @@ priv fn verify_subject_live_recorded(
     if catalog_lookup(cat, subject_id).is_none() {
         fail VerifyError { message: "subject '$subject_id' is not registered in trusted catalog" }
     }
+    if max_invocations > MAX_CONFIGURABLE_INVOCATIONS {
+        fail VerifyError { message: "max-invocations exceeds configurable maximum ($MAX_CONFIGURABLE_INVOCATIONS)" }
+    }
+    let cap = suite.cases.len() * 3
+    if cap > max_invocations {
+        fail VerifyError { message: "regression suite requires $cap essential invocations, exceeding configured budget ($max_invocations)" }
+    }
+    // R6-L2: the campaign deadline starts before catalog pinning/hashing.
+    let deadline_ns = std.perf.now_ns() + deadline_ms * 1000000
     let pinned_cat = pin_catalog_identities(cat)
 
     let rules: Vec<ExpectationRule> = []
@@ -123,22 +147,24 @@ priv fn verify_subject_live_recorded(
     }
     let table = ExpectationTable { rules: move rules }
 
-    let cap = suite.cases.len() * 3
-    if cap > MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS {
-        fail VerifyError { message: "regression suite exceeds global essential attempt budget" }
-    }
     let budget = budget_new(cap, 2000)
-    let deadline_ns = std.perf.now_ns() + MAX_CAMPAIGN_DEADLINE_MS * 1000000
     let retained_bytes: u64 = 0
     let recorded_cases: Vec<RecordedCase> = []
+    let skipped: u64 = 0
 
-    for c in suite.cases {
+    for idx in 0..suite.cases.len() {
+        let c = suite.cases[idx]
+        // R6: timeout/deadline and retained-budget exhaustion preserve completed cases
+        // and account every remaining planned case as skipped (inconclusive exit 3),
+        // never as a rejected exit 4 with no report.
         if std.perf.now_ns() >= deadline_ns {
-            fail VerifyError { message: "verify wall-clock deadline exceeded before case '${c.rule_id}'" }
+            skipped = suite.cases.len() - idx
+            break
         }
         let input_bytes = retained_value_bytes(c.input)
-        if retained_bytes + input_bytes > MAX_CAMPAIGN_RETAINED_BYTES {
-            fail VerifyError { message: "verify retained-value byte budget exceeded before case '${c.rule_id}'" }
+        if retained_bytes + input_bytes > retained_budget {
+            skipped = suite.cases.len() - idx
+            break
         }
         retained_bytes += input_bytes
         let attempts: Vec<Attempt> = []
@@ -151,11 +177,15 @@ priv fn verify_subject_live_recorded(
             series: [SubjectSeries { subject: subject_id.clone(), attempts: move attempts }]
         }
         let rec_bytes = retained_recorded_bytes(rc)
-        if retained_bytes + rec_bytes > MAX_CAMPAIGN_RETAINED_BYTES {
-            fail VerifyError { message: "verify retained-value byte budget exceeded at case '${c.rule_id}'" }
+        let over_after_case = retained_bytes + rec_bytes > retained_budget
+        if !over_after_case {
+            retained_bytes += rec_bytes
         }
-        retained_bytes += rec_bytes
         recorded_cases.push(move rc)
+        if over_after_case {
+            skipped = suite.cases.len() - idx - 1
+            break
+        }
     }
 
     // R4-L3/R5: serialize before moving the cases into the recording (removes the full-copy
@@ -166,7 +196,14 @@ priv fn verify_subject_live_recorded(
         policy: suite.policy.clone()
         subject: subject_id.clone()
     }
-    let recording_json = serialize_verification_evidence(spec, recorded_cases)?
+    // An all-skipped campaign (deadline/retained budget exhausted before the first case)
+    // has no observations to persist: signal an empty recording instead of emitting an
+    // unparseable verification/1 with zero cases.
+    let recording_json = if recorded_cases.is_empty() {
+        ""
+    } else {
+        serialize_verification_evidence(spec, recorded_cases)?
+    }
     let recording = Recording {
         scope: suite.scope.clone()
         domain: suite.domain.clone()
@@ -174,7 +211,7 @@ priv fn verify_subject_live_recorded(
         subjects: [subject_id.clone()]
         cases: recorded_cases
     }
-    let evaluated = evaluate_recording_with_expectations(recording, table)
+    let evaluated = evaluate_recording_with_expectations_skipped(recording, table, skipped)
     VerifyOutput {
         comparison: evaluated.comparison
         details: evaluated.details

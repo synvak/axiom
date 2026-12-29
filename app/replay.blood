@@ -231,10 +231,9 @@ priv fn replay_from_raw_with_table_env(
     let .Some(rec) = parse_any_evidence_recording(raw_json) else {
         fail rec_err("invalid recording")
     }
-    let cases_for_judge = rec.cases.clone()
     let base = evaluate_recording(rec)
-    let judged = judge_evaluated_comparison(base, cases_for_judge, table)
-    let summaries = summarize_evaluated(cases_for_judge, judged.comparison, judged.details)
+    let judged = judge_evaluated_comparison(base, rec.cases, table)
+    let summaries = summarize_evaluated(rec.cases, judged.comparison, judged.details)
     let applied: u64 = 0
     for d in judged.details {
         if d.applied_rule_id is .Some(_) {
@@ -288,21 +287,23 @@ priv fn load_store_evidence_bundle(
     root: str,
     run_id: str,
 ) -> (str, RecordingMeta) needs { std.sys.Fs } fails { StoreError } {
-    let raw = store_get_evidence(root, run_id)?
-    let meta_opt = store_get_evidence_side_checked(root, run_id, EVIDENCE_META_SUFFIX)?
+    // R6: accept either the content-addressed evidence id or the report's local run id.
+    let resolved = resolve_evidence_reference(root, run_id)?
+    let raw = store_get_evidence(root, resolved)?
+    let meta_opt = store_get_evidence_side_checked(root, resolved, EVIDENCE_META_SUFFIX)?
     let .Some(meta_raw) = meta_opt else {
         fail store_err(.Corrupted, "stored evidence is missing its judgment metadata")
     }
     let .Some(meta) = parse_recording_meta(meta_raw) else {
         fail store_err(.Corrupted, "stored evidence judgment metadata is corrupted")
     }
-    let witness_opt = store_get_evidence_side_checked(root, run_id, EVIDENCE_WITNESS_SUFFIX)?
+    let witness_opt = store_get_evidence_side_checked(root, resolved, EVIDENCE_WITNESS_SUFFIX)?
     let witness_tag = match witness_opt {
         .Some(w) => w
         .None => ""
     }
     let expected_id = make_bounded_id("ev", "$raw|$meta_raw|$witness_tag")
-    if expected_id != run_id {
+    if expected_id != resolved {
         fail store_err(.Corrupted, "stored evidence judgment metadata does not match its evidence id")
     }
     (raw, meta)

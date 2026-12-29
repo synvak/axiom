@@ -15,9 +15,10 @@ pub struct LiveCampaignOutput {
     pub witness_error: Option<str>
 }
 
-// R4: cumulative retained-value budget for a live campaign. Once exceeded the campaign
-// fails closed before spawning further subjects/cases instead of growing memory without bound.
-pub const MAX_CAMPAIGN_RETAINED_BYTES: u64 = 1048576
+// R4/R6: cumulative retained-value budget for a live campaign (guide 05 campaign
+// evidence limit: 256 MiB). Once exceeded the campaign stops starting new cases and
+// reports the remaining planned cases as skipped instead of discarding completed work.
+pub const MAX_CAMPAIGN_RETAINED_BYTES: u64 = 268435456
 
 priv fn retained_value_bytes(v: Value) -> u64 {
     canonical_json(v).len()
@@ -252,8 +253,27 @@ priv fn run_live_campaign_with_evidence(
     seed: u64,
     collect_evidence: bool,
 ) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
-    let deadline_ns = std.perf.now_ns() + MAX_CAMPAIGN_DEADLINE_MS * 1000000
-    run_live_campaign_with_evidence_deadline(spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns)?
+    run_live_campaign_with_evidence_configured(
+        spec, cat, subject_ids, num_cases, seed, collect_evidence,
+        DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
+    )?
+}
+
+priv fn run_live_campaign_with_evidence_configured(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+    max_invocations: u64,
+    deadline_ms: u64,
+    retained_budget: u64,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+    let deadline_ns = std.perf.now_ns() + deadline_ms * 1000000
+    run_live_campaign_with_evidence_full(
+        spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns, max_invocations, retained_budget,
+    )?
 }
 
 priv fn run_live_campaign_with_evidence_deadline(
@@ -265,36 +285,62 @@ priv fn run_live_campaign_with_evidence_deadline(
     collect_evidence: bool,
     deadline_ns: u64,
 ) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+    run_live_campaign_with_evidence_full(
+        spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns,
+        DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_RETAINED_BYTES,
+    )?
+}
+
+priv fn run_live_campaign_with_evidence_full(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+    deadline_ns: u64,
+    max_invocations: u64,
+    retained_budget: u64,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { VerifyError } {
     let per_case = subject_ids.len() * 3
     let essential_cap = num_cases * per_case
-    if essential_cap > MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS {
-        fail VerifyError { message: "campaign exceeds global essential attempt budget" }
+    if max_invocations > MAX_CONFIGURABLE_INVOCATIONS {
+        fail VerifyError { message: "max-invocations exceeds configurable maximum ($MAX_CONFIGURABLE_INVOCATIONS)" }
+    }
+    if essential_cap > max_invocations {
+        fail VerifyError { message: "campaign requires $essential_cap essential invocations, exceeding configured budget ($max_invocations)" }
     }
     if essential_cap == 0 {
         fail VerifyError { message: "campaign requires at least one subject and one case" }
     }
     let pinned_cat = pin_catalog_identities(cat)
     let essential_budget = budget_new(essential_cap, 2000)
-    let shrink_budget = budget_new(36, 2000)
+    let shrink_budget = budget_new(MAX_SHRINK_SECONDARY_INVOCATIONS, 2000)
     let outcomes: Vec<CaseOutcome> = []
     let recorded_cases: Vec<RecordedCase> = []
     let witnesses: Vec<ReducedWitness> = []
     let retained_bytes: u64 = 0
     let witness_error: Option<str> = .None
+    let skipped: u64 = 0
 
     for idx in 0..num_cases {
         if std.perf.now_ns() >= deadline_ns {
-            fail VerifyError { message: "campaign wall-clock deadline exceeded before case $idx" }
+            skipped = num_cases - idx
+            break
         }
         let cid = "case_$idx"
-        // R3-M01/B-02: bounded generation failure must abort the campaign, never inject null.
+        // R3-M01/B-02: bounded generation failure stops the campaign, never injects null.
         let input = match generate_case_value_bounded(spec, seed, idx) {
             .Some(v) => v
-            .None => fail VerifyError { message: "generated case $cid has no value within strict byte limits" }
+            .None => {
+                skipped = num_cases - idx
+                break
+            }
         }
         let input_bytes = retained_value_bytes(input)
-        if retained_bytes + input_bytes > MAX_CAMPAIGN_RETAINED_BYTES {
-            fail VerifyError { message: "campaign retained-value byte budget exceeded before case $cid" }
+        if retained_bytes + input_bytes > retained_budget {
+            skipped = num_cases - idx
+            break
         }
         retained_bytes += input_bytes
         let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns)
@@ -302,19 +348,19 @@ priv fn run_live_campaign_with_evidence_deadline(
         let rec_case = obs.recorded
         let case_extra = retained_outcome_bytes(outcome)
         let recorded_extra = if collect_evidence { retained_recorded_bytes(rec_case) } else { 0 }
-        if retained_bytes + case_extra + recorded_extra > MAX_CAMPAIGN_RETAINED_BYTES {
-            fail VerifyError { message: "campaign retained-value byte budget exceeded at case $cid" }
+        let over_after_case = retained_bytes + case_extra + recorded_extra > retained_budget
+        if !over_after_case {
+            retained_bytes += case_extra + recorded_extra
         }
-        retained_bytes += case_extra + recorded_extra
 
         // A02/A03/A04: the reduction is purely diagnostic. The primary case keeps its
         // original input, identity, category and attempts; the accepted witness comes from
         // the exact evaluation that justified it (no re-execution) and is stored apart.
         // R4: witnesses are only generated when evidence was requested; any witness error
         // is diagnostic and never aborts the campaign or loses the primary comparison.
-        if collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
+        if !over_after_case && collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
             if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
-                let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, 6) { cand =>
+                let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, MAX_SHRINK_CANDIDATES_PER_FINDING) { cand =>
                     let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget, deadline_ns)
                     let red_out = red_obs.outcome.clone()
                     (move red_out, .Some(red_obs.recorded))
@@ -323,7 +369,7 @@ priv fn run_live_campaign_with_evidence_deadline(
                     if shrunk.reduced_recorded is .Some(red_rec) {
                         let witness_outcome = evaluate_case(red_rec)
                         let w_bytes = retained_value_bytes(red_rec.input) + retained_recorded_bytes(red_rec) + retained_outcome_bytes(witness_outcome)
-                        if retained_bytes + w_bytes > MAX_CAMPAIGN_RETAINED_BYTES {
+                        if retained_bytes + w_bytes > retained_budget {
                             witness_error = .Some("reduction witness exceeds retained-value byte budget")
                         } else {
                             retained_bytes += w_bytes
@@ -346,10 +392,14 @@ priv fn run_live_campaign_with_evidence_deadline(
             recorded_cases.push(move rec_case)
         }
         outcomes.push(move outcome)
+        if over_after_case {
+            skipped = num_cases - idx - 1
+            break
+        }
     }
 
-    let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, 0)
-    let recording_json: Option<str> = if collect_evidence {
+    let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, skipped)
+    let recording_json: Option<str> = if collect_evidence && !recorded_cases.is_empty() {
         .Some(serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases))
     } else {
         .None

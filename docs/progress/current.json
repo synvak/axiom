@@ -3,7 +3,7 @@
   "active": "0.2.0",
   "status": "in_review",
   "last_verified": "0.1.9",
-  "revision": "feat/f02-intent-memory@784f545+round5-fixes (commit siguiente en la rama)",
+  "revision": "feat/f02-intent-memory@6d9b2d5+round6-fixes (commit siguiente en la rama)",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -11,7 +11,8 @@
     "Round 2 blind adversarial review (gpt-6.3-astra medium on 60a68e8): 0C, 8A, 10M, 3B -> ALL fixed in 667b292 with regression tests",
     "Round 3 self blind reviews (full product audit + Round 2 diff review): C/A/M/B findings -> all fixed in working tree with regression tests; blood check ok, blood lint 0 findings, blood test 95/95 passed (cold cache), blood build ok",
     "Round 4 self blind reviews on eec595d: 14 findings -> fixed in 784f545 with regression tests (106/106 passed)",
-    "Round 5 self blind reviews on 784f545: 0C / 4 unique High / ~9 unique Medium / ~8 Low (ax-json-1 contract, write_some live bounds, lock inode relinking/stale snapshot, read-only production writes, signed approval source, prev generation, durable writes, campaign deadline, verify budget, orphan resolve flags) -> all C/A/M fixed in working tree with regression tests; check ok, lint 0 findings, test 115/115 passed (cold cache), build ok"
+    "Round 5 self blind reviews on 784f545: 0C / 4 unique High / ~9 unique Medium / ~8 Low (ax-json-1 contract, write_some live bounds, lock inode relinking/stale snapshot, read-only production writes, signed approval source, prev generation, durable writes, campaign deadline, verify budget, orphan resolve flags) -> all C/A/M fixed in working tree with regression tests; check ok, lint 0 findings, test 115/115 passed (cold cache), build ok",
+    "Round 6 self blind reviews on 6d9b2d5: guide-05 budgets (default 10000 essential invocations, configurable up to 3000000 via --max-invocations; 120 s --deadline-ms; 256 shrink candidates/finding, 3000 secondary invocations; 256 MiB retained), report run_id -> evidence reference aliases for replay/resolve --run, physical fixture marker for evidence-only stores with production isolation, robust 0600 durable_write_private + commit-order markers after log publish, legacy .initialized/marker backfill, prev==current interrupted-backup recovery, normal-completion process-group termination, private unique attempt workdirs, pre-expiry checks, verify deadline before pinning with partial/skipped accounting -> all fixed in working tree with regression tests; check ok, lint 0 findings, test 127/127 passed (cold cache), build ok"
   ],
   "open_questions": [],
   "external_gates": [
@@ -19,5 +20,5 @@
     "External blind adversarial review (next round, model indicated by user) on the next HEAD",
     "Update PR to main and merge only after CI green and external review clean"
   ],
-  "next_action": "Verificar suite completa, commitear los fixes de Ronda 5 en feat/f02-intent-memory, relanzar auto-revisión adversarial ciega sobre el nuevo HEAD, luego revisión externa y actualizar PR a main. Leer docs/HANDOFF.md."
+  "next_action": "Commitear los fixes de Ronda 6 en feat/f02-intent-memory, relanzar auto-revisión adversarial ciega sobre el nuevo HEAD hasta 0C/0A/0M, luego revisión externa y actualizar PR a main. Leer docs/HANDOFF.md."
 }

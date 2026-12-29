@@ -601,3 +601,151 @@ test "r5_post_lock_validation_failure_leaves_fresh_store_usable" {
         assert loaded.events.len() == 1
     }
 }
+
+
+test "r6_prev_equal_current_is_accepted_as_interrupted_backup_and_store_remains_usable" {
+    provide { std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r6_prev_equal"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs.clone()
+            base_head: "genesis"
+            case_id: "c1"
+            input: inp.clone()
+            expected: exp.clone()
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r6_1", .FixtureDemo)?
+        // Simulate a crash after writing events.prev.json and before publishing events.json:
+        // both files contain the same single-event generation.
+        let raw = std.sys.Fs.read_text(decision_log_path(store))?
+        std.sys.write_text(decision_prev_log_path(store), raw)?
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+        // A subsequent append still succeeds starting from that valid state.
+        let p2 = Proposal {
+            proposal_id: "p2"
+            rule_scope: rs
+            base_head: "e1"
+            case_id: "c2"
+            input: parse_strict_json("{\"initial\":20}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p2, "e2", "demo_r6_2", .FixtureDemo)?
+        let loaded2 = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded2.events.len() == 2
+    }
+}
+
+test "r6_empty_current_with_nonempty_prev_and_no_lock_fails_closed_without_trap" {
+    provide { std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r6_empty_prev"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r6_empty", .FixtureDemo)?
+        let raw = std.sys.Fs.read_text(decision_log_path(store))?
+        std.sys.write_text(decision_prev_log_path(store), raw)?
+        std.sys.write_text(decision_log_path(store), "{\"format\":\"decision_log/1\",\"events\":[]}")?
+        let _ = try std.sys.Fs.remove(decision_lock_path(store))
+        let loaded = try decision_store_load_verified(store, .FixtureDemo, .None)
+        match loaded {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "r6_legacy_store_backfills_initialize_marker_and_detects_later_log_loss" {
+    provide { std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r6_legacy_backfill"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r6_legacy", .FixtureDemo)?
+        // Simulate a pre-R5 store: only events.json/lock exist, no .initialized.
+        let _ = try std.sys.Fs.remove(decision_initialized_path(store))
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+        assert std.sys.Fs.exists(decision_initialized_path(store))?
+        // Losing the single-event log is now detected as corruption.
+        let _ = try std.sys.Fs.remove(decision_log_path(store))
+        let missing = try decision_store_load_verified(store, .FixtureDemo, .None)
+        match missing {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}
+
+test "r6_log_without_markers_is_valid_and_backfills_markers_but_stays_isolated_in_production" {
+    provide { std.sys.Host } {
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let exp = parse_strict_json("{\"stock\":7}")?
+        let store = "target/test_r6_log_no_markers"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let p1 = Proposal {
+            proposal_id: "p1"
+            rule_scope: rs
+            base_head: "genesis"
+            case_id: "c1"
+            input: parse_strict_json("{\"initial\":10}")?
+            expected: exp
+            status: "proposed"
+        }
+        let _ = confirm_fixture_proposal(store, p1, "e1", "demo_r6_markers", .FixtureDemo)?
+        // Simulate a crash after publishing the log but before markers.
+        let _ = try std.sys.Fs.remove(decision_initialized_path(store))
+        let _ = try std.sys.Fs.remove(decision_fixture_marker_path(store))
+        // Production refuses fixture-origin events even without the physical marker.
+        let prod = try decision_store_load_verified(store, .Production, .None)
+        match prod {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Unauthorized
+        }
+        // Fixture load works and backfills both markers.
+        let loaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert loaded.events.len() == 1
+        assert std.sys.Fs.exists(decision_initialized_path(store))?
+        assert std.sys.Fs.exists(decision_fixture_marker_path(store))?
+    }
+}
+
+test "r6_fixture_evidence_only_marker_allows_empty_fixture_load_and_blocks_production" {
+    provide { std.sys.Host } {
+        let store = "target/test_r6_fixture_evidence_marker"
+        let _ = try std.sys.Fs.remove_tree(store)
+        assert ensure_fixture_evidence_store_marker(store)
+        assert std.sys.Fs.exists(decision_fixture_marker_path(store))?
+        let fix = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert fix.events.len() == 0
+        let prod = try decision_store_load_verified(store, .Production, .None)
+        match prod {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Unauthorized
+        }
+    }
+}

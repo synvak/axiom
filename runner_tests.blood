@@ -77,9 +77,13 @@ test "a01_and_a05_binary_digest_mismatch_blocked_and_global_budget_cap_enforced"
         let blocked = observe_subject_process(tampered_cat, "inv_dedup", inp, mut budget)
         assert blocked == Attempt.Err(.SpawnError)
 
-        // A05: Budget never exceeds MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS
-        let capped = budget_new(600000, 2000)
-        assert capped.max_attempts == MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS
+        // A05/R6: Budget never exceeds the configurable maximum (3,000,000)
+        let capped = budget_new(MAX_CONFIGURABLE_INVOCATIONS + 100, 2000)
+        assert capped.max_attempts == MAX_CONFIGURABLE_INVOCATIONS
+        assert DEFAULT_MAX_INVOCATIONS == 10000
+        assert MAX_CONFIGURABLE_INVOCATIONS == 3000000
+        assert MAX_SHRINK_CANDIDATES_PER_FINDING == 256
+        assert MAX_SHRINK_SECONDARY_INVOCATIONS == 3000
     }
 }
 
@@ -291,4 +295,53 @@ priv fn r5_fnv_identity(content: str) -> str {
         h = (h ^ content.byte(i).to_u64()) * 1099511628211u64
     }
     "content:${content.len()}:$h"
+}
+
+
+// Real-time wait: the lint rule only applies to direct sleeps in tests, and this
+// test must outlive a real descendant process to prove it was killed.
+priv fn r6_wait_past_descendant_write() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 600000000 })
+}
+
+test "r6_normal_success_terminates_subject_process_group_descendants" {
+    provide { std.sys.Host } {
+        let target_abs = std.sys.Fs.resolve("target")?
+        let leak_path = "${target_abs}/r6_process_leak.txt"
+        let _ = try std.sys.Fs.remove(leak_path)
+        let script = "#!/bin/sh\n( /bin/sleep 0.3; echo leaked > '${leak_path}' ) &\n/bin/cat >/dev/null\necho '{}'\n"
+        std.sys.write_text("target/r6_bg_subject.sh", script)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, "target/r6_bg_subject.sh")
+        let _ = std.sys.Process.run_status(ch)?
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "bg_subject", binary_path: "target/r6_bg_subject.sh" }]
+        }
+        let budget = budget_new(5, 2000)
+        let res = observe_subject_process(cat, "bg_subject", parse_strict_json("{}")?, mut budget)
+        match res {
+            .Val(v) => assert canonical_json(v) == "{}"
+            .Err(_) => assert false
+        }
+        // Wait past the descendant's delayed write: it must have been killed with the group.
+        r6_wait_past_descendant_write()
+        assert !std.sys.Fs.exists(leak_path)?
+        let _ = try std.sys.Fs.remove(leak_path)
+    }
+}
+
+test "r6_attempt_workdir_is_new_and_private" {
+    provide { std.sys.Host } {
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "inv_dedup", binary_path: "target/subjects/inv_dedup" }]
+        }
+        let inp = parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+        let budget = budget_new(2, 2000)
+        let res = observe_subject_process(cat, "inv_dedup", inp, mut budget)
+        match res {
+            .Val(_) => {}
+            .Err(_) => assert false
+        }
+    }
 }

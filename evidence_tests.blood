@@ -214,3 +214,32 @@ test "r3_evidence_bundle_rolls_back_partial_writes_and_binds_witnesses" {
         assert broken == "corrupted"
     }
 }
+
+
+test "r6_run_reference_alias_resolves_evidence_for_replay_and_rejects_conflict" {
+    provide { std.sys.MemFs } {
+        let root = "/r6_alias_store"
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]}]}]}"
+        let meta = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+        let ev_id = make_bounded_id("ev", "${rec}|$meta|")
+        store_put_evidence_bundle(root, ev_id, EvidenceBundleInput { payload_json: rec.clone(), meta_json: meta.clone(), witness_opt: .None })?
+        store_put_run_reference(root, "run_alias_r6", ev_id)?
+        assert resolve_evidence_reference(root, "run_alias_r6")? == ev_id
+        let rep = replay_from_store(root, "run_alias_r6")?
+        assert rep.comparison.exit_code == EXIT_NEEDS_DECISION
+        // Idempotent same mapping succeeds; different evidence for same run_id conflicts.
+        store_put_run_reference(root, "run_alias_r6", ev_id)?
+        let conflict = try store_put_run_reference(root, "run_alias_r6", "ev_other")
+        match conflict {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Conflict
+        }
+        // Tampered run reference fails closed.
+        std.sys.write_text(evidence_run_ref_path(root, "run_alias_r6"), "{\"format\":\"run_reference/1\",\"evidence_id\":\"../escape\"}")?
+        let bad = try resolve_evidence_reference(root, "run_alias_r6")
+        match bad {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Corrupted
+        }
+    }
+}

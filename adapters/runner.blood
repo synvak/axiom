@@ -1,7 +1,13 @@
 namespace axiom
 
 pub const MAX_STDERR_BYTES: u64 = 65536
-pub const MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS: u64 = 6000
+// Guide 05 initial budgets: 10000 essential invocations by default, operator-configurable
+// up to 3000000 via --max-invocations; 120 s campaign deadline via --deadline-ms.
+pub const DEFAULT_MAX_INVOCATIONS: u64 = 10000
+pub const MAX_CONFIGURABLE_INVOCATIONS: u64 = 3000000
+pub const MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS: u64 = MAX_CONFIGURABLE_INVOCATIONS
+pub const MAX_SHRINK_CANDIDATES_PER_FINDING: u64 = 256
+pub const MAX_SHRINK_SECONDARY_INVOCATIONS: u64 = 3000
 pub const MAX_BINARY_BYTES: u64 = 33554432
 pub const MAX_CAMPAIGN_DEADLINE_MS: u64 = 120000
 
@@ -26,8 +32,8 @@ pub struct Budget {
 }
 
 priv fn budget_new(max_attempts: u64, attempt_timeout_ms: u64) -> Budget {
-    let capped = if max_attempts > MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS {
-        MAX_CAMPAIGN_ESSENTIAL_ATTEMPTS
+    let capped = if max_attempts > MAX_CONFIGURABLE_INVOCATIONS {
+        MAX_CONFIGURABLE_INVOCATIONS
     } else {
         max_attempts
     }
@@ -149,6 +155,11 @@ priv fn observe_subject_process_until(
     mut budget: Budget,
     deadline_ns: u64,
 ) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // R6-L2: reject already-expired work before reserving budget, hashing binaries or
+    // creating a temporary directory.
+    if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
+        return Attempt.Err(.Cancelled)
+    }
     if !budget_reserve(mut budget) {
         return Attempt.Err(.Cancelled)
     }
@@ -179,6 +190,9 @@ priv fn observe_subject_process_until(
         return Attempt.Err(.SpawnError)
     }
 
+    if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
+        return Attempt.Err(.Cancelled)
+    }
     let payload = "${canonical_json(input)}\n"
     // A07: never send an input that exceeds the strict profile limit to a subject
     if payload.len() > MAX_JSON_BYTES {
@@ -186,12 +200,14 @@ priv fn observe_subject_process_until(
     }
     let payload_bytes = std.bytes.of_str(payload)
 
-    // A02/R3-A05: isolate each attempt in a fresh temporary working directory; if the
-    // directory cannot be created, never fall back to running in AXIOM's cwd.
+    // A02/R3-A05/R6: isolate each attempt in a NEW private 0700 temporary working
+    // directory (create_dir_mode fails if the path already exists); if it cannot be
+    // created, never fall back to running in AXIOM's cwd.
     let (seed_pid, seed_seq) = std.sys.Fs.temp_seed(subject_id)
-    let work_dir = "/tmp/axiom_attempt_${seed_pid}_${seed_seq}_${budget.used_attempts}_${subject_id}"
+    let uniq = std.sync.next_unique_id()
+    let work_dir = "/tmp/axiom_attempt_${seed_pid}_${seed_seq}_${budget.used_attempts}_${uniq}_${subject_id}"
     let made_dir = try {
-        std.sys.Fs.make_dir_all(work_dir)?
+        std.sys.Fs.create_dir_mode(work_dir, 448u32)?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -233,6 +249,7 @@ priv fn observe_subject_process_until(
     let read_err: Option<std.sys.IoKind> = .None
     let over_limit = false
     let exited = false
+    let exit_status: Option<std.sys.Exit> = .None
     let deadline_ns_local = std.perf.now_ns() + effective_timeout_ns
     let timed_out = false
     while !exited && !over_limit && !timed_out && read_err.is_none() {
@@ -305,8 +322,9 @@ priv fn observe_subject_process_until(
                 .None
             }
         }
-        if st_opt is .Some(_) {
+        if st_opt is .Some(ex) {
             exited = true
+            exit_status = .Some(ex)
             progressed = true
         } else if std.perf.now_ns() > deadline_ns_local {
             timed_out = true
@@ -384,22 +402,16 @@ priv fn observe_subject_process_until(
         return Attempt.Err(.SpawnError)
     }
 
-    let final_out = try { std.sys.IoChild.close(move child)? } catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
-            if kind == .TimedOut {
-                return Attempt.Err(.Timeout)
-            }
-            return Attempt.Err(.SpawnError)
-        }
-    }
+    // R6: normal completion must ALSO terminate remaining descendants of the subject's
+    // process group. The leader was reaped via try_wait above, and abort still signals
+    // -pgid when descendants remain. We use the cached Exit status from try_wait.
+    std.sys.IoChild.abort(move child)
     let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
 
-    if final_out.timed_out {
-        return Attempt.Err(.Timeout)
+    let .Some(exit_status_val) = exit_status else {
+        return Attempt.Err(.SpawnError)
     }
-
-    match final_out.status {
+    match exit_status_val {
         .Code { code } => {
             if code != 0u8 {
                 return Attempt.Err(.Nonzero)

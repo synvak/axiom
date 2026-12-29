@@ -18,6 +18,15 @@ Until `1.0.0`, version numbers represent internal verified milestones; external 
 - **M09/M10:** summaries/details derived from the definitive post-contradiction classification; shared expectation engine and domain-level profile/exit constants.
 - **B01/B02/B03:** UTF-8 safe diagnostic truncation, single `AXIOM replay` header, and `--version` lists proposal/decision/suite profiles.
 
+### Fixed (Round 6 self blind reviews)
+- **Guide 05 budgets:** default campaign budget is 10,000 essential invocations, operator-configurable up to 3,000,000 via `--max-invocations`; `--deadline-ms` configures the campaign wall-clock deadline; shrink accepts up to 256 candidates per finding with 3,000 secondary invocations; retained-value cap is 256 MiB. Preflight rejects over-budget campaigns before spawning.
+- **Report run references:** every report with evidence persists a `run_reference/1` alias (`run_<id>.run.json`) so `replay --store --run <report.run_id>` and `resolve --store --run <report.run_id>` resolve to the content-addressed evidence id; conflicting or corrupted aliases fail closed.
+- **Fixture isolation:** evidence-only fixture stores are physically marked and production access is rejected; fixture decision/evidence markers remain distinct and the fixture marker is never backfilled in production.
+- **Decision/evidence durability:** the log is published before markers (crash never leaves markers without a log); `events.prev.json == events.json` is accepted as an interrupted backup; an empty current log with non-empty previous generation fails closed; legacy verified logs backfill `.initialized` and fixture markers; private store writes use mode 0600 and report success once the atomic rename published the file.
+- **Runner/process isolation:** normal subject completion terminates remaining process-group descendants; each attempt gets a fresh private 0700 workdir with a unique id; already-expired deadlines are rejected before reserving budget or hashing binaries.
+- **Partial verify:** the deadline starts before catalog pinning; deadline/retained-budget exhaustion preserves completed cases and counts remaining planned cases as `skipped` (inconclusive exit), avoiding an unparseable empty verification document.
+- **Tests:** regression coverage for run aliases, fixture evidence markers, budget flag ranges, process-group descendants, private workdirs, recovery/backfill states, and partial verify accounting.
+
 ### Fixed (Round 5 self blind reviews)
 - **Canonical contract (`ax-json-1`):** `canonical_json` once again escapes only U+0000–U+001F and emits DEL/C1 as direct UTF-8 bytes; terminal neutralization lives exclusively in human text renderers, never in identity/approval bytes or machine JSON.
 - **Runner live bounds:** stdin is streamed with non-blocking `write_some` in the same loop that drains stdout/stderr, so the 1 MiB/64 KiB limits abort immediately even with >64 KiB inputs; polling sleeps briefly when idle instead of busy-spinning.

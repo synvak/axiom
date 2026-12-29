@@ -188,17 +188,24 @@ priv fn evaluate_case_with_expectations(
     judge_case_with_rule(rule_scope, c, table)
 }
 
-priv fn evaluate_recording_with_expectations(rec: Recording, table: ExpectationTable) -> EvaluatedComparison {
+priv fn evaluate_recording_with_expectations_skipped(
+    rec: Recording,
+    table: ExpectationTable,
+    skipped: u64,
+) -> EvaluatedComparison {
     // R3-M04/M10: single projection path for compare, verify and replay. Contradictions are
     // detected first (base finalized comparison), then expectations are applied over the
     // definitive outcomes so details and subject_verdicts match replay exactly.
-    let cases_for_judge = rec.cases.clone()
-    let base = evaluate_recording(rec)
-    let judged = judge_evaluated_comparison(base, cases_for_judge, table)
+    let base = evaluate_recording_skipped(rec, skipped)
+    let judged = judge_evaluated_comparison(base, rec.cases, table)
     EvaluatedComparison {
         comparison: judged.comparison
         details: judged.details
     }
+}
+
+priv fn evaluate_recording_with_expectations(rec: Recording, table: ExpectationTable) -> EvaluatedComparison {
+    evaluate_recording_with_expectations_skipped(rec, table, 0)
 }
 
 // A01/M09: replay judgment applied over the definitive (post contradiction detection)

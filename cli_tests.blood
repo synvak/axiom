@@ -420,3 +420,92 @@ test "r5_resolve_orphan_proposal_flags_rejected_with_defer_or_needs_context" {
         assert !std.sys.Fs.exists("target/r5_should_not_exist.json")?
     }
 }
+
+
+test "r6_cli_report_run_id_replays_and_resolves_stored_evidence" {
+    provide { std.sys.Host } {
+        let store = "target/test_r6_cli_run_alias"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let out = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", store.clone(), "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(out.stdout)?
+        let run_id = match parsed {
+            .Object(entries) => match obj_field(entries, "run_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert run_id.starts_with("run_")
+        assert ev_id.starts_with("ev_")
+        let replayed = dispatch_cli([
+            "replay", "--store", store.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert replayed.exit_code == EXIT_NEEDS_DECISION
+        assert replayed.stdout.contains("\"format\":\"report/1\"")
+        assert replayed.stderr.is_empty()
+        let resolved = dispatch_cli(["resolve", "--store", store.clone(), "--run", run_id])
+        assert resolved.exit_code == EXIT_NEEDS_DECISION
+        assert resolved.stdout.contains("Question")
+        // The content-addressed evidence id keeps working too.
+        let by_ev = dispatch_cli(["replay", "--store", store, "--run", ev_id, "--format", "json"])
+        assert by_ev.exit_code == EXIT_NEEDS_DECISION
+    }
+}
+
+test "r6_fixture_evidence_store_is_physically_marked_and_blocked_in_production" {
+    provide { std.sys.Host } {
+        let store = "target/test_r6_fixture_evidence_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let out = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(out.stdout)?
+        let ev_id = match parsed {
+            .Object(entries) => match obj_field(entries, "evidence_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            _ => ""
+        }
+        assert ev_id.starts_with("ev_")
+        assert std.sys.Fs.exists("${store}/decisions/.fixture-demo")?
+        // Production resolve must reject the fixture-marked store.
+        let prod = dispatch_cli(["resolve", "--store", store.clone(), "--run", ev_id.clone()])
+        assert prod.exit_code == EXIT_REJECTED
+        assert prod.stderr.contains("fixture")
+        // Fixture resolve works and sees the recording's open question.
+        let fix = dispatch_cli(["resolve", "--store", store, "--run", ev_id, "--fixture-demo"])
+        assert fix.exit_code == EXIT_NEEDS_DECISION
+        assert fix.stdout.contains("Question")
+    }
+}
+
+test "r6_cli_budget_flags_validate_ranges" {
+    provide { std.sys.Host } {
+        let bad_mv = dispatch_cli(["compare", "--max-invocations", "0"])
+        assert bad_mv.exit_code == EXIT_REJECTED
+        assert bad_mv.stderr.contains("max-invocations")
+        let too_big = dispatch_cli(["compare", "--max-invocations", "3000001"])
+        assert too_big.exit_code == EXIT_REJECTED
+        assert too_big.stderr.contains("max-invocations")
+        let bad_dl = dispatch_cli(["verify", "--deadline-ms", "0"])
+        assert bad_dl.exit_code == EXIT_REJECTED
+        assert bad_dl.stderr.contains("deadline-ms")
+        let bad_vmv = dispatch_cli(["verify", "--max-invocations", "3000001"])
+        assert bad_vmv.exit_code == EXIT_REJECTED
+        assert bad_vmv.stderr.contains("max-invocations")
+    }
+}

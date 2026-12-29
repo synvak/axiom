@@ -551,7 +551,11 @@ priv fn finalize_comparison(scope: str, domain: str, policy: str, move cases: Ve
     }
 }
 
-priv fn evaluate_recording(rec: Recording) -> ComparisonResult {
+priv fn evaluate_recording_skipped(rec: Recording, skipped: u64) -> ComparisonResult {
     let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
-    finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, 0)
+    finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, skipped)
+}
+
+priv fn evaluate_recording(rec: Recording) -> ComparisonResult {
+    evaluate_recording_skipped(rec, 0)
 }

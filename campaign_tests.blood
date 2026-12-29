@@ -324,7 +324,15 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
             assert wj.contains("reduction_witnesses/1")
         }
 
-        // Huge generated inputs breach the cumulative retained-value budget before case 5.
+        // R6: configured budget flags parse and preflight cheaply.
+        assert DEFAULT_MAX_INVOCATIONS == 10000
+        assert MAX_CONFIGURABLE_INVOCATIONS == 3000000
+        assert MAX_SHRINK_CANDIDATES_PER_FINDING == 256
+        assert MAX_SHRINK_SECONDARY_INVOCATIONS == 3000
+        assert MAX_CAMPAIGN_RETAINED_BYTES == 268435456
+
+        // Huge generated inputs breach a supplied retained-value budget after some cases:
+        // completed cases are preserved and remaining planned cases counted as skipped.
         let big_payload: str = "x"
         for _ in 0..12 {
             big_payload = "${big_payload}${big_payload}"
@@ -335,29 +343,49 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
             "target/r4_big_catalog.json",
             "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
         )?
-        let out = dispatch_cli([
+        let big_spec = parse_domain_spec(std.sys.Fs.read_text("target/r4_big_schema.json")?)?
+        let big_cat = parse_trusted_catalog(std.sys.Fs.read_text("target/r4_big_catalog.json")?)?
+        let far_deadline = std.perf.now_ns() + 120000u64 * 1000000u64
+        let partial = run_live_campaign_with_evidence_full(
+            big_spec, big_cat, ["old_inv", "new_inv"], 10, 42, false, far_deadline,
+            DEFAULT_MAX_INVOCATIONS, 1000000u64,
+        )?
+        assert partial.comparison.counts.planned == 10
+        assert partial.comparison.counts.skipped > 0
+        assert partial.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert partial.comparison.counts.ok + partial.comparison.counts.needs_decision + partial.comparison.counts.violation + partial.comparison.counts.inconclusive > 0
+
+        // CLI enforces explicit budget preflight before spawning any subject.
+        let too_many = dispatch_cli([
             "compare", "--old", "old_inv", "--new", "new_inv",
             "--schema", "target/r4_big_schema.json",
             "--catalog", "target/r4_big_catalog.json",
-            "--cases", "10", "--seed", "42", "--format", "json",
+            "--cases", "10", "--max-invocations", "10", "--format", "json",
         ])
-        assert out.exit_code == EXIT_INCONCLUSIVE
-        assert out.stdout.is_empty()
-        assert out.stderr.contains("retained-value")
+        assert too_many.exit_code == EXIT_REJECTED
+        assert too_many.stdout.is_empty()
+        assert too_many.stderr.contains("essential invocations")
+
+        let default_cap = dispatch_cli([
+            "compare", "--old", "old_inv", "--new", "new_inv",
+            "--schema", "tests/fixtures/input.json",
+            "--catalog", "target/r4_big_catalog.json",
+            "--cases", "2000", "--format", "json",
+        ])
+        assert default_cap.exit_code == EXIT_REJECTED
+        assert default_cap.stderr.contains("--max-invocations")
     }
 }
 
 
-test "r5_campaign_wall_clock_deadline_rejects_before_spawning" {
+test "r5_r6_campaign_wall_clock_deadline_counts_remaining_skipped" {
     provide { std.sys.Host } {
         let spec = parse_domain_spec(std.sys.Fs.read_text("tests/fixtures/input.json")?)?
         let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"}]}")?
-        let res = try {
-            let _ = run_live_campaign_with_evidence_deadline(spec, cat, ["old_inv", "new_inv"], 2, 42, false, 0)?
-            false
-        } catch {
-            VerifyError { message } => message.contains("deadline")
-        }
-        assert res
+        let out = run_live_campaign_with_evidence_deadline(spec, cat, ["old_inv", "new_inv"], 2, 42, false, 0)?
+        assert out.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert out.comparison.counts.planned == 2
+        assert out.comparison.counts.skipped == 2
+        assert out.comparison.counts.ok == 0
     }
 }
