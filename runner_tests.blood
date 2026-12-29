@@ -434,10 +434,12 @@ test "r9_runner_fd_bound_identity_script_fallback_and_path_swap" {
         }
 
         // R9: ELF execution goes through the verified open fd, so replacing the path
-        // after hashing does not swap the executed program.
+        // after hashing does not swap the executed program. Use /bin/sh (not a
+        // rust-coreutils multicall binary, which rejects /proc/self/fd argv[0] on
+        // Ubuntu 26.04) with -c so the test is portable across coreutils implementations.
         let elf_path = "target/r9_swap_elf"
         let _ = try std.sys.Fs.remove(elf_path)
-        let src_fd = std.sys.Fs.open("/bin/echo", .Read)?
+        let src_fd = std.sys.Fs.open("/bin/sh", .Read)?
         defer std.sys.Fs.close_quiet(move src_fd)
         let echo_st = std.sys.Fs.stat_fd(src_fd)?
         assert fd_has_elf_magic(src_fd, echo_st.len)
@@ -453,7 +455,8 @@ test "r9_runner_fd_bound_identity_script_fallback_and_path_swap" {
         let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(open_fd))
         let prog = "/proc/self/fd/$raw"
         let cmd = std.sys.command(prog)
-        std.sys.arg(mut cmd, "verified")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "echo verified")
         let out = std.sys.Process.run_status(cmd)?
         assert out.stdout == "verified\n"
 

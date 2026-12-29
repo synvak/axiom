@@ -447,7 +447,33 @@ priv fn observe_subject_process_until(
     let script_copy = "${work_dir}/subject_script"
     let program_path = if is_elf {
         let raw_bin = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(bin_fd))
-        "/proc/self/fd/$raw_bin"
+        // Execute the verified open inode through an inherited-fd path while keeping
+        // the original basename: Ubuntu 26.04 rust-coreutils rejects any argv[0] whose
+        // basename differs from /proc/self/exe (e.g. "/proc/self/fd/5"), which broke
+        // ordinary /bin/cat and /bin/echo subjects in CI. A private 0700 workdir symlink
+        // named after the resolved binary preserves argv[0] semantics without copying.
+        let name_opt: Option<str> = match try std.path.file_name(resolved_bin) {
+            .Ok(n) => .Some(n)
+            .Err(_) => .None
+        }
+        let .Some(elf_name) = name_opt else {
+            std.sys.Fs.close_quiet(move bin_fd)
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+            return Attempt.Err(.SpawnError)
+        }
+        let elf_link = "${work_dir}/${elf_name}"
+        let linked = try {
+            std.sys.Fs.symlink("/proc/self/fd/$raw_bin", elf_link)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !linked {
+            std.sys.Fs.close_quiet(move bin_fd)
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+            return Attempt.Err(.SpawnError)
+        }
+        elf_link
     } else {
         let copied = copy_fd_to_executable(bin_fd, pre_stat.len, script_copy)
         let copy_ok = copied && match compute_binary_identity(script_copy) {
