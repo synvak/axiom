@@ -1,0 +1,55 @@
+namespace axiom
+
+test "e009_and_e010_inventario_three_subject_partitions" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/inventario.json")?
+        let rec = parse_recording(raw)?
+        let res = evaluate_recording(rec)
+
+        assert res.counts.planned == 2
+        assert res.counts.ok == 1
+        assert res.counts.needs_decision == 1
+        assert res.counts.violation == 0
+        assert res.counts.inconclusive == 0
+        assert res.counts.skipped == 0
+        assert res.attempts == 18
+        assert res.exit_code == 1
+        assert res.status == "needs_decision"
+
+        // E009: single charge -> 1 partition with {"stock":7} for ["original", "a", "b"]
+        let c0 = res.cases[0]
+        assert c0.case_id == "single"
+        assert c0.category == .ObservedOk
+        assert c0.partitions.len() == 1
+        assert c0.partitions[0].canonical == "{\"stock\":7}"
+        assert c0.partitions[0].subjects.len() == 3
+
+        // E010: duplicate charge -> 2 partitions: {"stock":4} (original, b) and {"stock":7} (a), no winner
+        let c1 = res.cases[1]
+        assert c1.case_id == "duplicate"
+        assert c1.category == .NeedsDecision
+        assert c1.partitions.len() == 2
+        assert c1.partitions[0].canonical == "{\"stock\":4}"
+        assert c1.partitions[0].subjects == ["original", "b"]
+        assert c1.partitions[1].canonical == "{\"stock\":7}"
+        assert c1.partitions[1].subjects == ["a"]
+    }
+}
+
+test "errores_fixture_errors_never_equal_values" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/errores.json")?
+        let rec = parse_recording(raw)?
+        let res = evaluate_recording(rec)
+
+        assert res.counts.planned == 3
+        assert res.counts.ok == 0
+        assert res.counts.needs_decision == 1
+        assert res.counts.violation == 0
+        assert res.counts.inconclusive == 2
+        assert res.counts.skipped == 0
+        assert res.attempts == 18
+        assert res.exit_code == 3
+        assert res.status == "inconclusive"
+    }
+}

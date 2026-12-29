@@ -1,0 +1,28 @@
+{
+  "format": "decision/1",
+  "event_id": "e1",
+  "scope": "inventario",
+  "domain": "orders-1",
+  "policy": "strict-int-v1",
+  "base_head": "genesis",
+  "case_id": "duplicate",
+  "input": {
+    "initial_stock": 10,
+    "events": [
+      {
+        "order_id": 42,
+        "quantity": 3
+      },
+      {
+        "order_id": 42,
+        "quantity": 3
+      }
+    ]
+  },
+  "expected": {
+    "stock": 7
+  },
+  "approval_ref": "demo_review_01",
+  "origin": "fixture",
+  "action": "confirm"
+}

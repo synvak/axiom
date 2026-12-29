@@ -1,0 +1,127 @@
+{
+  "format": "recording/1",
+  "scope": "descuentos",
+  "domain": "cents-1",
+  "policy": "strict-int-v1",
+  "subjects": [
+    "line",
+    "cart"
+  ],
+  "cases": [
+    {
+      "id": "one",
+      "input": {
+        "cents": [
+          10
+        ],
+        "percent": 10
+      },
+      "series": [
+        {
+          "subject": "line",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            }
+          ]
+        },
+        {
+          "subject": "cart",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "two",
+      "input": {
+        "cents": [
+          5,
+          5
+        ],
+        "percent": 10
+      },
+      "series": [
+        {
+          "subject": "line",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "total": 8
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "total": 8
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "total": 8
+              }
+            }
+          ]
+        },
+        {
+          "subject": "cart",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "total": 9
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

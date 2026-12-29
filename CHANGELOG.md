@@ -3,6 +3,11 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.0.5] - 2026-12-29
+### Added
+- `recording/1` strict parser, stability checker, and multi-subject canonical partitioning engine in `domain/observation.blood`.
+- Verified first inventory behavior discrepancy (**7 vs 4** across 3 subjects without choosing a winner) and error non-equivalence (`inventario.json`, `errores.json`, E009, E010).
+
 ## [0.0.4] - 2026-12-29
 ### Added
 - Canonical JSON serializer (`ax-json-1`), RFC 6901 JSON Pointer escape/unescape, and key-order-independent typed structural diff (`Presence`, `TypeMismatch`, `ValueMismatch`, `ArrayLength`) in `domain/diff.blood` (E007, E008).

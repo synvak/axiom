@@ -1,0 +1,464 @@
+namespace axiom
+
+@derive(Copy, Eq, Show)
+pub enum AttemptErrorKind {
+    Timeout
+    SpawnError
+    Nonzero
+    Signal
+    OutputLimit
+    InvalidJson
+    Cancelled
+    Missing
+}
+
+@derive(Eq)
+pub enum Attempt {
+    Val(Value)
+    Err(AttemptErrorKind)
+}
+
+@derive(Eq)
+pub struct SubjectSeries {
+    pub subject: str
+    pub attempts: Vec<Attempt>
+}
+
+@derive(Eq)
+pub struct RecordedCase {
+    pub id: str
+    pub input: Value
+    pub series: Vec<SubjectSeries>
+}
+
+@derive(Eq)
+pub struct Recording {
+    pub scope: str
+    pub domain: str
+    pub policy: str
+    pub subjects: Vec<str>
+    pub cases: Vec<RecordedCase>
+}
+
+@derive(Eq)
+pub struct Partition {
+    pub canonical: str
+    pub value: Value
+    pub subjects: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaseCategory {
+    ObservedOk
+    NeedsDecision
+    Violation
+    Inconclusive
+    Skipped
+}
+
+@derive(Eq)
+pub struct CaseOutcome {
+    pub case_id: str
+    pub input: Value
+    pub category: CaseCategory
+    pub partitions: Vec<Partition>
+    pub unstable_subjects: Vec<str>
+    pub error_subjects: Vec<str>
+    pub attempts_count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReportCounts {
+    pub planned: u64
+    pub ok: u64
+    pub needs_decision: u64
+    pub violation: u64
+    pub inconclusive: u64
+    pub skipped: u64
+}
+
+@derive(Eq)
+pub struct ComparisonResult {
+    pub scope: str
+    pub domain: str
+    pub policy: str
+    pub counts: ReportCounts
+    pub exit_code: u8
+    pub status: str
+    pub attempts: u64
+    pub cases: Vec<CaseOutcome>
+}
+
+@derive(Eq, Show)
+pub struct RecordingError {
+    pub message: str
+}
+
+priv fn rec_err(message: str) -> RecordingError {
+    RecordingError { message: message.clone() }
+}
+
+priv fn is_valid_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 64 {
+        return false
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn obj_field(entries: [ObjectEntry], key: str) -> Option<Value> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn expect_str_field(entries: [ObjectEntry], key: str) -> str fails { RecordingError } {
+    let .Some(v) = obj_field(entries, key) else {
+        fail rec_err("missing required field '$key'")
+    }
+    match v {
+        .Str(s) => s
+        _ => fail rec_err("field '$key' must be a string")
+    }
+}
+
+priv fn expect_id_field(entries: [ObjectEntry], key: str) -> str fails { RecordingError } {
+    let s = expect_str_field(entries, key)?
+    if !is_valid_id(s) {
+        fail rec_err("field '$key' is not a valid identifier")
+    }
+    s
+}
+
+priv fn check_allowed_keys(entries: [ObjectEntry], allowed: [str], ctx: str) fails { RecordingError } {
+    for e in entries {
+        let found = false
+        for a in allowed {
+            if e.key == a {
+                found = true
+            }
+        }
+        if !found {
+            let k = e.key
+            fail rec_err("unexpected field '$k' in $ctx")
+        }
+    }
+}
+
+priv fn parse_error_kind(kind: str) -> Option<AttemptErrorKind> {
+    if kind == "timeout" { return .Some(.Timeout) }
+    if kind == "spawn_error" { return .Some(.SpawnError) }
+    if kind == "nonzero" { return .Some(.Nonzero) }
+    if kind == "signal" { return .Some(.Signal) }
+    if kind == "output_limit" { return .Some(.OutputLimit) }
+    if kind == "invalid_json" { return .Some(.InvalidJson) }
+    if kind == "cancelled" { return .Some(.Cancelled) }
+    if kind == "missing" { return .Some(.Missing) }
+    .None
+}
+
+priv fn parse_attempt(v: Value) -> Attempt fails { RecordingError } {
+    match v {
+        .Object(entries) => {
+            let kind = expect_str_field(entries, "kind")?
+            if kind == "value" {
+                check_allowed_keys(entries, ["kind", "value"], "attempt")?
+                let .Some(inner) = obj_field(entries, "value") else {
+                    fail rec_err("value attempt missing 'value' field")
+                }
+                return Attempt.Val(move inner)
+            }
+            check_allowed_keys(entries, ["kind"], "error attempt")?
+            let .Some(ek) = parse_error_kind(kind) else {
+                fail rec_err("unknown attempt kind '$kind'")
+            }
+            Attempt.Err(ek)
+        }
+        _ => fail rec_err("attempt must be a JSON object")
+    }
+}
+
+priv fn parse_recording(raw: str) -> Recording fails { RecordingError } {
+    let root = try { parse_strict_json(raw)? } catch {
+        ParseError { message, .. } => fail rec_err("invalid JSON: $message")
+    }
+    match root {
+        .Object(entries) => {
+            check_allowed_keys(entries, ["format", "scope", "domain", "policy", "subjects", "cases"], "recording")?
+            let fmt = expect_str_field(entries, "format")?
+            if fmt != PROFILE_RECORDING {
+                fail rec_err("unsupported recording format '$fmt'")
+            }
+            let scope = expect_id_field(entries, "scope")?
+            let domain = expect_id_field(entries, "domain")?
+            let policy = expect_str_field(entries, "policy")?
+            if policy != PROFILE_VALUE {
+                fail rec_err("unsupported policy '$policy'")
+            }
+
+            let .Some(subj_v) = obj_field(entries, "subjects") else {
+                fail rec_err("missing required field 'subjects'")
+            }
+            let subjects: Vec<str> = []
+            let seen_subj: Set<str> = Set.new()
+            match subj_v {
+                .Array(items) => {
+                    if items.len() < 2 || items.len() > 8 {
+                        fail rec_err("subjects must contain between 2 and 8 entries")
+                    }
+                    for item in items {
+                        match item {
+                            .Str(s) => {
+                                if !is_valid_id(s) {
+                                    fail rec_err("invalid subject identifier '$s'")
+                                }
+                                if !seen_subj.insert(s.clone()) {
+                                    fail rec_err("duplicate subject identifier '$s'")
+                                }
+                                subjects.push(s.clone())
+                            }
+                            _ => fail rec_err("subject entry must be a string")
+                        }
+                    }
+                }
+                _ => fail rec_err("'subjects' must be an array")
+            }
+
+            let .Some(cases_v) = obj_field(entries, "cases") else {
+                fail rec_err("missing required field 'cases'")
+            }
+            let cases: Vec<RecordedCase> = []
+            let seen_cases: Set<str> = Set.new()
+            match cases_v {
+                .Array(c_items) => {
+                    if c_items.len() == 0 || c_items.len() > 100000 {
+                        fail rec_err("cases must contain between 1 and 100000 entries")
+                    }
+                    for c_val in c_items {
+                        match c_val {
+                            .Object(c_entries) => {
+                                check_allowed_keys(c_entries, ["id", "input", "series"], "case")?
+                                let cid = expect_id_field(c_entries, "id")?
+                                if !seen_cases.insert(cid.clone()) {
+                                    fail rec_err("duplicate case id '$cid'")
+                                }
+                                let .Some(inp) = obj_field(c_entries, "input") else {
+                                    fail rec_err("case '$cid' missing 'input'")
+                                }
+                                let .Some(ser_v) = obj_field(c_entries, "series") else {
+                                    fail rec_err("case '$cid' missing 'series'")
+                                }
+                                let series: Vec<SubjectSeries> = []
+                                match ser_v {
+                                    .Array(s_items) => {
+                                        if s_items.len() != subjects.len() {
+                                            fail rec_err("case '$cid' series count does not match subjects")
+                                        }
+                                        for idx in 0..s_items.len() {
+                                            match s_items[idx] {
+                                                .Object(se) => {
+                                                    check_allowed_keys(se, ["subject", "attempts"], "series")?
+                                                    let sname = expect_id_field(se, "subject")?
+                                                    if sname != subjects[idx] {
+                                                        fail rec_err("case '$cid' series order mismatch for subject '$sname'")
+                                                    }
+                                                    let .Some(att_v) = obj_field(se, "attempts") else {
+                                                        fail rec_err("series for '$sname' missing 'attempts'")
+                                                    }
+                                                    let attempts: Vec<Attempt> = []
+                                                    match att_v {
+                                                        .Array(a_items) => {
+                                                            if a_items.len() != 3 {
+                                                                fail rec_err("series for '$sname' must contain exactly 3 attempts")
+                                                            }
+                                                            for a_item in a_items {
+                                                                attempts.push(parse_attempt(a_item)?)
+                                                            }
+                                                        }
+                                                        _ => fail rec_err("'attempts' must be an array")
+                                                    }
+                                                    series.push(SubjectSeries { subject: move sname, attempts: move attempts })
+                                                }
+                                                _ => fail rec_err("series entry must be an object")
+                                            }
+                                        }
+                                    }
+                                    _ => fail rec_err("'series' must be an array")
+                                }
+                                cases.push(RecordedCase { id: move cid, input: move inp, series: move series })
+                            }
+                            _ => fail rec_err("case entry must be an object")
+                        }
+                    }
+                }
+                _ => fail rec_err("'cases' must be an array")
+            }
+
+            Recording {
+                scope: move scope
+                domain: move domain
+                policy: move policy
+                subjects: move subjects
+                cases: move cases
+            }
+        }
+        _ => fail rec_err("recording root must be a JSON object")
+    }
+}
+
+priv fn evaluate_case(c: RecordedCase) -> CaseOutcome {
+    let partitions: Vec<Partition> = []
+    let unstable: Vec<str> = []
+    let errored: Vec<str> = []
+    let total_attempts: u64 = 0
+
+    for ser in c.series {
+        total_attempts += ser.attempts.len()
+        if ser.attempts.len() == 0 {
+            errored.push(ser.subject.clone())
+            continue
+        }
+        let has_error = false
+        let first_canon: Option<str> = .None
+        let first_val: Option<Value> = .None
+        let is_unstable = false
+
+        for att in ser.attempts {
+            match att {
+                .Err(_) => {
+                    has_error = true
+                }
+                .Val(v) => {
+                    let canon = canonical_json(v)
+                    match first_canon {
+                        .None => {
+                            first_canon = .Some(move canon)
+                            first_val = .Some(v.clone())
+                        }
+                        .Some(prev) => {
+                            if prev != canon {
+                                is_unstable = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_error {
+            errored.push(ser.subject.clone())
+        } else if is_unstable {
+            unstable.push(ser.subject.clone())
+        } else if first_canon is .Some(fc) && first_val is .Some(fv) {
+            let placed = false
+            for i in 0..partitions.len() {
+                if partitions[i].canonical == fc {
+                    partitions[i].subjects.push(ser.subject.clone())
+                    placed = true
+                }
+            }
+            if !placed {
+                let s_list: Vec<str> = [ser.subject.clone()]
+                partitions.push(Partition {
+                    canonical: fc.clone()
+                    value: fv.clone()
+                    subjects: move s_list
+                })
+            }
+        }
+    }
+
+    let category = if !errored.is_empty() || !unstable.is_empty() {
+        CaseCategory.Inconclusive
+    } else if partitions.len() == 1 {
+        CaseCategory.ObservedOk
+    } else if partitions.len() >= 2 {
+        CaseCategory.NeedsDecision
+    } else {
+        CaseCategory.Inconclusive
+    }
+
+    CaseOutcome {
+        case_id: c.id.clone()
+        input: c.input.clone()
+        category
+        partitions: move partitions
+        unstable_subjects: move unstable
+        error_subjects: move errored
+        attempts_count: total_attempts
+    }
+}
+
+priv fn finalize_comparison(scope: str, domain: str, policy: str, move cases: Vec<CaseOutcome>, skipped: u64) -> ComparisonResult {
+    let ok: u64 = 0
+    let needs_decision: u64 = 0
+    let violation: u64 = 0
+    let inconclusive: u64 = 0
+    let attempts: u64 = 0
+
+    for c in cases {
+        attempts += c.attempts_count
+        match c.category {
+            .ObservedOk => ok += 1
+            .NeedsDecision => needs_decision += 1
+            .Violation => violation += 1
+            .Inconclusive => inconclusive += 1
+            .Skipped => {}
+        }
+    }
+
+    let planned = ok + needs_decision + violation + inconclusive + skipped
+    let exit_code: u8 = if inconclusive > 0 || skipped > 0 {
+        EXIT_INCONCLUSIVE
+    } else if violation > 0 {
+        EXIT_VIOLATION
+    } else if needs_decision > 0 {
+        EXIT_NEEDS_DECISION
+    } else if planned > 0 {
+        EXIT_OK
+    } else {
+        EXIT_REJECTED
+    }
+
+    let status = if exit_code == EXIT_INCONCLUSIVE {
+        "inconclusive"
+    } else if exit_code == EXIT_VIOLATION {
+        "violation"
+    } else if exit_code == EXIT_NEEDS_DECISION {
+        "needs_decision"
+    } else if exit_code == EXIT_OK {
+        "observed_ok"
+    } else {
+        "rejected"
+    }
+
+    ComparisonResult {
+        scope: scope.clone()
+        domain: domain.clone()
+        policy: policy.clone()
+        counts: ReportCounts { planned, ok, needs_decision, violation, inconclusive, skipped }
+        exit_code
+        status
+        attempts
+        cases: move cases
+    }
+}
+
+priv fn evaluate_recording(rec: Recording) -> ComparisonResult {
+    let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
+    finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, 0)
+}

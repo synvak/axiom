@@ -1,0 +1,26 @@
+{
+  "format": "proposal/1",
+  "proposal_id": "p1",
+  "scope": "inventario",
+  "domain": "orders-1",
+  "policy": "strict-int-v1",
+  "base_head": "genesis",
+  "case_id": "duplicate",
+  "input": {
+    "initial_stock": 10,
+    "events": [
+      {
+        "order_id": 42,
+        "quantity": 3
+      },
+      {
+        "order_id": 42,
+        "quantity": 3
+      }
+    ]
+  },
+  "expected": {
+    "stock": 7
+  },
+  "status": "proposed"
+}

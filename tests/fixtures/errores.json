@@ -1,0 +1,136 @@
+{
+  "format": "recording/1",
+  "scope": "errores",
+  "domain": "test-1",
+  "policy": "strict-int-v1",
+  "subjects": [
+    "a",
+    "b"
+  ],
+  "cases": [
+    {
+      "id": "same_error",
+      "input": {},
+      "series": [
+        {
+          "subject": "a",
+          "attempts": [
+            {
+              "kind": "timeout"
+            },
+            {
+              "kind": "timeout"
+            },
+            {
+              "kind": "timeout"
+            }
+          ]
+        },
+        {
+          "subject": "b",
+          "attempts": [
+            {
+              "kind": "timeout"
+            },
+            {
+              "kind": "timeout"
+            },
+            {
+              "kind": "timeout"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "unstable",
+      "input": {
+        "n": 1
+      },
+      "series": [
+        {
+          "subject": "a",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": 4
+            },
+            {
+              "kind": "value",
+              "value": 7
+            },
+            {
+              "kind": "value",
+              "value": 4
+            }
+          ]
+        },
+        {
+          "subject": "b",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": 4
+            },
+            {
+              "kind": "value",
+              "value": 4
+            },
+            {
+              "kind": "value",
+              "value": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "null_missing",
+      "input": {
+        "n": 2
+      },
+      "series": [
+        {
+          "subject": "a",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "k": null
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "k": null
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "k": null
+              }
+            }
+          ]
+        },
+        {
+          "subject": "b",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {}
+            },
+            {
+              "kind": "value",
+              "value": {}
+            },
+            {
+              "kind": "value",
+              "value": {}
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

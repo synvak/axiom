@@ -1,0 +1,19 @@
+{
+  "format": "report/1",
+  "run_id": "descuentos_demo",
+  "mode": "compare",
+  "source": "fixture",
+  "policy": "strict-int-v1",
+  "counts": {
+    "planned": 2,
+    "ok": 1,
+    "needs_decision": 1,
+    "violation": 0,
+    "inconclusive": 0,
+    "skipped": 0
+  },
+  "exit": 1,
+  "status": "needs_decision",
+  "evidence_id": "descuentos_ev",
+  "attempts": 12
+}

@@ -1,0 +1,183 @@
+{
+  "format": "recording/1",
+  "scope": "inventario",
+  "domain": "orders-1",
+  "policy": "strict-int-v1",
+  "subjects": [
+    "original",
+    "a",
+    "b"
+  ],
+  "cases": [
+    {
+      "id": "single",
+      "input": {
+        "initial_stock": 10,
+        "events": [
+          {
+            "order_id": 42,
+            "quantity": 3
+          }
+        ]
+      },
+      "series": [
+        {
+          "subject": "original",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            }
+          ]
+        },
+        {
+          "subject": "a",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            }
+          ]
+        },
+        {
+          "subject": "b",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "duplicate",
+      "input": {
+        "initial_stock": 10,
+        "events": [
+          {
+            "order_id": 42,
+            "quantity": 3
+          },
+          {
+            "order_id": 42,
+            "quantity": 3
+          }
+        ]
+      },
+      "series": [
+        {
+          "subject": "original",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "stock": 4
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 4
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 4
+              }
+            }
+          ]
+        },
+        {
+          "subject": "a",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 7
+              }
+            }
+          ]
+        },
+        {
+          "subject": "b",
+          "attempts": [
+            {
+              "kind": "value",
+              "value": {
+                "stock": 4
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 4
+              }
+            },
+            {
+              "kind": "value",
+              "value": {
+                "stock": 4
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

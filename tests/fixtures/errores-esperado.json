@@ -1,0 +1,19 @@
+{
+  "format": "report/1",
+  "run_id": "errores_demo",
+  "mode": "compare",
+  "source": "fixture",
+  "policy": "strict-int-v1",
+  "counts": {
+    "planned": 3,
+    "ok": 0,
+    "needs_decision": 1,
+    "violation": 0,
+    "inconclusive": 2,
+    "skipped": 0
+  },
+  "exit": 3,
+  "status": "inconclusive",
+  "evidence_id": "errores_ev",
+  "attempts": 18
+}
