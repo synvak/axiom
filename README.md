@@ -1,5 +1,10 @@
 # AXIOM
 
+[![CI](https://github.com/synvak/axiom/actions/workflows/ci.yml/badge.svg)](https://github.com/synvak/axiom/actions/workflows/ci.yml)
+![Version](https://img.shields.io/badge/version-0.1.0-blue)
+![Language](https://img.shields.io/badge/language-Blood%200.0.26-crimson)
+![Offline](https://img.shields.io/badge/mode-100%25%20offline-brightgreen)
+
 > Local, deterministic differential behavior & intent verification engine written in **Blood**.
 
 AXIOM compares observable behavior across two or more implementations (or recorded observations) over a bounded JSON domain, shrinks discrepancies into minimal reproducible counterexamples, surfaces neutral business questions when intent is missing, and persists confirmed human decisions as executable regression tests.

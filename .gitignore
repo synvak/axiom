@@ -5,3 +5,21 @@ target/
 .axiom/
 *.tmp
 *.bak
+
+# Local secrets & private overrides
+.env
+.env.*
+*.key
+*.pem
+*.local.json
+
+# Design-package safeguard (design docs live outside this repo, read-only)
+PROMPT.md
+INICIO.md
+adr/
+guia/
+fases/
+contratos/
+control/
+plantillas/
+datos/
