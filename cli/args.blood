@@ -7,7 +7,7 @@ pub const EXIT_INCONCLUSIVE: u8 = 3
 pub const EXIT_REJECTED: u8 = 4
 pub const EXIT_INTERNAL: u8 = 70
 
-pub const AXIOM_VERSION: str = "0.0.9"
+pub const AXIOM_VERSION: str = "0.1.0"
 pub const PROFILE_VALUE: str = "strict-int-v1"
 pub const PROFILE_CANON: str = "ax-json-1"
 pub const PROFILE_DOMAIN: str = "ax-domain-1"
@@ -36,37 +36,77 @@ priv fn rejected(msg: str) -> CliOutcome {
     }
 }
 
-priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process } {
     let recorded_path: Option<str> = .None
+    let old_subj: Option<str> = .None
+    let new_subj: Option<str> = .None
+    let schema_path: Option<str> = .None
+    let catalog_path: Option<str> = .None
+    let cases_opt: Option<u64> = .None
+    let seed_opt: Option<u64> = .None
     let format_opt: Option<str> = .None
 
     let i: u64 = 1
     while i < args.len() {
         let flag = args[i]
         if flag == "--recorded" {
-            if recorded_path.is_some() {
-                return rejected("duplicate option '--recorded'")
-            }
-            if i + 1 >= args.len() {
-                return rejected("option '--recorded' requires a path")
-            }
+            if recorded_path.is_some() { return rejected("duplicate option '--recorded'") }
+            if i + 1 >= args.len() { return rejected("option '--recorded' requires a path") }
             recorded_path = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--old" {
+            if old_subj.is_some() { return rejected("duplicate option '--old'") }
+            if i + 1 >= args.len() { return rejected("option '--old' requires a subject id") }
+            old_subj = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--new" {
+            if new_subj.is_some() { return rejected("duplicate option '--new'") }
+            if i + 1 >= args.len() { return rejected("option '--new' requires a subject id") }
+            new_subj = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--schema" {
+            if schema_path.is_some() { return rejected("duplicate option '--schema'") }
+            if i + 1 >= args.len() { return rejected("option '--schema' requires a path") }
+            schema_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--catalog" {
+            if catalog_path.is_some() { return rejected("duplicate option '--catalog'") }
+            if i + 1 >= args.len() { return rejected("option '--catalog' requires a path") }
+            catalog_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--cases" {
+            if cases_opt.is_some() { return rejected("duplicate option '--cases'") }
+            if i + 1 >= args.len() { return rejected("option '--cases' requires an integer 1..100000") }
+            let n = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--cases' integer")
+                std.Overflow { .. } => return rejected("'--cases' out of range")
+            }
+            if n < 1 || n > 100000 {
+                return rejected("'--cases' must be between 1 and 100000")
+            }
+            cases_opt = .Some(n)
+            i += 2
+        } else if flag == "--seed" {
+            if seed_opt.is_some() { return rejected("duplicate option '--seed'") }
+            if i + 1 >= args.len() { return rejected("option '--seed' requires an integer 0..4294967295") }
+            let s = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--seed' integer")
+                std.Overflow { .. } => return rejected("'--seed' out of range")
+            }
+            if s > 4294967295 {
+                return rejected("'--seed' must be between 0 and 4294967295")
+            }
+            seed_opt = .Some(s)
+            i += 2
         } else if flag == "--format" {
-            if format_opt.is_some() {
-                return rejected("duplicate option '--format'")
-            }
-            if i + 1 >= args.len() {
-                return rejected("option '--format' requires 'text' or 'json'")
-            }
+            if format_opt.is_some() { return rejected("duplicate option '--format'") }
+            if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
             let fv = args[i + 1]
             if fv != "text" && fv != "json" {
                 return rejected("unsupported format '$fv' (expected 'text' or 'json')")
             }
             format_opt = .Some(fv.clone())
             i += 2
-        } else if flag == "--seed" || flag == "--cases" || flag == "--schema" || flag == "--old" || flag == "--new" {
-            return rejected("option '$flag' is not allowed with '--recorded' mode")
         } else if flag.starts_with("-") {
             return rejected("unknown option '$flag'")
         } else {
@@ -74,35 +114,71 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         }
     }
 
-    let .Some(path) = recorded_path else {
-        return rejected("compare requires '--recorded <path>'")
-    }
-
-    let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => return rejected("cannot read recording file")
-        std.Malformed { .. } => return rejected("recording file is not valid UTF-8")
-    }
-
-    let rec = try { parse_recording(raw)? } catch {
-        RecordingError { message } => return rejected("invalid recording: $message")
-    }
-
-    let res = evaluate_recording(rec)
     let fmt = format_opt ?? "text"
-    let out_str = if fmt == "json" {
-        render_report_json(res, "imported")
-    } else {
-        render_report_text(res)
+
+    if recorded_path is .Some(path) {
+        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() {
+            return rejected("generation or live-subject flags cannot be combined with '--recorded'")
+        }
+        let raw = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return rejected("cannot read recording file")
+            std.Malformed { .. } => return rejected("recording file is not valid UTF-8")
+        }
+        let rec = try { parse_recording(raw)? } catch {
+            RecordingError { message } => return rejected("invalid recording: $message")
+        }
+        let res = evaluate_recording(rec)
+        let out_str = if fmt == "json" { render_report_json(res, "imported") } else { render_report_text(res) }
+        return CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
     }
 
-    CliOutcome {
-        exit_code: res.exit_code
-        stdout: move out_str
-        stderr: ""
+    let .Some(old_id) = old_subj else {
+        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --schema <path> --catalog <path>'")
     }
+    let .Some(new_id) = new_subj else {
+        return rejected("live compare requires '--new <id>'")
+    }
+    if old_id == new_id {
+        return rejected("'--old' and '--new' must name distinct subjects")
+    }
+    let .Some(sp) = schema_path else {
+        return rejected("live compare requires '--schema <path>'")
+    }
+    let .Some(cp) = catalog_path else {
+        return rejected("live compare requires '--catalog <path>' (ADR-011 trusted catalog)")
+    }
+
+    let schema_raw = try { std.sys.Fs.read_text(sp)? } catch {
+        std.sys.IoError { .. } => return rejected("cannot read schema file")
+        std.Malformed { .. } => return rejected("schema file is not valid UTF-8")
+    }
+    let spec = try { parse_domain_spec(schema_raw)? } catch {
+        DomainError { path, message } => return rejected("invalid domain schema at '$path': $message")
+    }
+
+    let cat_raw = try { std.sys.Fs.read_text(cp)? } catch {
+        std.sys.IoError { .. } => return rejected("cannot read catalog file")
+        std.Malformed { .. } => return rejected("catalog file is not valid UTF-8")
+    }
+    let cat = try { parse_trusted_catalog(cat_raw)? } catch {
+        RecordingError { message } => return rejected("invalid catalog: $message")
+    }
+
+    if catalog_lookup(cat, old_id).is_none() {
+        return rejected("subject '$old_id' is not registered in trusted catalog")
+    }
+    if catalog_lookup(cat, new_id).is_none() {
+        return rejected("subject '$new_id' is not registered in trusted catalog")
+    }
+
+    let num_cases = cases_opt ?? 100
+    let seed = seed_opt ?? 42
+    let res = run_live_campaign(spec, cat, [old_id, new_id], num_cases, seed)
+    let out_str = if fmt == "json" { render_report_json(res, "trusted_run") } else { render_report_text(res) }
+    CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
 }
 
-pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+pub fn dispatch_cli(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Process } {
     if args.len() == 0 {
         return CliOutcome {
             exit_code: EXIT_OK

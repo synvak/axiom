@@ -1,7 +1,7 @@
 namespace axiom
 
 test "e003_help_and_version_output" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         let h = dispatch_cli(["--help"])
         assert h.exit_code == 0
         assert h.stdout.contains("axiom")
@@ -14,7 +14,7 @@ test "e003_help_and_version_output" {
 
         let v = dispatch_cli(["--version"])
         assert v.exit_code == 0
-        assert v.stdout.contains("0.0.9")
+        assert v.stdout.contains("0.1.0")
         assert v.stdout.contains("strict-int-v1")
         assert v.stdout.contains("ax-json-1")
         assert v.stderr.is_empty()
@@ -22,7 +22,7 @@ test "e003_help_and_version_output" {
 }
 
 test "e004_unknown_option_rejected_exit_4" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         let bad = dispatch_cli(["--unknown-flag"])
         assert bad.exit_code == 4
         assert bad.stdout.is_empty()
@@ -31,7 +31,7 @@ test "e004_unknown_option_rejected_exit_4" {
 }
 
 test "e011_compare_recorded_empty_document_exit_4" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         std.sys.write_text("/empty.json", "")?
         let out = dispatch_cli(["compare", "--recorded", "/empty.json", "--format", "json"])
         assert out.exit_code == 4

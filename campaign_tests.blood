@@ -1,0 +1,83 @@
+namespace axiom
+
+test "e019_two_subjects_failing_identically_returns_exit_3_inconclusive" {
+    provide { std.sys.Host } {
+        std.sys.write_text(
+            "target/e019_catalog.json",
+            "{\"subjects\":[{\"id\":\"bad_a\",\"path\":\"target/subjects/bad_trailing\"},{\"id\":\"bad_b\",\"path\":\"target/subjects/bad_trailing\"}]}",
+        )?
+        let out = dispatch_cli([
+            "compare",
+            "--old", "bad_a",
+            "--new", "bad_b",
+            "--schema", "tests/fixtures/input.json",
+            "--catalog", "target/e019_catalog.json",
+            "--cases", "2",
+            "--seed", "42",
+            "--format", "json",
+        ])
+        assert out.exit_code == 3
+        let parsed = parse_strict_json(out.stdout)?
+        match parsed {
+            .Object(entries) => {
+                assert obj_field(entries, "status") == .Some(Value.Str("inconclusive"))
+                assert obj_field(entries, "exit") == .Some(Value.Int(3))
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "e020_live_inventory_campaign_finds_7_vs_4_and_witness" {
+    provide { std.sys.Host } {
+        std.sys.write_text(
+            "target/e020_catalog.json",
+            "{\"subjects\":[{\"id\":\"old_inv\",\"path\":\"target/subjects/inv_apply_all\"},{\"id\":\"new_inv\",\"path\":\"target/subjects/inv_dedup\"},{\"id\":\"same_inv\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        // Discrepancy campaign: inv_apply_all (4) vs inv_dedup (7)
+        let out = dispatch_cli([
+            "compare",
+            "--old", "old_inv",
+            "--new", "new_inv",
+            "--schema", "tests/fixtures/input.json",
+            "--catalog", "target/e020_catalog.json",
+            "--cases", "2",
+            "--seed", "42",
+            "--format", "json",
+        ])
+        assert out.exit_code == 1
+        assert out.stderr.is_empty()
+        let parsed = parse_strict_json(out.stdout)?
+        match parsed {
+            .Object(entries) => {
+                assert obj_field(entries, "format") == .Some(Value.Str("report/1"))
+                assert obj_field(entries, "source") == .Some(Value.Str("trusted_run"))
+                assert obj_field(entries, "status") == .Some(Value.Str("needs_decision"))
+                assert obj_field(entries, "exit") == .Some(Value.Int(1))
+                assert obj_field(entries, "attempts") == .Some(Value.Int(12))
+                let .Some(Value.Object(counts)) = obj_field(entries, "counts") else {
+                    assert false
+                    return ()
+                }
+                assert obj_field(counts, "planned") == .Some(Value.Int(2))
+                assert obj_field(counts, "ok") == .Some(Value.Int(1))
+                assert obj_field(counts, "needs_decision") == .Some(Value.Int(1))
+            }
+            _ => assert false
+        }
+
+        // Positive control: two equivalent subjects -> exit 0 observed_ok
+        let eq = dispatch_cli([
+            "compare",
+            "--old", "new_inv",
+            "--new", "same_inv",
+            "--schema", "tests/fixtures/input.json",
+            "--catalog", "target/e020_catalog.json",
+            "--cases", "2",
+            "--seed", "42",
+            "--format", "json",
+        ])
+        assert eq.exit_code == 0
+        assert eq.stdout.contains("\"status\":\"observed_ok\"")
+    }
+}

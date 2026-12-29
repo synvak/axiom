@@ -3,6 +3,14 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.1.0] - 2026-12-29
+### Added
+- **Phase F01 Milestone (First Deliverable Cut):** Full end-to-end live differential comparison engine (`app/compare.blood`) wired to `axiom compare --old <id> --new <id> --schema <path> --catalog <path> [--cases N] [--seed N] [--format text|json]`.
+- Verified end-to-end from a separate clean directory without network:
+  - **E020:** Stable inventory discrepancy (`old_inv` = `{"stock":4}` vs `new_inv` = `{"stock":7}`) returning `exit 1` (`needs_decision`) with `report/1` JSON validated against `contratos/report.schema.json`.
+  - **Positive control:** Two equivalent subjects returning `exit 0` (`observed_ok`).
+  - **E019:** Two subjects failing identically returning `exit 3` (`inconclusive`).
+
 ## [0.0.9] - 2026-12-29
 ### Added
 - Counterexample signature (`ADR-016`) and bounded descent shrinker (`ADR-017`) in `domain/shrink.blood`.

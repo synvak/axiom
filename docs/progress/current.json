@@ -1,24 +1,22 @@
 {
   "format": "progress/1",
-  "active": "0.1.0",
-  "status": "active",
-  "last_verified": "0.0.9",
-  "revision": "pending-commit",
+  "active": "0.1.1",
+  "status": "pending",
+  "last_verified": "0.1.0",
+  "revision": "f01-complete",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
-    "0.0.1: E001, E002, ADR-004 verified",
-    "0.0.2: E003, E004 verified",
-    "0.0.3: E005, E006 verified",
-    "0.0.4: E007, E008 verified",
-    "0.0.5: E009, E010 verified (7 vs 4)",
-    "0.0.6: E011, E012 verified (report/1 schema valid)",
-    "0.0.7: E013, E014 verified (0 orphans)",
-    "0.0.8: E015, E016 verified",
-    "0.0.9: blood check, blood lint (0 findings), blood test (19/19), E017 & E018 verified"
+    "F01 (0.0.1-0.1.0) COMPLETE: E001-E020 all verified",
+    "blood check: ok",
+    "blood lint: 0 findings",
+    "blood test: 21/21 passed",
+    "E020 live demo from /tmp: exit 1 (7 vs 4), report/1 schema valid",
+    "E019 identical failure control: exit 3 (inconclusive)",
+    "Positive control (equivalent subjects): exit 0 (observed_ok)"
   ],
   "open_questions": [],
   "external_gates": [
-    "Publicación externa y git push requieren autorización explícita del usuario"
+    "Publicación externa, tags y git push requieren autorización explícita del usuario"
   ],
-  "next_action": "Implementar 0.1.0 · Motor de comparación inicial (axiom compare --old --new --schema --cases --seed --catalog, E019, E020, demo offline desde otra carpeta)."
+  "next_action": "Iniciar Fase F02 con 0.1.1 · Almacén privado de evidencia (ADR-022, ADR-023, E021, E022)."
 }

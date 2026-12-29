@@ -69,3 +69,15 @@ jobs:
           test "${rc}" -eq 1
           grep -q '"format":"report/1"' /tmp/ci-inv.json
           grep -q '"planned":2' /tmp/ci-inv.json
+          cat <<EOF > /tmp/ci-catalog.json
+          {"subjects":[{"id":"old_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_apply_all"},{"id":"new_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_dedup"},{"id":"bad_a","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"},{"id":"bad_b","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"}]}
+          EOF
+          set +e
+          ./target/axiom compare --old old_inv --new new_inv --schema tests/fixtures/input.json --catalog /tmp/ci-catalog.json --cases 2 --seed 42 --format json > /tmp/ci-e020.json
+          rc_e020=$?
+          ./target/axiom compare --old bad_a --new bad_b --schema tests/fixtures/input.json --catalog /tmp/ci-catalog.json --cases 2 --seed 42 --format json > /tmp/ci-e019.json
+          rc_e019=$?
+          set -e
+          test "${rc_e020}" -eq 1
+          test "${rc_e019}" -eq 3
+          grep -q '"source":"trusted_run"' /tmp/ci-e020.json

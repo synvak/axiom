@@ -1,0 +1,105 @@
+namespace axiom
+
+priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError } {
+    let root = try { parse_strict_json(raw)? } catch {
+        ParseError { message, .. } => fail rec_err("invalid catalog JSON: $message")
+    }
+    match root {
+        .Object(entries) => {
+            check_allowed_keys(entries, ["subjects"], "catalog")?
+            let .Some(sv) = obj_field(entries, "subjects") else {
+                fail rec_err("catalog missing 'subjects' array")
+            }
+            let out: Vec<TrustedSubject> = []
+            let seen: Set<str> = Set.new()
+            match sv {
+                .Array(items) => {
+                    for it in items {
+                        match it {
+                            .Object(se) => {
+                                check_allowed_keys(se, ["id", "path"], "catalog subject")?
+                                let sid = expect_id_field(se, "id")?
+                                let spath = expect_str_field(se, "path")?
+                                if spath.is_empty() {
+                                    fail rec_err("catalog subject '$sid' has empty path")
+                                }
+                                if !seen.insert(sid.clone()) {
+                                    fail rec_err("duplicate catalog subject '$sid'")
+                                }
+                                out.push(TrustedSubject { id: move sid, binary_path: move spath })
+                            }
+                            _ => fail rec_err("catalog subject entry must be an object")
+                        }
+                    }
+                }
+                _ => fail rec_err("catalog 'subjects' must be an array")
+            }
+            TrustedCatalog { subjects: move out }
+        }
+        _ => fail rec_err("catalog root must be a JSON object")
+    }
+}
+
+priv fn observe_case_live(
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    case_id: str,
+    input: Value,
+    mut budget: Budget,
+) -> CaseOutcome needs { std.sys.Process } {
+    let series: Vec<SubjectSeries> = []
+    for sid in subject_ids {
+        let attempts: Vec<Attempt> = []
+        for _ in 0..3 {
+            attempts.push(observe_subject_process(cat, sid, input, mut budget))
+        }
+        series.push(SubjectSeries { subject: sid.clone(), attempts: move attempts })
+    }
+    let rc = RecordedCase {
+        id: case_id.clone()
+        input: input.clone()
+        series: move series
+    }
+    evaluate_case(rc)
+}
+
+priv fn run_live_campaign(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+) -> ComparisonResult needs { std.sys.Process } {
+    let essential_cap = num_cases * subject_ids.len() * 3
+    let essential_budget = budget_new(essential_cap, 2000)
+    let shrink_budget = budget_new(36, 2000)
+    let outcomes: Vec<CaseOutcome> = []
+
+    for idx in 0..num_cases {
+        let cid = "case_$idx"
+        let input = generate_case_value(spec, seed, idx)
+        let outcome = observe_case_live(cat, subject_ids, cid, input, mut essential_budget)
+
+        if outcome.category == .NeedsDecision {
+            if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
+                let shrunk = shrink_case_events(spec, outcome.input, sig, 6) { cand =>
+                    observe_case_live(cat, subject_ids, cid, cand, mut shrink_budget)
+                }
+                if shrunk.accepted_steps > 0 {
+                    outcome = CaseOutcome {
+                        case_id: outcome.case_id.clone()
+                        input: shrunk.reduced
+                        category: outcome.category
+                        partitions: outcome.partitions.clone()
+                        unstable_subjects: outcome.unstable_subjects.clone()
+                        error_subjects: outcome.error_subjects.clone()
+                        attempts_count: outcome.attempts_count
+                    }
+                }
+            }
+        }
+        outcomes.push(move outcome)
+    }
+
+    finalize_comparison("live", "ax-domain-1", PROFILE_VALUE, move outcomes, 0)
+}

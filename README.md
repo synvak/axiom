@@ -26,6 +26,16 @@ blood test
 blood build -o target/axiom
 ./target/axiom --help
 ./target/axiom --version
+
+# Recorded comparison (zero process execution)
+./target/axiom compare --recorded tests/fixtures/inventario.json --format json
+
+# Live supervised comparison against trusted catalog
+./target/axiom compare \
+  --old old_inv --new new_inv \
+  --schema tests/fixtures/input.json \
+  --catalog catalog.json \
+  --cases 2 --seed 42 --format json
 ```
 
 ## Architecture
