@@ -3,6 +3,11 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
+## [0.0.9] - 2026-12-29
+### Added
+- Counterexample signature (`ADR-016`) and bounded descent shrinker (`ADR-017`) in `domain/shrink.blood`.
+- Preserves original counterexample untouched (I04), validates every shrunk candidate against `ax-domain-1`, removes superfluous no-op events (E017), and rejects deletions that break the discrepancy signature (E018).
+
 ## [0.0.8] - 2026-12-29
 ### Added
 - `ax-domain-1` schema compiler and validator (`domain/spec.blood`) rejecting `$ref`, unknown keywords, and invalid ranges (`minItems > maxItems`, `minimum > maximum`, E016).

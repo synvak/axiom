@@ -1,0 +1,76 @@
+namespace axiom
+
+priv fn eval_inventory_in_memory(inp: Value) -> CaseOutcome {
+    // Pure in-memory oracle matching inv_dedup vs inv_apply_all for fast shrink unit tests
+    let stock_a: i64 = 0
+    let stock_b: i64 = 0
+    match inp {
+        .Object(entries) => {
+            let init = match obj_field(entries, "initial_stock") {
+                .Some(.Int(n)) => n
+                _ => 0
+            }
+            stock_a = init
+            stock_b = init
+            let seen: Set<i64> = Set.new()
+            if obj_field(entries, "events") is .Some(.Array(evs)) {
+                for ev in evs {
+                    if ev is .Object(ee) {
+                        let oid = match obj_field(ee, "order_id") {
+                            .Some(.Int(n)) => n
+                            _ => 0
+                        }
+                        let qty = match obj_field(ee, "quantity") {
+                            .Some(.Int(n)) => n
+                            _ => 0
+                        }
+                        stock_b -= qty
+                        if seen.insert(oid) {
+                            stock_a -= qty
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let va = Value.Object([ObjectEntry { key: "stock", value: Value.Int(stock_a) }])
+    let vb = Value.Object([ObjectEntry { key: "stock", value: Value.Int(stock_b) }])
+    let c = RecordedCase {
+        id: "shrink_probe"
+        input: inp.clone()
+        series: [
+            SubjectSeries { subject: "a", attempts: [Attempt.Val(va.clone()), Attempt.Val(va.clone()), Attempt.Val(va)] }
+            SubjectSeries { subject: "b", attempts: [Attempt.Val(vb.clone()), Attempt.Val(vb.clone()), Attempt.Val(vb)] }
+        ]
+    }
+    evaluate_case(c)
+}
+
+test "e017_and_e018_shrink_removes_noop_event_and_keeps_duplicate_charges" {
+    let schema_json = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"initial_stock\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":10},\"events\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"order_id\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"quantity\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}},\"required\":[\"order_id\",\"quantity\"]},\"minItems\":1,\"maxItems\":4}},\"required\":[\"initial_stock\",\"events\"]}"
+    let spec = parse_domain_spec(schema_json)?
+
+    // Original input has 3 events: 1 informative no-op (order_id=99, quantity=0) + 2 duplicate charges (order_id=42, quantity=3)
+    let original = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":99,\"quantity\":0},{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+    let orig_out = eval_inventory_in_memory(original)
+    let .Some(sig) = compute_signature(orig_out, PROFILE_VALUE) else {
+        assert false
+        return ()
+    }
+    assert sig.first_diff_path == "/stock"
+
+    let res = shrink_case_events(spec, original, sig, 20) { v => eval_inventory_in_memory(v) }
+
+    // Original is preserved untouched (I04)
+    assert canonical_json(res.original) == canonical_json(original)
+
+    // E017: Informative no-op event removed, 2 duplicate charges remain (still 7 vs 4)
+    let expected_reduced = parse_strict_json("{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]}")?
+    assert canonical_json(res.reduced) == canonical_json(expected_reduced)
+    assert res.accepted_steps == 1
+
+    // E018: Attempting to remove either of the two remaining charges broke signature and was rejected
+    assert res.rejected_steps >= 2
+    assert res.degree == .OneMinimal
+}

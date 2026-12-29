@@ -1,0 +1,183 @@
+namespace axiom
+
+@derive(Eq)
+pub struct CounterexampleSignature {
+    pub category: CaseCategory
+    pub partition_groups: Vec<Vec<str>>
+    pub first_diff_path: str
+    pub first_diff_kind: Option<DiffKind>
+    pub policy: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShrinkDegree {
+    None
+    Partial
+    OneMinimal
+}
+
+@derive(Eq)
+pub struct ShrinkResult {
+    pub original: Value
+    pub reduced: Value
+    pub signature: CounterexampleSignature
+    pub steps_tried: u64
+    pub accepted_steps: u64
+    pub rejected_steps: u64
+    pub degree: ShrinkDegree
+}
+
+priv fn compute_signature(outcome: CaseOutcome, policy: str) -> Option<CounterexampleSignature> {
+    if outcome.category != .NeedsDecision && outcome.category != .Violation {
+        return .None
+    }
+    if outcome.partitions.len() < 2 {
+        return .None
+    }
+    let groups: Vec<Vec<str>> = [p.subjects.clone() for p in outcome.partitions]
+    let d = first_diff(outcome.partitions[0].value, outcome.partitions[1].value)
+    let diff_path = match d {
+        .Some(sd) => sd.path.clone()
+        .None => ""
+    }
+    let diff_kind: Option<DiffKind> = match d {
+        .Some(sd) => .Some(sd.kind)
+        .None => .None
+    }
+    .Some(CounterexampleSignature {
+        category: outcome.category
+        partition_groups: move groups
+        first_diff_path: move diff_path
+        first_diff_kind: diff_kind
+        policy: policy.clone()
+    })
+}
+
+priv fn remove_array_element(items: [Value], drop_idx: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for i in 0..items.len() {
+        if i != drop_idx {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn candidate_without_event(v: Value, drop_idx: u64) -> Option<Value> {
+    match v {
+        .Array(items) => {
+            if drop_idx >= items.len() {
+                return .None
+            }
+            .Some(Value.Array(remove_array_element(items, drop_idx)))
+        }
+        .Object(entries) => {
+            let found = false
+            let new_entries: Vec<ObjectEntry> = []
+            for e in entries {
+                if e.key == "events" {
+                    match e.value {
+                        .Array(items) => {
+                            if drop_idx >= items.len() {
+                                return .None
+                            }
+                            found = true
+                            new_entries.push(ObjectEntry {
+                                key: e.key.clone()
+                                value: Value.Array(remove_array_element(items, drop_idx))
+                            })
+                        }
+                        _ => new_entries.push(e.clone())
+                    }
+                } else {
+                    new_entries.push(e.clone())
+                }
+            }
+            if !found {
+                return .None
+            }
+            .Some(Value.Object(move new_entries))
+        }
+        _ => .None
+    }
+}
+
+priv fn event_count_of(v: Value) -> u64 {
+    match v {
+        .Array(items) => items.len()
+        .Object(entries) => {
+            if obj_field(entries, "events") is .Some(.Array(items)) {
+                items.len()
+            } else {
+                0
+            }
+        }
+        _ => 0
+    }
+}
+
+priv fn shrink_case_events(
+    spec: DomainSpec,
+    original: Value,
+    target_sig: CounterexampleSignature,
+    max_steps: u64,
+    eval_fn: (Value) -> CaseOutcome,
+) -> ShrinkResult {
+    let current = original.clone()
+    let steps_tried: u64 = 0
+    let accepted_steps: u64 = 0
+    let rejected_steps: u64 = 0
+    let budget_exhausted = false
+
+    loop () {
+        let n = event_count_of(current)
+        if n == 0 {
+            break
+        }
+        let improved = false
+        for i in 0..n {
+            if steps_tried >= max_steps {
+                budget_exhausted = true
+                break
+            }
+            let .Some(cand) = candidate_without_event(current, i) else {
+                continue
+            }
+            if !validate_against_domain(spec, cand) {
+                continue
+            }
+            steps_tried += 1
+            let out = eval_fn(cand)
+            let sig = compute_signature(out, target_sig.policy)
+            if sig == .Some(target_sig.clone()) {
+                current = move cand
+                accepted_steps += 1
+                improved = true
+                break
+            } else {
+                rejected_steps += 1
+            }
+        }
+        if budget_exhausted || !improved {
+            break
+        }
+    }
+
+    let degree = if budget_exhausted {
+        ShrinkDegree.Partial
+    } else if accepted_steps > 0 {
+        ShrinkDegree.OneMinimal
+    } else {
+        ShrinkDegree.None
+    }
+
+    ShrinkResult {
+        original: original.clone()
+        reduced: move current
+        signature: target_sig.clone()
+        steps_tried
+        accepted_steps
+        rejected_steps
+        degree
+    }
+}
