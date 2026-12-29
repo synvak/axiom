@@ -1,0 +1,177 @@
+namespace axiom
+
+@derive(Eq, Show)
+pub struct RuleScope {
+    pub scope: str
+    pub domain: str
+    pub policy: str
+}
+
+@derive(Eq)
+pub struct ExpectationRule {
+    pub rule_id: str
+    pub rule_scope: RuleScope
+    pub input_canonical: str
+    pub expected_canonical: str
+    pub expected_value: Value
+}
+
+@derive(Eq)
+pub struct ExpectationTable {
+    pub rules: Vec<ExpectationRule>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubjectVerdictKind {
+    Matched
+    Violated
+    Unstable
+    Errored
+}
+
+@derive(Eq)
+pub struct SubjectVerdict {
+    pub subject: str
+    pub kind: SubjectVerdictKind
+    pub observed_canonical: Option<str>
+}
+
+@derive(Eq)
+pub struct EvaluatedCase {
+    pub outcome: CaseOutcome
+    pub applied_rule_id: Option<str>
+    pub expected_canonical: Option<str>
+    pub subject_verdicts: Vec<SubjectVerdict>
+}
+
+@derive(Eq)
+pub struct EvaluatedComparison {
+    pub comparison: ComparisonResult
+    pub details: Vec<EvaluatedCase>
+}
+
+priv fn expectation_rule_new(
+    rule_id: str,
+    rule_scope: RuleScope,
+    input: Value,
+    expected: Value,
+) -> ExpectationRule {
+    ExpectationRule {
+        rule_id: rule_id.clone()
+        rule_scope: rule_scope.clone()
+        input_canonical: canonical_json(input)
+        expected_canonical: canonical_json(expected)
+        expected_value: expected.clone()
+    }
+}
+
+priv fn lookup_expectation(
+    table: ExpectationTable,
+    rule_scope: RuleScope,
+    input_canonical: str,
+) -> Option<ExpectationRule> {
+    for r in table.rules {
+        if r.rule_scope == rule_scope && r.input_canonical == input_canonical {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn evaluate_case_with_expectations(
+    rule_scope: RuleScope,
+    c: RecordedCase,
+    table: ExpectationTable,
+) -> EvaluatedCase {
+    let base = evaluate_case(c)
+    let input_canon = canonical_json(base.input)
+    let .Some(rule) = lookup_expectation(table, rule_scope, input_canon) else {
+        return EvaluatedCase {
+            outcome: move base
+            applied_rule_id: .None
+            expected_canonical: .None
+            subject_verdicts: []
+        }
+    }
+
+    let verdicts: Vec<SubjectVerdict> = []
+    let any_violated = false
+    let any_inconclusive = false
+
+    for p in base.partitions {
+        let matched = p.canonical == rule.expected_canonical
+        if !matched {
+            any_violated = true
+        }
+        for s in p.subjects {
+            verdicts.push(SubjectVerdict {
+                subject: s.clone()
+                kind: if matched { SubjectVerdictKind.Matched } else { SubjectVerdictKind.Violated }
+                observed_canonical: .Some(p.canonical.clone())
+            })
+        }
+    }
+
+    for u in base.unstable_subjects {
+        any_inconclusive = true
+        verdicts.push(SubjectVerdict {
+            subject: u.clone()
+            kind: SubjectVerdictKind.Unstable
+            observed_canonical: .None
+        })
+    }
+
+    for e in base.error_subjects {
+        any_inconclusive = true
+        verdicts.push(SubjectVerdict {
+            subject: e.clone()
+            kind: SubjectVerdictKind.Errored
+            observed_canonical: .None
+        })
+    }
+
+    let new_category = if any_inconclusive || verdicts.is_empty() {
+        CaseCategory.Inconclusive
+    } else if any_violated {
+        CaseCategory.Violation
+    } else {
+        CaseCategory.ObservedOk
+    }
+
+    let updated = CaseOutcome {
+        case_id: base.case_id.clone()
+        input: base.input.clone()
+        category: new_category
+        partitions: base.partitions.clone()
+        unstable_subjects: base.unstable_subjects.clone()
+        error_subjects: base.error_subjects.clone()
+        attempts_count: base.attempts_count
+    }
+
+    EvaluatedCase {
+        outcome: move updated
+        applied_rule_id: .Some(rule.rule_id.clone())
+        expected_canonical: .Some(rule.expected_canonical.clone())
+        subject_verdicts: move verdicts
+    }
+}
+
+priv fn evaluate_recording_with_expectations(rec: Recording, table: ExpectationTable) -> EvaluatedComparison {
+    let rs = RuleScope {
+        scope: rec.scope.clone()
+        domain: rec.domain.clone()
+        policy: rec.policy.clone()
+    }
+    let details: Vec<EvaluatedCase> = []
+    let outcomes: Vec<CaseOutcome> = []
+    for c in rec.cases {
+        let ev = evaluate_case_with_expectations(rs, c, table)
+        outcomes.push(ev.outcome.clone())
+        details.push(move ev)
+    }
+    let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, 0)
+    EvaluatedComparison {
+        comparison: move comparison
+        details: move details
+    }
+}

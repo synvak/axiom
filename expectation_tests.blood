@@ -1,0 +1,64 @@
+namespace axiom
+
+test "e025_unanimous_wrong_agreement_is_violation_exit_2" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_42\",\"input\":{\"initial\":10,\"order_id\":42,\"events\":[{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3},{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3}]},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+    let rec = parse_recording(rec_json)?
+
+    let expected_input = parse_strict_json("{\"initial\":10,\"order_id\":42,\"events\":[{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3},{\"id\":\"e1\",\"kind\":\"charge\",\"qty\":3}]}")?
+    let expected_out = parse_strict_json("{\"stock\":7}")?
+    let rs = RuleScope { scope: "inventario", domain: "inventory_v1", policy: PROFILE_VALUE }
+    let rule = expectation_rule_new("dec_inv_42", rs, expected_input, expected_out)
+    let table = ExpectationTable { rules: [move rule] }
+
+    let res = evaluate_recording_with_expectations(rec, table)
+    assert res.comparison.exit_code == EXIT_VIOLATION
+    assert res.comparison.status == "violation"
+    assert res.comparison.counts.violation == 1
+    assert res.comparison.counts.ok == 0
+    assert res.details.len() == 1
+    assert res.details[0].applied_rule_id == .Some("dec_inv_42")
+    assert res.details[0].subject_verdicts.len() == 2
+    assert res.details[0].subject_verdicts[0].kind == .Violated
+    assert res.details[0].subject_verdicts[1].kind == .Violated
+}
+
+test "e026_different_identifier_does_not_apply_expectation" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\"],\"cases\":[{\"id\":\"dup_43\",\"input\":{\"initial\":10,\"order_id\":43},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}]}"
+    let rec = parse_recording(rec_json)?
+
+    let expected_input = parse_strict_json("{\"initial\":10,\"order_id\":42}")?
+    let expected_out = parse_strict_json("{\"stock\":7}")?
+    let rs = RuleScope { scope: "inventario", domain: "inventory_v1", policy: PROFILE_VALUE }
+    let rule = expectation_rule_new("dec_inv_42", rs, expected_input, expected_out)
+    let table = ExpectationTable { rules: [move rule] }
+
+    let res = evaluate_recording_with_expectations(rec, table)
+    assert res.comparison.exit_code == EXIT_OK
+    assert res.comparison.counts.ok == 1
+    assert res.comparison.counts.violation == 0
+    assert res.details.len() == 1
+    assert res.details[0].applied_rule_id.is_none()
+}
+
+test "e025_mixed_subjects_preserves_per_subject_verdicts_and_error_priority" {
+    let rec_json = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"inventory_v1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"subj_a\",\"subj_b\",\"subj_c\"],\"cases\":[{\"id\":\"mix_1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"subj_a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"subj_b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]},{\"subject\":\"subj_c\",\"attempts\":[{\"kind\":\"timeout\"},{\"kind\":\"timeout\"},{\"kind\":\"timeout\"}]}]}]}"
+    let rec = parse_recording(rec_json)?
+    let inp = parse_strict_json("{\"initial\":10}")?
+    let exp = parse_strict_json("{\"stock\":7}")?
+    let rs = RuleScope { scope: "inventario", domain: "inventory_v1", policy: PROFILE_VALUE }
+    let rule = expectation_rule_new("dec_mix", rs, inp, exp)
+    let table = ExpectationTable { rules: [move rule] }
+
+    let res = evaluate_recording_with_expectations(rec, table)
+    assert res.comparison.exit_code == EXIT_INCONCLUSIVE
+    assert res.details[0].subject_verdicts.len() == 3
+    let saw_matched = false
+    let saw_violated = false
+    let saw_errored = false
+    for v in res.details[0].subject_verdicts {
+        if v.subject == "subj_a" && v.kind == .Matched { saw_matched = true }
+        if v.subject == "subj_b" && v.kind == .Violated { saw_violated = true }
+        if v.subject == "subj_c" && v.kind == .Errored { saw_errored = true }
+    }
+    assert saw_matched && saw_violated && saw_errored
+}
