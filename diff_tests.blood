@@ -1,0 +1,58 @@
+namespace axiom
+
+test "e007_json_pointer_slash_and_tilde_reversible" {
+    let seg = "a/b~c/d~0~1"
+    let esc = pointer_escape(seg)
+    assert esc == "a~1b~0c~1d~00~01"
+    let back = pointer_unescape(esc)
+    assert back == .Some(seg)
+
+    // Invalid escape in pointer token rejected
+    assert pointer_unescape("bad~2token") == .None
+    assert pointer_unescape("trailing~") == .None
+
+    let a = parse_strict_json("{\"a/b~c\":1}")?
+    let b = parse_strict_json("{\"a/b~c\":2}")?
+    let d = first_diff(a, b)
+    let .Some(diff) = d else {
+        assert false
+        return ()
+    }
+    assert diff.path == "/a~1b~0c"
+    assert diff.kind == .ValueMismatch
+    assert diff.left == .Some(Value.Int(1))
+    assert diff.right == .Some(Value.Int(2))
+}
+
+test "e008_null_vs_missing_key_is_presence_diff" {
+    let with_null = parse_strict_json("{\"k\":null}")?
+    let missing = parse_strict_json("{}")?
+    let d = first_diff(with_null, missing)
+    let .Some(diff) = d else {
+        assert false
+        return ()
+    }
+    assert diff.path == "/k"
+    assert diff.kind == .Presence
+    assert diff.left == .Some(Value.Null)
+    assert diff.right == .None
+}
+
+test "canonical_json_key_order_independent_and_array_order_sensitive" {
+    let o1 = parse_strict_json("{\"z\": 1, \"a\": [true, \"hi\\n\", -0]}")?
+    let o2 = parse_strict_json("{\"a\": [true, \"hi\\u000a\", 0], \"z\": 1}")?
+    assert canonical_json(o1) == "{\"a\":[true,\"hi\\u000a\",0],\"z\":1}"
+    assert canonical_json(o1) == canonical_json(o2)
+    assert first_diff(o1, o2) == .None
+
+    // Array order IS significant
+    let arr1 = parse_strict_json("[1, 2]")?
+    let arr2 = parse_strict_json("[2, 1]")?
+    let d = first_diff(arr1, arr2)
+    let .Some(diff) = d else {
+        assert false
+        return ()
+    }
+    assert diff.path == "/0"
+    assert diff.kind == .ValueMismatch
+}

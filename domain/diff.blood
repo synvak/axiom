@@ -1,0 +1,318 @@
+namespace axiom
+
+@derive(Copy, Eq, Show)
+pub enum DiffKind {
+    Presence
+    TypeMismatch
+    ValueMismatch
+    ArrayLength
+}
+
+@derive(Eq)
+pub struct StructuralDiff {
+    pub path: str
+    pub kind: DiffKind
+    pub left: Option<Value>
+    pub right: Option<Value>
+}
+
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        87u8 + n
+    }
+}
+
+priv fn push_canonical_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower(b / 16u8))
+            out.push_byte(hex_lower(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn sorted_entries(entries: [ObjectEntry]) -> Vec<ObjectEntry> {
+    let copy: Vec<ObjectEntry> = [e.clone() for e in entries]
+    copy.sort_by { a, b => compare_str_bytes(a.key, b.key) }
+    copy
+}
+
+priv fn push_canonical_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => {
+            if b {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        }
+        .Int(n) => out.push_i64(n)
+        .Str(s) => push_canonical_string(mut out, s)
+        .Array(items) => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_byte(44u8)
+                }
+                push_canonical_value(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        }
+        .Object(entries) => {
+            let sorted = sorted_entries(entries)
+            out.push_byte(123u8)
+            for i in 0..sorted.len() {
+                if i > 0 {
+                    out.push_byte(44u8)
+                }
+                push_canonical_string(mut out, sorted[i].key)
+                out.push_byte(58u8)
+                push_canonical_value(mut out, sorted[i].value)
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+priv fn canonical_json(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_canonical_value(mut out, v)
+    out.to_str() ?? ""
+}
+
+priv fn pointer_escape(segment: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if b == 126u8 {
+            out.push_str("~0")
+        } else if b == 47u8 {
+            out.push_str("~1")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pointer_unescape(token: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < token.len() {
+        let b = token.byte(i)
+        if b == 126u8 {
+            if i + 1 >= token.len() {
+                return .None
+            }
+            let next = token.byte(i + 1)
+            if next == 48u8 {
+                out.push_byte(126u8)
+            } else if next == 49u8 {
+                out.push_byte(47u8)
+            } else {
+                return .None
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    match try out.to_str() {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+priv fn join_pointer(base: str, segment: str) -> str {
+    let esc = pointer_escape(segment)
+    "$base/$esc"
+}
+
+priv fn first_diff_at(path: str, left: Value, right: Value) -> Option<StructuralDiff> {
+    match left {
+        .Null => {
+            match right {
+                .Null => .None
+                _ => .Some(StructuralDiff {
+                    path: path.clone()
+                    kind: .TypeMismatch
+                    left: .Some(left.clone())
+                    right: .Some(right.clone())
+                })
+            }
+        }
+        .Bool(lb) => {
+            match right {
+                .Bool(rb) => {
+                    if lb == rb {
+                        .None
+                    } else {
+                        .Some(StructuralDiff {
+                            path: path.clone()
+                            kind: .ValueMismatch
+                            left: .Some(left.clone())
+                            right: .Some(right.clone())
+                        })
+                    }
+                }
+                _ => .Some(StructuralDiff {
+                    path: path.clone()
+                    kind: .TypeMismatch
+                    left: .Some(left.clone())
+                    right: .Some(right.clone())
+                })
+            }
+        }
+        .Int(li) => {
+            match right {
+                .Int(ri) => {
+                    if li == ri {
+                        .None
+                    } else {
+                        .Some(StructuralDiff {
+                            path: path.clone()
+                            kind: .ValueMismatch
+                            left: .Some(left.clone())
+                            right: .Some(right.clone())
+                        })
+                    }
+                }
+                _ => .Some(StructuralDiff {
+                    path: path.clone()
+                    kind: .TypeMismatch
+                    left: .Some(left.clone())
+                    right: .Some(right.clone())
+                })
+            }
+        }
+        .Str(ls) => {
+            match right {
+                .Str(rs) => {
+                    if ls == rs {
+                        .None
+                    } else {
+                        .Some(StructuralDiff {
+                            path: path.clone()
+                            kind: .ValueMismatch
+                            left: .Some(left.clone())
+                            right: .Some(right.clone())
+                        })
+                    }
+                }
+                _ => .Some(StructuralDiff {
+                    path: path.clone()
+                    kind: .TypeMismatch
+                    left: .Some(left.clone())
+                    right: .Some(right.clone())
+                })
+            }
+        }
+        .Array(la) => {
+            match right {
+                .Array(ra) => {
+                    let min_len = if la.len() < ra.len() { la.len() } else { ra.len() }
+                    for i in 0..min_len {
+                        let child_path = "$path/$i"
+                        if first_diff_at(child_path, la[i], ra[i]) is .Some(d) {
+                            return .Some(move d)
+                        }
+                    }
+                    if la.len() != ra.len() {
+                        return .Some(StructuralDiff {
+                            path: path.clone()
+                            kind: .ArrayLength
+                            left: .Some(left.clone())
+                            right: .Some(right.clone())
+                        })
+                    }
+                    .None
+                }
+                _ => .Some(StructuralDiff {
+                    path: path.clone()
+                    kind: .TypeMismatch
+                    left: .Some(left.clone())
+                    right: .Some(right.clone())
+                })
+            }
+        }
+        .Object(lo) => {
+            match right {
+                .Object(ro) => {
+                    let ls = sorted_entries(lo)
+                    let rs = sorted_entries(ro)
+                    let i: u64 = 0
+                    let j: u64 = 0
+                    while i < ls.len() || j < rs.len() {
+                        if i < ls.len() && j < rs.len() {
+                            match compare_str_bytes(ls[i].key, rs[j].key) {
+                                .Equal => {
+                                    let child_path = join_pointer(path, ls[i].key)
+                                    if first_diff_at(child_path, ls[i].value, rs[j].value) is .Some(d) {
+                                        return .Some(move d)
+                                    }
+                                    i += 1
+                                    j += 1
+                                }
+                                .Less => {
+                                    return .Some(StructuralDiff {
+                                        path: join_pointer(path, ls[i].key)
+                                        kind: .Presence
+                                        left: .Some(ls[i].value.clone())
+                                        right: .None
+                                    })
+                                }
+                                .Greater => {
+                                    return .Some(StructuralDiff {
+                                        path: join_pointer(path, rs[j].key)
+                                        kind: .Presence
+                                        left: .None
+                                        right: .Some(rs[j].value.clone())
+                                    })
+                                }
+                            }
+                        } else if i < ls.len() {
+                            return .Some(StructuralDiff {
+                                path: join_pointer(path, ls[i].key)
+                                kind: .Presence
+                                left: .Some(ls[i].value.clone())
+                                right: .None
+                            })
+                        } else {
+                            return .Some(StructuralDiff {
+                                path: join_pointer(path, rs[j].key)
+                                kind: .Presence
+                                left: .None
+                                right: .Some(rs[j].value.clone())
+                            })
+                        }
+                    }
+                    .None
+                }
+                _ => .Some(StructuralDiff {
+                    path: path.clone()
+                    kind: .TypeMismatch
+                    left: .Some(left.clone())
+                    right: .Some(right.clone())
+                })
+            }
+        }
+    }
+}
+
+priv fn first_diff(left: Value, right: Value) -> Option<StructuralDiff> {
+    first_diff_at("", left, right)
+}
