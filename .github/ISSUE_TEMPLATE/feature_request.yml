@@ -1,0 +1,55 @@
+name: Feature request
+description: Propose a new capability or an improvement to an existing contract.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        AXIOM follows a roadmap where every capability needs black-box evidence
+        and must preserve its invariants (see `README.md` and `AGENTS.md`).
+        Please describe the problem before proposing an implementation.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is currently impossible, unsafe or unnecessarily difficult?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Observable behavior and contract changes, including CLI flags, exit codes and outputs.
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Invariant and security impact
+      description: Which invariants (I01–I12) are touched? Could untrusted input gain authority or leak data?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches and why they are worse or out of scope.
+    validations:
+      required: false
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Acceptance evidence
+      description: How would we demonstrate end-to-end that the capability works (black-box tests, fixtures)?
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I agree to follow the Code of Conduct.
+          required: true

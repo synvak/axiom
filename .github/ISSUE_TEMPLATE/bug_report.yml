@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a reproducible defect in AXIOM (not a security vulnerability).
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve AXIOM. Please do **not** report security
+        vulnerabilities here; follow [SECURITY.md](https://github.com/synvak/axiom/blob/main/SECURITY.md)
+        instead.
+  - type: input
+    id: version
+    attributes:
+      label: AXIOM version / commit
+      description: Output of `axiom --version` or the git commit SHA.
+      placeholder: "axiom 0.2.1 (commit ...)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Blood version and Clang version.
+      placeholder: "Linux x86-64, Blood 0.0.26, Clang 18"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Exact commands, inputs, catalog and fixtures needed to reproduce the problem.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened and why (cite the contract or invariant if relevant).
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Exit code, stdout/stderr (sanitized) and observed state.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or evidence
+      description: Remove secrets, machine paths and private data before pasting.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I agree to follow the Code of Conduct.
+          required: true
+        - label: This report does not contain a security vulnerability (I will use SECURITY.md instead).
+          required: true
