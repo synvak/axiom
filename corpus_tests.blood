@@ -910,6 +910,11 @@ test "f03_026_imported_corpus_origins_must_exist_in_recording" {
         ])
         assert bad.exit_code == EXIT_REJECTED
         assert bad.stderr.contains("corpus")
+        let bad_replay = dispatch_cli([
+            "replay", "--recorded", rec_path.clone(), "--format", "json",
+        ])
+        assert bad_replay.exit_code == EXIT_REJECTED
+        assert bad_replay.stderr.contains("corpus")
 
         // Stored evidence with forged corpus origins must also fail closed in inspect.
         let forged_store = "${root}/forged_store"
@@ -924,6 +929,9 @@ test "f03_026_imported_corpus_origins_must_exist_in_recording" {
         let bad_ins = dispatch_cli(["inspect", "--store", forged_store.clone(), "--run", "run_forged", "--format", "json"])
         assert bad_ins.exit_code == EXIT_REJECTED
         assert bad_ins.stderr.contains("corpus")
+        let bad_store_replay = dispatch_cli(["replay", "--store", forged_store.clone(), "--run", "run_forged", "--format", "json"])
+        assert bad_store_replay.exit_code == EXIT_REJECTED
+        assert bad_store_replay.stderr.contains("corpus")
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }

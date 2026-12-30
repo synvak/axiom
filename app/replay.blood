@@ -289,6 +289,18 @@ priv fn replay_from_raw_observation_with_meta(
         fail rec_err("verification/1 evidence requires trusted decision-store rules")
     }
     let fixture = meta.store_env == .FixtureDemo
+    match meta.corpus.clone() {
+        .Some(c) => {
+            let rec_checked = match try parse_recording(raw_json) {
+                .Ok(r) => r
+                .Err(_) => fail rec_err("corpus metadata requires recording/1 evidence"),
+            }
+            if !corpus_matches_recording(c, rec_checked) {
+                fail rec_err("corpus metadata references an unknown case")
+            }
+        }
+        .None => {}
+    }
     let campaign_ok = match meta.campaign.clone() {
         .Some(c) => match try parse_recording(raw_json) {
             .Ok(rec_checked) => campaign_matches_recording(c, rec_checked, meta.skipped, false),
@@ -399,6 +411,17 @@ priv fn replay_from_raw_with_meta(
         .Some(meta_skipped)
     }
     let is_verification = recording_is_verification_raw(raw_json)
+    match meta.corpus.clone() {
+        .Some(c) => {
+            let .Some(rec_checked) = parse_any_evidence_recording(raw_json) else {
+                fail rec_err("corpus metadata requires valid recording evidence")
+            }
+            if !corpus_matches_recording(c, rec_checked) {
+                fail rec_err("corpus metadata references an unknown case")
+            }
+        }
+        .None => {}
+    }
     let campaign_ok = match meta.campaign.clone() {
         .Some(c) => match parse_any_evidence_recording(raw_json) {
             .Some(rec_checked) => {
