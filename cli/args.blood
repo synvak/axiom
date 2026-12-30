@@ -1,6 +1,6 @@
 namespace axiom
 
-pub const AXIOM_VERSION: str = "0.2.5"
+pub const AXIOM_VERSION: str = "0.2.6"
 
 pub struct CliOutcome {
     pub exit_code: u8
@@ -136,6 +136,7 @@ priv fn evidence_meta_json_campaign_with_unreproduced(
     skipped: u64,
     campaign: Option<CampaignEvidence>,
     unreproduced_cases: Vec<str>,
+    corpus: Option<CorpusEvidence>,
 ) -> Option<str> {
     let meta = serialize_recording_meta(RecordingMeta {
         store_env: env
@@ -143,6 +144,7 @@ priv fn evidence_meta_json_campaign_with_unreproduced(
         skipped: skipped
         campaign: campaign.clone()
         unreproduced_cases: unreproduced_cases.clone()
+        corpus: corpus.clone()
     })
     if meta.len() > MAX_RECORDING_BYTES {
         return .None
@@ -159,7 +161,7 @@ priv fn evidence_meta_json_campaign(
     skipped: u64,
     campaign: Option<CampaignEvidence>,
 ) -> Option<str> {
-    evidence_meta_json_campaign_with_unreproduced(env, move rules, skipped, campaign, [])
+    evidence_meta_json_campaign_with_unreproduced(env, move rules, skipped, campaign, [], .None)
 }
 
 priv fn evidence_meta_json(
@@ -234,6 +236,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let store_opt: Option<str> = .None
     let approval_source_opt: Option<str> = .None
     let approval_public_key_opt: Option<str> = .None
+    let corpus_path_opt: Option<str> = .None
+    let corpus_rounds_opt: Option<u64> = .None
+    let corpus_cases_opt: Option<u64> = .None
     let fixture_demo = false
 
     let i: u64 = 1
@@ -340,6 +345,35 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             }
             deadline_ms_opt = .Some(dm)
             i += 2
+        } else if flag == "--corpus" {
+            if corpus_path_opt.is_some() { return rejected("duplicate option '--corpus'") }
+            if i + 1 >= args.len() { return rejected("option '--corpus' requires a path") }
+            corpus_path_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--corpus-rounds" {
+            if corpus_rounds_opt.is_some() { return rejected("duplicate option '--corpus-rounds'") }
+            if i + 1 >= args.len() { return rejected("option '--corpus-rounds' requires an integer 0..$MAX_CORPUS_ROUNDS") }
+            let cr = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--corpus-rounds' integer")
+                std.Overflow { .. } => return rejected("'--corpus-rounds' out of range")
+            }
+            if cr > MAX_CORPUS_ROUNDS {
+                return rejected("'--corpus-rounds' must be between 0 and $MAX_CORPUS_ROUNDS")
+            }
+            corpus_rounds_opt = .Some(cr)
+            i += 2
+        } else if flag == "--corpus-cases" {
+            if corpus_cases_opt.is_some() { return rejected("duplicate option '--corpus-cases'") }
+            if i + 1 >= args.len() { return rejected("option '--corpus-cases' requires an integer 1..$MAX_CORPUS_CASES") }
+            let cc = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => return rejected("invalid '--corpus-cases' integer")
+                std.Overflow { .. } => return rejected("'--corpus-cases' out of range")
+            }
+            if cc < 1 || cc > MAX_CORPUS_CASES {
+                return rejected("'--corpus-cases' must be between 1 and $MAX_CORPUS_CASES")
+            }
+            corpus_cases_opt = .Some(cc)
+            i += 2
         } else if flag == "--format" {
             if format_opt.is_some() { return rejected("duplicate option '--format'") }
             if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
@@ -377,6 +411,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
 
     let fmt = format_opt ?? "text"
 
+    if (corpus_rounds_opt.is_some() || corpus_cases_opt.is_some()) && corpus_path_opt.is_none() {
+        return rejected("'--corpus-rounds' and '--corpus-cases' require '--corpus <path>'")
+    }
     if fixture_demo && store_opt.is_none() && recorded_path.is_none() {
         return rejected("'--fixture-demo' requires '--store <dir>' or '--recorded <path>'")
     }
@@ -396,7 +433,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     if recorded_path is .Some(path) {
-        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || scope_opt.is_some() || domain_opt.is_some() || generator_opt.is_some() || profile_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() {
+        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || scope_opt.is_some() || domain_opt.is_some() || generator_opt.is_some() || profile_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() || corpus_path_opt.is_some() || corpus_rounds_opt.is_some() || corpus_cases_opt.is_some() {
             return rejected("generation or live-subject flags cannot be combined with '--recorded'")
         }
         let loaded = try { load_recorded_evidence_file(path)? } catch {
@@ -416,6 +453,18 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             .None => []
         }
         let stored_skipped = if is_verification { 0 } else { rec.skipped }
+        // Ficha 026 / I07: imported corpus provenance is untrusted until every origin
+        // case id is proven to exist in the actual recording.
+        let meta_corpus_valid = match loaded.meta {
+            .Some(m) => match m.corpus.clone() {
+                .Some(c) => corpus_matches_recording(c, rec)
+                .None => true
+            }
+            .None => true
+        }
+        if !meta_corpus_valid {
+            return rejected("invalid recording metadata: corpus case origin not found in recording")
+        }
         let imported_campaign: Option<CampaignEvidence> = match loaded.meta {
             .Some(m) => match m.campaign.clone() {
                 .Some(c) => {
@@ -430,6 +479,16 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 .None => .None
             }
             .None => .None
+        }
+        // Corpus metadata is only trusted/preserved when its campaign block actually
+        // matches the recording; otherwise both are dropped as untrusted presentation.
+        let imported_corpus: Option<CorpusEvidence> = if imported_campaign.is_some() {
+            match loaded.meta {
+                .Some(m) => m.corpus.clone()
+                .None => .None
+            }
+        } else {
+            .None
         }
         let meta_fixture = match loaded.meta {
             .Some(m) => m.store_env == .FixtureDemo
@@ -492,7 +551,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                     .Some(table) => table.rules.clone()
                     .None => []
                 }
-                let .Some(meta_json) = evidence_meta_json_campaign_with_unreproduced(env, move rules, stored_skipped, imported_campaign, meta_unreproduced) else {
+                let .Some(meta_json) = evidence_meta_json_campaign_with_unreproduced(env, move rules, stored_skipped, imported_campaign, meta_unreproduced, imported_corpus) else {
                     return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
                 }
                 // R3-C01: the immutable evidence id binds both the recording bytes and its
@@ -553,7 +612,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     let .Some(old_id) = old_subj else {
-        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> [--profile strict-int-v1|full-program-v1] --schema <path> --catalog <path>'")
+        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> [--profile strict-int-v1|full-program-v1] --schema <path> --catalog <path> [--corpus <path> [--corpus-rounds 0..8] [--corpus-cases 1..100000]]'")
     }
     let .Some(new_id) = new_subj else {
         return rejected("live compare requires '--new <id>'")
@@ -579,6 +638,24 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         .Err(_) => return rejected("invalid domain schema JSON")
     }
 
+    // Ficha 026 / ADR-040: tests/docs inputs are read as inert text, never executed.
+    let corpus_config: Option<CorpusConfig> = match corpus_path_opt {
+        .None => .None
+        .Some(cpath) => {
+            if cpath.is_empty() {
+                return rejected("'--corpus' requires a non-empty path")
+            }
+            let extraction = try { extract_corpus(cpath, spec)? } catch {
+                CorpusError { message } => return rejected("corpus error: $message")
+            }
+            .Some(CorpusConfig {
+                extraction: extraction
+                max_cases: corpus_cases_opt ?? DEFAULT_CORPUS_CASES
+                rounds: corpus_rounds_opt ?? DEFAULT_CORPUS_ROUNDS
+            })
+        }
+    }
+
     let cat_raw = try { read_text_bounded(cp, MAX_JSON_BYTES)? } catch {
         StoreError { message, .. } => return rejected("cannot read catalog file: $message")
     }
@@ -597,9 +674,13 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     // R11/M04: preflight budget uses the adjusted target when a finite domain proves
     // exhaustion (e.g. bool domain with --cases 5 still only needs 2 essential cases).
     let generation_target = effective_generation_target(spec, num_cases).0
+    let corpus_upper = match corpus_config {
+        .Some(cc) => corpus_max_added_cases(cc)
+        .None => 0u64
+    }
     // Ficha 025: preflight covers one exploration attempt per subject (old/new) plus
     // the deterministic control sample confirmed with three attempts per subject.
-    let needed_invocations = live_minimum_essential_invocations(generation_target, 2u64)
+    let needed_invocations = live_minimum_essential_invocations(generation_target + corpus_upper, 2u64)
     let max_invocations = match max_invocations_opt {
         .Some(mv) => mv
         .None => {
@@ -689,8 +770,17 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         schema: .Some(schema_value.clone())
         profile: profile
         active_rules: preflight_rules.clone()
+        corpus: corpus_config.clone()
     }
     let placeholder_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+    let preflight_corpus_sha: Option<str> = match corpus_config {
+        .Some(cc) => .Some(cc.extraction.sha256.clone())
+        .None => .None
+    }
+    let preflight_corpus_cases: Option<u64> = match corpus_config {
+        .Some(_) => .Some(0u64)
+        .None => .None
+    }
     let preflight_campaign = CampaignEvidence {
         generator: .Some(generator_kind_tag(generator))
         seed: .Some(seed)
@@ -707,10 +797,27 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         possible_exact: possible_exact
         exhausted: false
         incomplete: true
+        corpus_sha256: preflight_corpus_sha
+        corpus_cases: preflight_corpus_cases
+    }
+    let preflight_corpus_evidence: Option<CorpusEvidence> = match corpus_config {
+        .Some(cc) => .Some(CorpusEvidence {
+            sha256: cc.extraction.sha256.clone()
+            rounds: cc.rounds
+            files: cc.extraction.files
+            skipped_files: cc.extraction.skipped_files
+            extracted: cc.extraction.extracted
+            unique: cc.extraction.unique
+            mutated: 0u64
+            cases: 0u64
+            truncated: cc.extraction.truncated
+            case_origins: []
+        })
+        .None => .None
     }
     // The placeholder accounts all target cases as skipped so it satisfies the
     // campaign-metadata consistency invariants checked by the strict parser.
-    if collect_evidence && evidence_meta_json_campaign(env, move preflight_rules, generation_target, .Some(move preflight_campaign)).is_none() {
+    if collect_evidence && evidence_meta_json_campaign_with_unreproduced(env, move preflight_rules, generation_target, .Some(move preflight_campaign), [], preflight_corpus_evidence).is_none() {
         return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
     }
     let live = try { run_live_campaign_with_evidence_configured_campaign(
@@ -793,6 +900,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             }
             let .Some(meta_json) = evidence_meta_json_campaign_with_unreproduced(
                 env, move rules, final_comp.counts.skipped, final_comp.coverage, live.unreproduced_cases,
+                live.corpus_evidence,
             ) else {
                 return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
             }
@@ -2093,6 +2201,13 @@ priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     let .Some(rec) = parse_any_evidence_recording(raw) else {
         return rejected("stored evidence payload is invalid")
     }
+    let meta_corpus_valid = match meta.corpus.clone() {
+        .Some(c) => corpus_matches_recording(c, rec)
+        .None => true
+    }
+    if !meta_corpus_valid {
+        return rejected("stored evidence metadata: corpus case origin not found in recording")
+    }
     let is_verification = parse_verification_recording(raw).is_some()
     let mode = if is_verification { "verify" } else { "compare" }
     let skipped: u64 = if is_verification { rec.skipped } else { meta.skipped }
@@ -2173,6 +2288,12 @@ priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             .Some(c) => root_entries.push(ObjectEntry { key: "campaign", value: campaign_to_value(c) })
             .None => {}
         }
+        if campaign_opt.is_some() {
+            match meta.corpus {
+                .Some(c) => root_entries.push(ObjectEntry { key: "corpus", value: corpus_evidence_to_value(c) })
+                .None => {}
+            }
+        }
         let json = canonical_json(Value.Object(move root_entries))
         return CliOutcome { exit_code: EXIT_OK, stdout: "${json}\n", stderr: "" }
     }
@@ -2190,6 +2311,15 @@ priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     match campaign_opt {
         .Some(c) => out.push_str(render_coverage_lines(c))
         .None => {}
+    }
+    if campaign_opt.is_some() {
+        match meta.corpus {
+            .Some(c) => {
+                let trunc_text = if c.truncated { "yes" } else { "no" }
+                out.push_str("corpus: files=${c.files} skipped_files=${c.skipped_files} extracted=${c.extracted} unique=${c.unique} mutated=${c.mutated} cases=${c.cases} origins=${c.case_origins.len()} rounds=${c.rounds} truncated=$trunc_text\n")
+            }
+            .None => {}
+        }
     }
     let safe_subjects = std.text.join(rec.subjects, ", ")
     out.push_str("subjects: ${escape_terminal_text(safe_subjects)}\n")

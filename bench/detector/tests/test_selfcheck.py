@@ -18,12 +18,14 @@ from pathlib import Path
 
 from lib.adapters.base import RepoAdapter, build_ideas_probes, extract_change_words
 from lib.common import (
+    count_lines,
     ensure_sealed_outside_workspace,
     run_capture,
     sha256_file,
     sha256_tree,
 )
-from lib.join import build_report, markdown_report, validate_comparison
+from lib.corpus_fixture import materialize
+from lib.join import adapter_lines, build_report, markdown_report, validate_comparison
 from lib.methods import (
     behave_spec_dir,
     comparison_key,
@@ -532,8 +534,62 @@ class E044ComparisonKeyTest(unittest.TestCase):
                     {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
                 )
 
+class CorpusFixtureTest(unittest.TestCase):
+    def test_materialized_corpus_is_deterministic_and_skips_synthetic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td) / "work"
+            (workspace / "seed").mkdir(parents=True)
+            repo = workspace / "repos" / "demo"
+            (repo / "testdata").mkdir(parents=True)
+            real_input = '{"a":1}'
+            (repo / "testdata" / "case.json").write_text(real_input, encoding="utf-8")
+            (workspace / "seed" / "demo.json").write_text(
+                json.dumps(
+                    {
+                        "examples": [
+                            {"args": "", "stdin": real_input},
+                            {"args": "--x", "stdin": '{"synthetic":true}'},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out = workspace / "corpus"
+            first = materialize(workspace, out)
+            second = materialize(workspace, out)
+            self.assertEqual(first["sha256"], second["sha256"])
+            repo_summary = first["repos"][0]
+            self.assertEqual(repo_summary["files"], 1)
+            self.assertEqual(repo_summary["skipped_synthetic_examples"], 1)
+            self.assertEqual(repo_summary["origins"][0]["source"], "testdata/case.json")
+            self.assertEqual(repo_summary["origins"][0]["bucket"], "tests")
+            files = sorted((out / "demo" / "tests").rglob("*.json"))
+            self.assertEqual(len(files), 1)
+            wrapper = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual(wrapper, {"args": "", "stdin": real_input})
+
+    def test_materialized_corpus_cannot_write_into_product_repo(self) -> None:
+        from lib.setup_env import PRODUCT_DIR
+
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td)
+            (workspace / "seed").mkdir()
+            with self.assertRaises(ValueError):
+                materialize(workspace, PRODUCT_DIR / "target" / "bad-corpus")
+
 
 class BenchContractTest(unittest.TestCase):
+    def test_axiom_corpus_adapter_lines_include_corpus_fixture(self) -> None:
+        fixture_lines = count_lines(DETECTOR_DIR / "lib" / "corpus_fixture.py")
+        self.assertEqual(
+            adapter_lines("axiom_corpus", "gron"),
+            adapter_lines("axiom_current", "gron") + fixture_lines,
+        )
+        self.assertEqual(
+            adapter_lines("axiom_corpus", "minify"),
+            adapter_lines("axiom_current", "minify") + fixture_lines,
+        )
+
     def test_detected_from_status_keeps_no_verdict_none(self) -> None:
         self.assertTrue(detected_from_status("needs_decision"))
         self.assertTrue(detected_from_status("violation"))

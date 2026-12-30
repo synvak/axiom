@@ -1,0 +1,937 @@
+namespace axiom
+
+// Ficha 026 · 0.2.6 · Ejemplos reales alterados (ADR-040)
+//
+// Behaviour list under TDD (red first):
+// 1. E051: a value extracted from a test file and a documentation file becomes one
+//    planned case whose provenance carries both references (no duplicate case).
+// 2. E052: the same seed and the same corpus produce byte-identical inputs/evidence.
+// 3. Tests/corpus are read as inert text: instructions found in documents are never
+//    executed; invalid domain values are ignored.
+// 4. Alteration applies remove, repeat, reorder and mix over corpus + approved cases;
+//    inputs causing a new response shape are kept and altered again in later
+//    reproducible rounds.
+
+priv fn corpus_test_str(entries: [ObjectEntry], key: str) -> str {
+    match obj_field(entries, key) {
+        .Some(.Str(s)) => s
+        _ => ""
+    }
+}
+
+priv fn corpus_test_u64(entries: [ObjectEntry], key: str) -> u64 {
+    match obj_field(entries, key) {
+        .Some(.Int(n)) => if n < 0 { 0 } else { n.to_u64() }
+        _ => 0
+    }
+}
+
+priv fn corpus_test_array(entries: [ObjectEntry], key: str) -> Vec<Value> {
+    match obj_field(entries, key) {
+        .Some(.Array(a)) => a.clone()
+        _ => []
+    }
+}
+
+priv fn corpus_test_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+test "f03_026_e051_same_value_from_test_and_doc_is_one_case_with_two_references" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_e051"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        std.sys.Fs.make_dir_all("${root}/corpus/docs")?
+        corpus_test_write("${root}/corpus/tests/fixture.json", "{\"a\":3,\"b\":4}")?
+        // Documentation contains the same value plus shell-like instructions that must
+        // remain inert data: neither the marker nor the command may run.
+        corpus_test_write(
+            "${root}/corpus/docs/README.md",
+            "# Example\n\nUse this input:\n\n```json\n{\"a\":3,\"b\":4}\n```\n\n$(touch target/f03_026_e051_never_executed)\ntouch target/f03_026_e051_never_executed\n",
+        )?
+        corpus_test_write("${root}/corpus/tests/invalid.json", "{\"a\":99,\"b\":4}")?
+        let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"b\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}},\"required\":[\"a\",\"b\"]}"
+        corpus_test_write("${root}/schema.json", schema)?
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let _ = try { std.sys.Fs.remove("target/f03_026_e051_never_executed")?; true } catch { std.sys.IoError { .. } => false }
+        let store = "${root}/store"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "0",
+            "--corpus-cases", "4",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let parsed = parse_strict_json(out.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = corpus_test_str(entries, "run_id")
+        let ev_id = corpus_test_str(entries, "evidence_id")
+        assert ev_id.starts_with("ev_")
+        let counts = match obj_field(entries, "counts") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        // Base approved case {"a":0,"b":0} + one merged corpus case {"a":3,"b":4}.
+        assert corpus_test_u64(counts, "planned") == 2
+        assert corpus_test_u64(counts, "ok") == 2
+
+        let ins = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert ins.exit_code == EXIT_OK
+        let iparsed = parse_strict_json(ins.stdout)?
+        let ientries = match iparsed {
+            .Object(e) => e
+            _ => []
+        }
+        let corpus = match obj_field(ientries, "corpus") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        assert corpus_test_str(corpus, "sha256").starts_with("sha256:")
+        assert corpus_test_u64(corpus, "extracted") == 2
+        assert corpus_test_u64(corpus, "unique") == 1
+        assert corpus_test_u64(corpus, "cases") == 1
+        let origins = corpus_test_array(corpus, "case_origins")
+        assert origins.len() == 1
+        let first_entry = match origins[0] {
+            .Object(o) => o
+            _ => []
+        }
+        let refs = corpus_test_array(first_entry, "references")
+        assert refs.len() == 2
+        let r0 = match refs[0] {
+            .Str(s) => s
+            _ => ""
+        }
+        let r1 = match refs[1] {
+            .Str(s) => s
+            _ => ""
+        }
+        assert r0.starts_with("test:") || r1.starts_with("test:")
+        assert r0.starts_with("doc:") || r1.starts_with("doc:")
+        assert (r0.contains("tests/fixture.json") || r1.contains("tests/fixture.json"))
+        assert (r0.contains("docs/README.md") || r1.contains("docs/README.md"))
+
+        // The campaign coverage also advertises the corpus identity and added cases.
+        let campaign = match obj_field(ientries, "campaign") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        assert corpus_test_str(campaign, "corpus_sha256").starts_with("sha256:")
+        assert corpus_test_u64(campaign, "corpus_cases") == 1
+
+        // No shell instruction embedded in the documentation was executed.
+        let marker_present = try { std.sys.Fs.exists("target/f03_026_e051_never_executed")? } catch { std.sys.IoError { .. } => false }
+        assert !marker_present
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_e052_same_seed_and_corpus_produce_same_inputs" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_e052"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        std.sys.Fs.make_dir_all("${root}/corpus/docs")?
+        corpus_test_write("${root}/corpus/tests/cases.json", "[1,2]\n")?
+        corpus_test_write("${root}/corpus/docs/guide.md", "Example input: `[3,4]`\n")?
+        let schema = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"minItems\":1,\"maxItems\":4}"
+        corpus_test_write("${root}/schema.json", schema)?
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let store_a = "${root}/store_a"
+        let store_b = "${root}/store_b"
+        let out_a = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "8",
+            "--store", store_a.clone(),
+            "--format", "json",
+        ])
+        assert out_a.exit_code == EXIT_OK
+        let out_b = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "8",
+            "--store", store_b.clone(),
+            "--format", "json",
+        ])
+        assert out_b.exit_code == EXIT_OK
+        let a_entries = match parse_strict_json(out_a.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let b_entries = match parse_strict_json(out_b.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let ev_a = corpus_test_str(a_entries, "evidence_id")
+        let ev_b = corpus_test_str(b_entries, "evidence_id")
+        assert ev_a.starts_with("ev_")
+        assert ev_a == ev_b
+        let raw_a = std.sys.Fs.read_text("${store_a}/evidence/${ev_a}.json")?
+        let raw_b = std.sys.Fs.read_text("${store_b}/evidence/${ev_b}.json")?
+        assert raw_a == raw_b
+        let meta_a = std.sys.Fs.read_text("${store_a}/evidence/${ev_a}.meta.json")?
+        let meta_b = std.sys.Fs.read_text("${store_b}/evidence/${ev_b}.meta.json")?
+        assert meta_a == meta_b
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_corpus_alteration_covers_remove_repeat_reorder_mix_and_new_shape_rounds" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_rounds"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        corpus_test_write("${root}/corpus/tests/array.json", "[1,2]\n")?
+        let schema = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"minItems\":1,\"maxItems\":4}"
+        corpus_test_write("${root}/schema.json", schema)?
+        // Same response structure for 1-2 element inputs; a structurally new response
+        // {"many":true} appears only for inputs of length >= 3.
+        let body = "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *\",\"*\",\"*) printf '{\"many\":true}\\n' ;;\n  *) printf '{\"shape\":\"plain\"}\\n' ;;\nesac\n"
+        corpus_test_write("${root}/old.sh", body)?
+        corpus_test_write("${root}/new.sh", body)?
+        for p in ["${root}/old.sh", "${root}/new.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"${root}/old.sh\"},{\"id\":\"new\",\"path\":\"${root}/new.sh\"}]}")?
+        let store = "${root}/store"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "2",
+            "--corpus-cases", "9",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = corpus_test_str(entries, "run_id")
+        let ins = dispatch_cli(["inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json"])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let corpus = match obj_field(ientries, "corpus") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        let origins = corpus_test_array(corpus, "case_origins")
+        assert origins.len() > 0
+        let saw_remove = false
+        let saw_repeat = false
+        let saw_reorder = false
+        let saw_mix = false
+        let saw_round2 = false
+        for o in origins {
+            match o {
+                .Object(oe) => {
+                    for rv in corpus_test_array(oe, "references") {
+                        match rv {
+                            .Str(r) => {
+                                if r.contains("mutation:round=1:op=remove:") { saw_remove = true }
+                                if r.contains("mutation:round=1:op=repeat:") { saw_repeat = true }
+                                if r.contains("mutation:round=1:op=reorder:") { saw_reorder = true }
+                                if r.contains("mutation:round=1:op=mix:") { saw_mix = true }
+                                if r.contains("mutation:round=2:") { saw_round2 = true }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_remove
+        assert saw_repeat
+        assert saw_reorder
+        assert saw_mix
+        assert saw_round2
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_no_new_shape_keeps_only_first_alteration_round" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_no_round2"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        corpus_test_write("${root}/corpus/tests/array.json", "[1,2]\n")?
+        let schema = "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"minItems\":1,\"maxItems\":4}"
+        corpus_test_write("${root}/schema.json", schema)?
+        corpus_test_write("${root}/old.sh", "#!/bin/sh\ncat >/dev/null\nprintf '{\"shape\":\"plain\"}\\n'\n")?
+        corpus_test_write("${root}/new.sh", "#!/bin/sh\ncat >/dev/null\nprintf '{\"shape\":\"plain\"}\\n'\n")?
+        for p in ["${root}/old.sh", "${root}/new.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"${root}/old.sh\"},{\"id\":\"new\",\"path\":\"${root}/new.sh\"}]}")?
+        let store = "${root}/store"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "2",
+            "--corpus-cases", "9",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = corpus_test_str(entries, "run_id")
+        let ins = dispatch_cli(["inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json"])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let corpus = match obj_field(ientries, "corpus") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        assert corpus_test_u64(corpus, "mutated") > 0
+        let saw_round2 = false
+        for o in corpus_test_array(corpus, "case_origins") {
+            match o {
+                .Object(oe) => {
+                    for rv in corpus_test_array(oe, "references") {
+                        match rv {
+                            .Str(r) => if r.contains("mutation:round=2:") { saw_round2 = true }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert !saw_round2
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_invalid_corpus_inputs_and_flags_rejected" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_negative"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        std.sys.write_text("${root}/corpus/tests/bad.json", "{not json")?
+        let schema = "{\"type\":\"boolean\"}"
+        std.sys.write_text("${root}/schema.json", schema)?
+        std.sys.write_text("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let missing = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--corpus", "${root}/does_not_exist",
+        ])
+        assert missing.exit_code == EXIT_REJECTED
+        assert missing.stderr.contains("corpus")
+        let bad_rounds = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--corpus", "${root}/corpus", "--corpus-rounds", "99",
+        ])
+        assert bad_rounds.exit_code == EXIT_REJECTED
+        let recorded_mix = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--corpus", "${root}/corpus",
+        ])
+        assert recorded_mix.exit_code == EXIT_REJECTED
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_corpus_metadata_roundtrip_and_closed_validation" {
+    let zero = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    let other = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    let schema_v = parse_strict_json("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"b\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}},\"required\":[\"a\",\"b\"]}")?
+    let schema_sha = "sha256:${sha256_hex_str(canonical_json(schema_v))}"
+    let campaign = CampaignEvidence {
+        generator: .Some("ax-gen-2")
+        seed: .Some(42)
+        schema_sha256: .Some(schema_sha.clone())
+        schema: .Some(schema_v.clone())
+        binaries: [
+            SubjectFingerprint { subject: "old", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+            SubjectFingerprint { subject: "new", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+        ]
+        requested: 1
+        target: 3
+        tried: 3
+        possible: 100
+        possible_exact: true
+        exhausted: false
+        incomplete: false
+        explored: .Some(3u64)
+        search_attempts: .Some(6u64)
+        corpus_sha256: .Some(zero.clone())
+        corpus_cases: .Some(2u64)
+    }
+    let corpus = CorpusEvidence {
+        sha256: zero.clone()
+        rounds: 1
+        files: 2
+        skipped_files: 0
+        extracted: 3
+        unique: 2
+        mutated: 2
+        cases: 2
+        truncated: false
+        case_origins: [
+            CorpusCaseOrigin { case_id: "case_1", references: ["test:tests/a.json:1", "doc:README.md:3"] }
+            CorpusCaseOrigin { case_id: "case_2", references: ["mutation:round=1:op=remove:parent=case_1"] }
+        ]
+    }
+    let raw = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        skipped: 0
+        campaign: .Some(campaign.clone())
+        unreproduced_cases: []
+        corpus: .Some(corpus.clone())
+    })
+    let .Some(parsed) = parse_recording_meta(raw) else {
+        assert false
+        return
+    }
+    assert parsed.corpus == .Some(corpus.clone())
+
+    // Closed parser rejects impossible internal counters (rounds=0 with mutations,
+    // or more cases than unique+mutated can explain).
+    let rounds0_mutated = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        skipped: 0
+        campaign: .Some(campaign.clone())
+        unreproduced_cases: []
+        corpus: .Some(CorpusEvidence {
+            sha256: zero.clone()
+            rounds: 0
+            files: 2
+            skipped_files: 0
+            extracted: 2
+            unique: 1
+            mutated: 1
+            cases: 2
+            truncated: false
+            case_origins: []
+        })
+    })
+    assert parse_recording_meta(rounds0_mutated).is_none()
+    let cases_over_unique_mutated = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        skipped: 0
+        campaign: .Some(campaign.clone())
+        unreproduced_cases: []
+        corpus: .Some(CorpusEvidence {
+            sha256: zero.clone()
+            rounds: 1
+            files: 2
+            skipped_files: 0
+            extracted: 2
+            unique: 1
+            mutated: 0
+            cases: 2
+            truncated: false
+            case_origins: []
+        })
+    })
+    assert parse_recording_meta(cases_over_unique_mutated).is_none()
+
+    // Cross-check between campaign identity and corpus evidence is strict.
+    let bad_cases = CorpusEvidence {
+        sha256: zero.clone()
+        rounds: 1
+        files: 2
+        skipped_files: 0
+        extracted: 3
+        unique: 2
+        mutated: 2
+        cases: 3
+        truncated: false
+        case_origins: [
+            CorpusCaseOrigin { case_id: "case_1", references: ["test:tests/a.json:1"] }
+        ]
+    }
+    let mismatched_cases = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        skipped: 1
+        campaign: .Some(campaign.clone())
+        unreproduced_cases: []
+        corpus: .Some(bad_cases)
+    })
+    assert parse_recording_meta(mismatched_cases).is_none()
+    let bad_sha = CorpusEvidence {
+        sha256: other
+        rounds: 1
+        files: 2
+        skipped_files: 0
+        extracted: 3
+        unique: 2
+        mutated: 2
+        cases: 2
+        truncated: false
+        case_origins: []
+    }
+    let mismatched_sha = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        skipped: 0
+        campaign: .Some(campaign.clone())
+        unreproduced_cases: []
+        corpus: .Some(bad_sha)
+    })
+    assert parse_recording_meta(mismatched_sha).is_none()
+    let campaign_without_corpus = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        skipped: 0
+        campaign: .Some(CampaignEvidence {
+            generator: .Some("ax-gen-2")
+            seed: .Some(42)
+            schema_sha256: .Some(schema_sha.clone())
+            schema: .Some(schema_v.clone())
+            binaries: [
+                SubjectFingerprint { subject: "old", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+                SubjectFingerprint { subject: "new", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+            ]
+            requested: 1
+            target: 1
+            tried: 1
+            possible: 100
+            possible_exact: true
+            exhausted: false
+            incomplete: false
+            explored: .Some(1u64)
+            search_attempts: .Some(2u64)
+        })
+        unreproduced_cases: []
+        corpus: .Some(corpus.clone())
+    })
+    assert parse_recording_meta(campaign_without_corpus).is_none()
+    // Closed corpus schema rejects unknown keys and invalid provenance references.
+    let unknown_key = raw.replace("\"format\":\"seed_corpus/1\"", "\"format\":\"seed_corpus/1\",\"extra\":1")
+    assert parse_recording_meta(unknown_key).is_none()
+    let bad_ref_corpus = CorpusEvidence {
+        sha256: zero.clone()
+        rounds: 1
+        files: 2
+        skipped_files: 0
+        extracted: 3
+        unique: 2
+        mutated: 2
+        cases: 2
+        truncated: false
+        case_origins: [
+            CorpusCaseOrigin { case_id: "case_1", references: ["bad:ref"] }
+        ]
+    }
+    let bad_ref_raw = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        skipped: 0
+        campaign: .Some(campaign)
+        unreproduced_cases: []
+        corpus: .Some(bad_ref_corpus)
+    })
+    assert parse_recording_meta(bad_ref_raw).is_none()
+}
+
+test "f03_026_single_file_corpus_root_classifies_by_given_path" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_single_file"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/tests")?
+        corpus_test_write("${root}/tests/input.txt", "3\n")?
+        corpus_test_write("${root}/schema.json", "{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}")?
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let store = "${root}/store"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/tests/input.txt",
+            "--corpus-rounds", "0",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = corpus_test_str(entries, "run_id")
+        let ins = dispatch_cli(["inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json"])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let corpus = match obj_field(ientries, "corpus") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        assert corpus_test_u64(corpus, "files") == 1
+        assert corpus_test_u64(corpus, "unique") == 1
+        let origins = corpus_test_array(corpus, "case_origins")
+        assert origins.len() == 1
+        let first_entry = match origins[0] {
+            .Object(o) => o
+            _ => []
+        }
+        let refs = corpus_test_array(first_entry, "references")
+        assert refs.len() == 1
+        let r0 = match refs[0] {
+            .Str(s) => s
+            _ => ""
+        }
+        assert r0 == "test:input.txt:1"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_preflight_covers_empty_corpus_mutation_rounds" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_preflight_empty"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        corpus_test_write("${root}/schema.json", "{\"type\":\"boolean\"}")?
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "2", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "2",
+            "--corpus-cases", "10",
+            "--max-invocations", "16",
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_REJECTED
+        assert out.stderr.contains("essential invocations")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_preflight_control_sample_matches_extended_base_campaign" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_preflight_sample"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        let mut_text = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n"
+        corpus_test_write("${root}/corpus/tests/values.json", mut_text)?
+        corpus_test_write("${root}/schema.json", "{\"type\":\"integer\",\"minimum\":0,\"maximum\":99}")?
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "5", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "0",
+            "--corpus-cases", "15",
+            "--max-invocations", "52",
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let counts = match obj_field(entries, "counts") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        let planned = corpus_test_u64(counts, "planned")
+        // The extended target (20) keeps only the deterministic control sample, not
+        // every base case: the exact 52-invocation budget completes cleanly.
+        assert planned >= 1
+        assert planned <= 3
+        assert corpus_test_u64(counts, "ok") == planned
+        assert corpus_test_u64(counts, "skipped") == 0
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_control_char_corpus_filenames_are_skipped_without_origin_loss" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_control_filename"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        corpus_test_write("${root}/corpus/tests/bad\nname.json", "[7,8]\n")?
+        corpus_test_write("${root}/schema.json", "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"minItems\":1,\"maxItems\":4}")?
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let store = "${root}/store"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "0",
+            "--corpus-cases", "4",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = corpus_test_str(entries, "run_id")
+        let ins = dispatch_cli(["inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json"])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let corpus = match obj_field(ientries, "corpus") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        assert corpus_test_u64(corpus, "files") == 0
+        assert corpus_test_u64(corpus, "skipped_files") == 1
+        assert corpus_test_u64(corpus, "unique") == 0
+        assert corpus_test_u64(corpus, "cases") == 0
+        assert corpus_test_array(corpus, "case_origins").len() == 0
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_extraction_attempts_are_bounded_and_mark_truncated" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_attempts"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        let content = std.bytes.Bytes.new()
+        for _ in 0..5000 {
+            content.push_byte(92u8)
+            content.push_byte(34u8)
+        }
+        corpus_test_write("${root}/corpus/tests/slow.json", content.to_str() ?? "")?
+        corpus_test_write("${root}/schema.json", "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"minItems\":1,\"maxItems\":4}")?
+        corpus_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let store = "${root}/store"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-026",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "0",
+            "--corpus-cases", "4",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = corpus_test_str(entries, "run_id")
+        let ins = dispatch_cli(["inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json"])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let corpus = match obj_field(ientries, "corpus") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        assert corpus_test_u64(corpus, "files") == 1
+        assert obj_field(corpus, "truncated") == .Some(Value.Bool(true))
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_026_imported_corpus_origins_must_exist_in_recording" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_026_origins"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(root)?
+        let rec_path = "${root}/rec.json"
+        let meta_path = "${root}/rec.meta.json"
+        let case0 = RecordedCase {
+            id: "case_0"
+            input: Value.Int(5)
+            series: [
+                SubjectSeries { subject: "old", attempts: [Attempt.Val(Value.Int(5)), Attempt.Val(Value.Int(5)), Attempt.Val(Value.Int(5))] }
+                SubjectSeries { subject: "new", attempts: [Attempt.Val(Value.Int(5)), Attempt.Val(Value.Int(5)), Attempt.Val(Value.Int(5))] }
+            ]
+        }
+        let case1 = RecordedCase {
+            id: "case_1"
+            input: Value.Int(7)
+            series: [
+                SubjectSeries { subject: "old", attempts: [Attempt.Val(Value.Int(7)), Attempt.Val(Value.Int(7)), Attempt.Val(Value.Int(7))] }
+                SubjectSeries { subject: "new", attempts: [Attempt.Val(Value.Int(7)), Attempt.Val(Value.Int(7)), Attempt.Val(Value.Int(7))] }
+            ]
+        }
+        std.sys.write_text(rec_path.clone(), serialize_recording_json(
+            "import-scope", "import-domain", PROFILE_VALUE, ["old", "new"], [case0, case1],
+        ))?
+        let schema_v = parse_strict_json("{\"type\":\"integer\",\"minimum\":0,\"maximum\":99}")?
+        let schema_sha = "sha256:${sha256_hex_str(canonical_json(schema_v))}"
+        let corpus_sha = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        let campaign = CampaignEvidence {
+            generator: .Some("ax-gen-2")
+            seed: .Some(42)
+            schema_sha256: .Some(schema_sha.clone())
+            schema: .Some(schema_v.clone())
+            binaries: [
+                SubjectFingerprint { subject: "old", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+                SubjectFingerprint { subject: "new", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+            ]
+            requested: 2
+            target: 3
+            tried: 2
+            possible: 100
+            possible_exact: true
+            exhausted: false
+            incomplete: false
+            explored: .Some(3u64)
+            search_attempts: .Some(6u64)
+            corpus_sha256: .Some(corpus_sha.clone())
+            corpus_cases: .Some(1u64)
+        }
+        let good = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 0
+            campaign: .Some(campaign.clone())
+            unreproduced_cases: []
+            corpus: .Some(CorpusEvidence {
+                sha256: corpus_sha.clone()
+                rounds: 1
+                files: 1
+                skipped_files: 0
+                extracted: 1
+                unique: 1
+                mutated: 0
+                cases: 1
+                truncated: false
+                case_origins: [
+                    CorpusCaseOrigin { case_id: "case_1", references: ["test:tests/a.json:1"] }
+                ]
+            })
+        })
+        std.sys.write_text(meta_path, good)?
+        let store = "${root}/store"
+        let ok = dispatch_cli([
+            "compare", "--recorded", rec_path.clone(), "--store", store.clone(), "--format", "json",
+        ])
+        assert ok.exit_code == EXIT_OK
+        let entries = match parse_strict_json(ok.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = corpus_test_str(entries, "run_id")
+        let ins = dispatch_cli(["inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json"])
+        assert ins.exit_code == EXIT_OK
+        assert ins.stdout.contains("\"corpus\"")
+
+        let forged = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 0
+            campaign: .Some(campaign.clone())
+            unreproduced_cases: []
+            corpus: .Some(CorpusEvidence {
+                sha256: corpus_sha.clone()
+                rounds: 1
+                files: 1
+                skipped_files: 0
+                extracted: 1
+                unique: 1
+                mutated: 0
+                cases: 1
+                truncated: false
+                case_origins: [
+                    CorpusCaseOrigin { case_id: "case_999999", references: ["test:tests/a.json:1"] }
+                ]
+            })
+        })
+        std.sys.write_text(meta_path, forged)?
+        let bad = dispatch_cli([
+            "compare", "--recorded", rec_path.clone(), "--format", "json",
+        ])
+        assert bad.exit_code == EXIT_REJECTED
+        assert bad.stderr.contains("corpus")
+        let bad_replay = dispatch_cli([
+            "replay", "--recorded", rec_path.clone(), "--format", "json",
+        ])
+        assert bad_replay.exit_code == EXIT_REJECTED
+        assert bad_replay.stderr.contains("corpus")
+
+        // Stored evidence with forged corpus origins must also fail closed in inspect.
+        let forged_store = "${root}/forged_store"
+        let raw = std.sys.Fs.read_text(rec_path)?
+        let ev_id = make_bounded_id("ev", "${raw}|$forged|")
+        store_put_evidence_bundle(forged_store, ev_id, EvidenceBundleInput {
+            payload_json: raw
+            meta_json: forged
+            witness_opt: .None
+        })?
+        store_put_run_reference(forged_store, "run_forged", ev_id)?
+        let bad_ins = dispatch_cli(["inspect", "--store", forged_store.clone(), "--run", "run_forged", "--format", "json"])
+        assert bad_ins.exit_code == EXIT_REJECTED
+        assert bad_ins.stderr.contains("corpus")
+        let bad_store_replay = dispatch_cli(["replay", "--store", forged_store.clone(), "--run", "run_forged", "--format", "json"])
+        assert bad_store_replay.exit_code == EXIT_REJECTED
+        assert bad_store_replay.stderr.contains("corpus")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

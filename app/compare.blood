@@ -22,6 +22,8 @@ pub struct LiveCampaignOutput {
     // Ficha 025: search-stage attempts and unreproduced candidate case ids.
     pub search_attempts: u64
     pub unreproduced_cases: Vec<str>
+    // Ficha 026: provenance/corpus evidence persisted in recording_meta/1.
+    pub corpus_evidence: Option<CorpusEvidence> = .None
 }
 
 // Ficha 025 / ADR-038: deterministic control sample of exploration-clean inputs.
@@ -65,6 +67,8 @@ pub struct LiveCampaignConfig {
     // exploration is clean and the input is outside the control sample; exploration
     // alone can never satisfy or bypass an active expectation rule.
     pub active_rules: Vec<ExpectationRule> = []
+    // Ficha 026 / ADR-040: optional tests/docs seed corpus and alteration budget.
+    pub corpus: Option<CorpusConfig> = .None
 }
 
 priv fn normalize_binary_digest(digest: Option<str>) -> str {
@@ -242,6 +246,19 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
     }
 }
 
+priv fn attempt_error_tag(ek: AttemptErrorKind) -> str {
+    match ek {
+        .Timeout => "timeout"
+        .SpawnError => "spawn_error"
+        .Nonzero => "nonzero"
+        .Signal => "signal"
+        .OutputLimit => "output_limit"
+        .InvalidJson => "invalid_json"
+        .Cancelled => "cancelled"
+        .Missing => "missing"
+    }
+}
+
 priv fn attempt_to_value(att: Attempt) -> Value {
     match att {
         .Val(v) => Value.Object([
@@ -249,16 +266,7 @@ priv fn attempt_to_value(att: Attempt) -> Value {
             ObjectEntry { key: "value", value: v.clone() }
         ])
         .Err(ek) => {
-            let tag = match ek {
-                .Timeout => "timeout"
-                .SpawnError => "spawn_error"
-                .Nonzero => "nonzero"
-                .Signal => "signal"
-                .OutputLimit => "output_limit"
-                .InvalidJson => "invalid_json"
-                .Cancelled => "cancelled"
-                .Missing => "missing"
-            }
+            let tag = attempt_error_tag(ek)
             Value.Object([ObjectEntry { key: "kind", value: Value.Str(tag) }])
         }
     }
@@ -364,24 +372,38 @@ priv fn serialize_witnesses_json(witnesses: [ReducedWitness], secondary_attempts
     .Some(move json)
 }
 
+@derive(Eq)
+priv struct ExploreInfo {
+    pub candidate: bool
+    pub shapes: Vec<str>
+}
+
 // Ficha 025: single-attempt exploration pass. It only answers whether the input is a
 // candidate finding (any single-observation difference or any error); it never builds
 // a CaseOutcome, never emits green and never satisfies an expectation rule.
-priv fn explore_case_live(
+// Ficha 026: it also collects the structural response shapes observed for each subject
+// so corpus alteration can retain inputs that reveal a new response shape.
+priv fn explore_case_live_shapes(
     cat: TrustedCatalog,
     subject_ids: [str],
     input: Value,
     mut budget: Budget,
     deadline_ns: u64,
     profile: ProgramProfile,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+) -> ExploreInfo needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let first_canon: Option<str> = .None
     let differs = false
     let saw_error = false
+    let shapes: Vec<str> = []
+    let seen_shapes: Set<str> = Set.new()
     for sid in subject_ids {
         let att = observe_subject_profile_until(cat, sid, input, mut budget, deadline_ns, profile)
         match att {
             .Val(v) => {
+                let shape = response_shape(v)
+                if seen_shapes.insert(shape.clone()) {
+                    shapes.push(move shape)
+                }
                 let canon = canonical_json(v)
                 match first_canon {
                     .None => {
@@ -394,12 +416,132 @@ priv fn explore_case_live(
                     }
                 }
             }
-            .Err(_) => {
+            .Err(ek) => {
                 saw_error = true
+                let shape = "error:${attempt_error_tag(ek)}"
+                if seen_shapes.insert(shape.clone()) {
+                    shapes.push(move shape)
+                }
             }
         }
     }
-    saw_error || differs
+    ExploreInfo { candidate: saw_error || differs, shapes: move shapes }
+}
+
+@derive(Eq)
+priv struct PlannedCase {
+    pub value: Value
+    pub references: Vec<str>
+    pub corpus: bool
+    pub round: u64
+}
+
+priv fn append_corpus_ref(out: Vec<str>, r: str, reserve_last: bool) -> Vec<str> {
+    let limit = if reserve_last {
+        if MAX_CORPUS_REFERENCES > 1u64 { MAX_CORPUS_REFERENCES - 1u64 } else { 0u64 }
+    } else {
+        MAX_CORPUS_REFERENCES
+    }
+    let next: Vec<str> = [e.clone() for e in out]
+    if next.len() >= limit || !is_valid_corpus_reference(r) {
+        return next
+    }
+    for e in next {
+        if e == r {
+            return next
+        }
+    }
+    next.push(r.clone())
+    next
+}
+
+priv fn mutation_references(parent_refs: [str], mutation_ref: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in parent_refs {
+        out = append_corpus_ref(out, r, true)
+    }
+    out = append_corpus_ref(out, mutation_ref, false)
+    if out.len() == 0 && is_valid_corpus_reference(mutation_ref) {
+        out.push(mutation_ref.clone())
+    }
+    out
+}
+
+priv fn append_round_mutations(
+    spec: DomainSpec,
+    parent_idx: u64,
+    parent: PlannedCase,
+    mix_partners: [Value],
+    seed: u64,
+    round: u64,
+    max_out: u64,
+    mut plan: Vec<PlannedCase>,
+    mut seen_inputs: Set<str>,
+) -> u64 {
+    if max_out == 0 || round == 0 || round > MAX_CORPUS_ROUNDS {
+        return 0u64
+    }
+    let parent_case_id = "case_$parent_idx"
+    let candidates = mutation_candidates(spec, parent.value, mix_partners, seed, round, parent_idx, max_out)
+    let added: u64 = 0
+    for cand in candidates {
+        if added >= max_out {
+            break
+        }
+        let canon = canonical_json(cand.value)
+        if seen_inputs.insert(canon) {
+            let mref = "mutation:round=${round}:op=${cand.op}:parent=${parent_case_id}"
+            let refs = mutation_references(parent.references, mref)
+            plan.push(PlannedCase {
+                value: cand.value.clone()
+                references: move refs
+                corpus: true
+                round: round
+            })
+            added += 1u64
+        }
+    }
+    added
+}
+
+// Ficha 026: schedules the next alteration round from the inputs that exposed a new
+// response shape, distributing the remaining corpus budget fairly across parents.
+priv fn append_next_round(
+    spec: DomainSpec,
+    retained: [u64],
+    plan: [PlannedCase],
+    mix_partners: [Value],
+    seed: u64,
+    round: u64,
+    remaining_total: u64,
+    mut next_plan: Vec<PlannedCase>,
+    mut seen_inputs: Set<str>,
+) -> u64 {
+    if round == 0 || round > MAX_CORPUS_ROUNDS || remaining_total == 0 || retained.len() == 0 {
+        return 0u64
+    }
+    let used: u64 = 0
+    let parents_left = retained.len()
+    for i in 0..retained.len() {
+        if used >= remaining_total {
+            break
+        }
+        let pidx = retained[i]
+        if pidx >= plan.len() {
+            continue
+        }
+        let left: u64 = remaining_total - used
+        let parents_remaining: u64 = parents_left - i
+        let fair_share = (left + parents_remaining - 1u64) / parents_remaining
+        let max_out = if fair_share < MAX_MUTATIONS_PER_PARENT { fair_share } else { MAX_MUTATIONS_PER_PARENT }
+        let before = next_plan.len()
+        let _ = append_round_mutations(
+            spec, pidx, plan[pidx].clone(), mix_partners.clone(), seed, round, max_out,
+            mut next_plan, mut seen_inputs,
+        )
+        used += next_plan.len() - before
+    }
+    used
 }
 
 priv fn observe_case_live_recorded_profile(
@@ -560,20 +702,32 @@ priv fn run_live_campaign_with_evidence_core(
         fail VerifyError { message: "full-program-v1 does not support evidence persistence: recording/1 is strict-int-v1" }
     }
     let target_info = effective_generation_target(spec, num_cases)
-    let target = target_info.0
+    let base_target = target_info.0
+    let corpus_cfg: Option<CorpusConfig> = config.corpus
     let subjects_count = subject_ids.len()
     if max_invocations > MAX_CONFIGURABLE_INVOCATIONS {
         fail VerifyError { message: "max-invocations exceeds configurable maximum ($MAX_CONFIGURABLE_INVOCATIONS)" }
     }
+    // Ficha 026 / ADR-040: reserve budget for the maximum corpus-derived plan.
+    let max_corpus_cases = match corpus_cfg {
+        .Some(c) => corpus_max_added_cases(c)
+        .None => 0u64
+    }
+    let max_planned_target = base_target + max_corpus_cases
+    // Ficha 025 / ADR-038: the control-sample decision uses the fixed upper-bound
+    // target reserved by preflight (base_target when there is no corpus), so runtime
+    // confirmation attempts can never exceed the reserved essential budget when the
+    // actual corpus plan grows after the base cases start.
+    let control_sample_target = max_planned_target
     // Ficha 025 / ADR-038: preflight minimum covers one exploration attempt per
     // subject for every planned input plus the deterministic control sample confirmed
     // with the three-attempt stable profile (ADR-013). Candidate confirmations may use
     // the remaining configured budget.
-    let min_required = live_minimum_essential_invocations(target, subjects_count)
+    let min_required = live_minimum_essential_invocations(max_planned_target, subjects_count)
     if min_required > max_invocations {
         fail VerifyError { message: "campaign requires $min_required essential invocations, exceeding configured budget ($max_invocations)" }
     }
-    if target == 0 || subjects_count == 0 {
+    if base_target == 0 || subjects_count == 0 {
         fail VerifyError { message: "campaign requires at least one subject and one case" }
     }
     let pinned_cat = pin_catalog_identities_selected(cat, subject_ids, deadline_ns)
@@ -595,8 +749,9 @@ priv fn run_live_campaign_with_evidence_core(
     let seen_inputs: Set<str> = Set.new()
     let generation_attempts: u64 = 0
     let generation_incomplete = false
-    let attempt_limit = 20u64 * target + 100u64
+    let attempt_limit = 20u64 * base_target + 100u64
     let explored: u64 = 0
+    let base_explored: u64 = 0
     let search_attempts: u64 = 0
     let unreproduced_cases: Vec<str> = []
     let rule_scope = RuleScope {
@@ -604,167 +759,347 @@ priv fn run_live_campaign_with_evidence_core(
         domain: config.domain.clone()
         policy: policy_tag.clone()
     }
-
-    for idx in 0..target {
-        if std.perf.now_ns() >= deadline_ns {
-            skipped = target - idx
-            break
-        }
-        if essential_budget.used_attempts + subjects_count > essential_budget.max_attempts {
-            skipped = target - idx
-            break
-        }
-        let cid = "case_$idx"
-        // R3-M01/B-02 / R11/M04: bounded, deduplicated sampling from the selected
-        // generator stream. First two candidates are the structural minimum and maximum
-        // exemplars; later draws come from the seeded stream. Failure leaves the campaign
-        // incomplete.
-        let input = Value.Null
-        let got_input = false
-        while generation_attempts < attempt_limit && !got_input {
-            let ordinal = if generation_attempts == 0 {
-                0u64
-            } else if generation_attempts == 1 {
-                1u64
-            } else {
-                2u64
-            }
-            let raw_cand = generate_candidate(spec, mut gen, ordinal)
-            generation_attempts += 1
-            let cand = if canonical_json(raw_cand).len() <= MAX_JSON_BYTES {
-                raw_cand
-            } else {
-                gen_node(spec, mut gen, 0)
-            }
-            let key = canonical_json(cand)
-            if key.len() > MAX_JSON_BYTES {
-                generation_incomplete = true
+    // Ficha 026: dynamic campaign plan = approved generator cases + corpus seeds +
+    // adaptive alteration rounds. Entries stay in deterministic plan-index order.
+    let plan: Vec<PlannedCase> = []
+    let corpus_started = false
+    let corpus_planned: u64 = 0
+    let mutated_planned: u64 = 0
+    let case_origins: Vec<CorpusCaseOrigin> = []
+    let seen_shapes: Set<str> = Set.new()
+    let mix_partners: Vec<Value> = []
+    let current_round: u64 = 0
+    let round_end: u64 = 0
+    let retained_for_next: Vec<u64> = []
+    let idx: u64 = 0
+    let running = true
+    while running {
+        let planned_at_top = base_target + corpus_planned
+        if idx < base_target {
+            if std.perf.now_ns() >= deadline_ns {
+                skipped = planned_at_top - idx
                 break
             }
-            if seen_inputs.insert(key) {
-                input = cand
-                got_input = true
+            if essential_budget.used_attempts + subjects_count > essential_budget.max_attempts {
+                skipped = planned_at_top - idx
+                break
+            }
+            // R3-M01/B-02 / R11/M04: bounded, deduplicated sampling from the selected
+            // generator stream. First two candidates are the structural minimum and maximum
+            // exemplars; later draws come from the seeded stream. Failure leaves the campaign
+            // incomplete.
+            let input = Value.Null
+            let got_input = false
+            while generation_attempts < attempt_limit && !got_input {
+                let ordinal = if generation_attempts == 0 {
+                    0u64
+                } else if generation_attempts == 1 {
+                    1u64
+                } else {
+                    2u64
+                }
+                let raw_cand = generate_candidate(spec, mut gen, ordinal)
+                generation_attempts += 1
+                let cand = if canonical_json(raw_cand).len() <= MAX_JSON_BYTES {
+                    raw_cand
+                } else {
+                    gen_node(spec, mut gen, 0)
+                }
+                let key = canonical_json(cand)
+                if key.len() > MAX_JSON_BYTES {
+                    generation_incomplete = true
+                    break
+                }
+                if seen_inputs.insert(key) {
+                    input = cand
+                    got_input = true
+                }
+            }
+            if !got_input {
+                generation_incomplete = true
+                skipped = planned_at_top - idx
+                break
+            }
+            plan.push(PlannedCase {
+                value: move input
+                references: []
+                corpus: false
+                round: 0
+            })
+        } else {
+            if !corpus_started {
+                corpus_started = true
+                match corpus_cfg {
+                    .Some(cc) => {
+                        let seed_start = plan.len()
+                        let max_cases = cc.max_cases
+                        for i in 0..cc.extraction.seeds.len() {
+                            if corpus_planned >= max_cases {
+                                break
+                            }
+                            let sd = cc.extraction.seeds[i]
+                            let canon = canonical_json(sd.value)
+                            if seen_inputs.insert(canon) {
+                                let refs: Vec<str> = []
+                                for r in sd.references {
+                                    refs.push(r.clone())
+                                }
+                                plan.push(PlannedCase {
+                                    value: sd.value.clone()
+                                    references: move refs
+                                    corpus: true
+                                    round: 0
+                                })
+                                corpus_planned += 1u64
+                            }
+                        }
+                        let seed_end = plan.len()
+                        // Mixing partners are the approved generated cases + corpus seeds,
+                        // bounded deterministically to keep memory linear.
+                        let partner_limit: u64 = 64
+                        for i in 0..seed_end {
+                            if mix_partners.len() >= partner_limit {
+                                break
+                            }
+                            mix_partners.push(plan[i].value.clone())
+                        }
+                        if cc.rounds > 0 && corpus_planned < max_cases {
+                            let remaining = max_cases - corpus_planned
+                            let round_budget = (remaining + cc.rounds - 1u64) / cc.rounds
+                            let used_round: u64 = 0
+                            // Corpus seeds are the priority parents; approved cases follow if
+                            // budget remains after seeding the first alteration round.
+                            for i in seed_start..seed_end {
+                                if used_round >= round_budget || corpus_planned >= max_cases {
+                                    break
+                                }
+                                let parent = plan[i].clone()
+                                let before = plan.len()
+                                let _ = append_round_mutations(
+                                    spec, i, parent, mix_partners.clone(), seed, 1u64,
+                                    round_budget - used_round, mut plan, mut seen_inputs,
+                                )
+                                let added = plan.len() - before
+                                used_round += added
+                                corpus_planned += added
+                                mutated_planned += added
+                            }
+                            for i in 0..seed_start {
+                                if used_round >= round_budget || corpus_planned >= max_cases {
+                                    break
+                                }
+                                let parent = plan[i].clone()
+                                let before = plan.len()
+                                let _ = append_round_mutations(
+                                    spec, i, parent, mix_partners.clone(), seed, 1u64,
+                                    round_budget - used_round, mut plan, mut seen_inputs,
+                                )
+                                let added = plan.len() - before
+                                used_round += added
+                                corpus_planned += added
+                                mutated_planned += added
+                            }
+                            if plan.len() > seed_end && used_round > 0 {
+                                current_round = 1u64
+                                round_end = plan.len()
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if idx >= plan.len() {
+                break
             }
         }
-        if !got_input {
-            generation_incomplete = true
-            skipped = target - idx
-            break
+        let total_planned_now = base_target + corpus_planned
+        if idx >= base_target {
+            if std.perf.now_ns() >= deadline_ns {
+                skipped = total_planned_now - idx
+                break
+            }
+            if essential_budget.used_attempts + subjects_count > essential_budget.max_attempts {
+                skipped = total_planned_now - idx
+                break
+            }
         }
+        let pc = plan[idx].clone()
+        let input = pc.value.clone()
+        let cid = "case_$idx"
         let input_bytes = retained_value_bytes(input)
         if retained_bytes + input_bytes > retained_budget {
-            skipped = target - idx
+            skipped = total_planned_now - idx
             break
         }
-        let is_sample = is_control_sample_index(idx, target)
+        let is_sample = is_control_sample_index(idx, control_sample_target)
         let is_rule = rules_cover_input(config.active_rules, rule_scope, input)
         if collect_evidence && (is_sample || is_rule) && evidence_bytes + input_bytes + 256u64 > MAX_RECORDING_BYTES {
-            skipped = target - idx
+            skipped = total_planned_now - idx
             break
         }
 
         // Phase 1: explore once per subject. It can only add a candidate finding or
         // select the control sample; it never produces a verdict.
-        let candidate = explore_case_live(pinned_cat, subject_ids, input, mut essential_budget, deadline_ns, profile)
+        let explored_info = explore_case_live_shapes(pinned_cat, subject_ids, input, mut essential_budget, deadline_ns, profile)
+        let candidate = explored_info.candidate
         search_attempts += subjects_count
         explored += 1
-        if !candidate && !is_sample && !is_rule {
-            continue
+        if idx < base_target {
+            base_explored += 1
+        }
+        let new_shape = false
+        for sh in explored_info.shapes {
+            if seen_shapes.insert(sh.clone()) {
+                new_shape = true
+            }
+        }
+        if pc.corpus && pc.round >= 1 && pc.round < MAX_CORPUS_ROUNDS && new_shape {
+            retained_for_next.push(idx)
         }
 
-        // Phase 2: stable confirmation with exactly three attempts per subject.
-        let obs = observe_case_live_recorded_profile(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns, profile)
-        let base_outcome = obs.outcome
-        let rec_case = obs.recorded
-        // E049: an explored difference that does not repeat under confirmation is
-        // inconclusive, never observed_ok.
-        let was_unreproduced = candidate && base_outcome.category == .ObservedOk
-        let outcome = if was_unreproduced {
-            force_outcome_inconclusive(base_outcome)
-        } else {
-            base_outcome
-        }
-        let case_extra = retained_outcome_bytes(outcome)
-        let recorded_extra = if collect_evidence { retained_recorded_bytes(rec_case) } else { 0 }
-        let over_after_case = retained_bytes + input_bytes + case_extra + recorded_extra > retained_budget
-        retained_bytes += input_bytes + case_extra + recorded_extra
-        if collect_evidence {
-            evidence_bytes += recorded_case_json_len(rec_case)
-        }
-        let evidence_over_after = collect_evidence && evidence_bytes > MAX_RECORDING_BYTES
+        if candidate || is_sample || is_rule {
+            // Phase 2: stable confirmation with exactly three attempts per subject.
+            let obs = observe_case_live_recorded_profile(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns, profile)
+            let base_outcome = obs.outcome
+            let rec_case = obs.recorded
+            // E049: an explored difference that does not repeat under confirmation is
+            // inconclusive, never observed_ok.
+            let was_unreproduced = candidate && base_outcome.category == .ObservedOk
+            let outcome = if was_unreproduced {
+                force_outcome_inconclusive(base_outcome)
+            } else {
+                base_outcome
+            }
+            let case_extra = retained_outcome_bytes(outcome)
+            let recorded_extra = if collect_evidence { retained_recorded_bytes(rec_case) } else { 0 }
+            let over_after_case = retained_bytes + input_bytes + case_extra + recorded_extra > retained_budget
+            retained_bytes += input_bytes + case_extra + recorded_extra
+            if collect_evidence {
+                evidence_bytes += recorded_case_json_len(rec_case)
+            }
+            let evidence_over_after = collect_evidence && evidence_bytes > MAX_RECORDING_BYTES
 
-        // A02/A03/A04: the reduction is purely diagnostic. The primary case keeps its
-        // original input, identity, category and attempts; the accepted witness comes from
-        // the exact evaluation that justified it (no re-execution) and is stored apart.
-        // R4: witnesses are only generated when evidence was requested; any witness error
-        // is diagnostic and never aborts the campaign or loses the primary comparison.
-        if !over_after_case && !evidence_over_after && collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
-            if compute_signature(outcome, policy_tag) is .Some(sig) {
-                let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, MAX_SHRINK_CANDIDATES_PER_FINDING) { cand =>
-                    let red_obs = observe_case_live_recorded_profile(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget, deadline_ns, profile)
-                    let red_out = red_obs.outcome.clone()
-                    (move red_out, .Some(red_obs.recorded))
-                }
-                if shrunk.accepted_steps > 0 {
-                    if shrunk.reduced_recorded is .Some(red_rec) {
-                        let witness_outcome = evaluate_case(red_rec)
-                        let w_bytes = retained_value_bytes(red_rec.input) + retained_recorded_bytes(red_rec) + retained_outcome_bytes(witness_outcome)
-                        if retained_bytes + w_bytes > retained_budget {
-                            witness_error = .Some("reduction witness exceeds retained-value byte budget")
-                        } else {
-                            retained_bytes += w_bytes
-                            witnesses.push(ReducedWitness {
-                                original_case_id: cid.clone()
-                                reduced_input: shrunk.reduced.clone()
-                                outcome: move witness_outcome
-                                recorded: move red_rec
-                                steps_tried: shrunk.steps_tried
-                                accepted_steps: shrunk.accepted_steps
-                                rejected_steps: shrunk.rejected_steps
-                                degree: shrunk.degree
-                            })
+            // A02/A03/A04: the reduction is purely diagnostic. The primary case keeps its
+            // original input, identity, category and attempts; the accepted witness comes from
+            // the exact evaluation that justified it (no re-execution) and is stored apart.
+            // R4: witnesses are only generated when evidence was requested; any witness error
+            // is diagnostic and never aborts the campaign or loses the primary comparison.
+            if !over_after_case && !evidence_over_after && collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
+                if compute_signature(outcome, policy_tag) is .Some(sig) {
+                    let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, MAX_SHRINK_CANDIDATES_PER_FINDING) { cand =>
+                        let red_obs = observe_case_live_recorded_profile(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget, deadline_ns, profile)
+                        let red_out = red_obs.outcome.clone()
+                        (move red_out, .Some(red_obs.recorded))
+                    }
+                    if shrunk.accepted_steps > 0 {
+                        if shrunk.reduced_recorded is .Some(red_rec) {
+                            let witness_outcome = evaluate_case(red_rec)
+                            let w_bytes = retained_value_bytes(red_rec.input) + retained_recorded_bytes(red_rec) + retained_outcome_bytes(witness_outcome)
+                            if retained_bytes + w_bytes > retained_budget {
+                                witness_error = .Some("reduction witness exceeds retained-value byte budget")
+                            } else {
+                                retained_bytes += w_bytes
+                                witnesses.push(ReducedWitness {
+                                    original_case_id: cid.clone()
+                                    reduced_input: shrunk.reduced.clone()
+                                    outcome: move witness_outcome
+                                    recorded: move red_rec
+                                    steps_tried: shrunk.steps_tried
+                                    accepted_steps: shrunk.accepted_steps
+                                    rejected_steps: shrunk.rejected_steps
+                                    degree: shrunk.degree
+                                })
+                            }
                         }
                     }
                 }
             }
-        }
-        if evidence_over_after {
-            // R12 (REV2-B01): the current case would overflow the 16 MiB evidence document.
-            // Drop it from report+evidence so the previously retained prefix survives, and
-            // count it plus never-started cases as skipped (replay preserves this count via
-            // recording_meta/1, keeping planned/cases consistent).
-            if witness_error.is_none() {
-                witness_error = .Some("campaign evidence reached the 16 MiB document limit; remaining cases skipped")
+            if evidence_over_after {
+                // R12 (REV2-B01): the current case would overflow the 16 MiB evidence document.
+                // Drop it from report+evidence so the previously retained prefix survives, and
+                // count it plus never-started cases as skipped (replay preserves this count via
+                // recording_meta/1, keeping planned/cases consistent).
+                if witness_error.is_none() {
+                    witness_error = .Some("campaign evidence reached the 16 MiB document limit; remaining cases skipped")
+                }
+                // The dropped current input is not counted as explored coverage; it and the
+                // never-started remainder are skipped, keeping explored + skipped == target.
+                explored = idx
+                base_explored = if idx < base_target { idx } else { base_target }
+                skipped = total_planned_now - idx
+                break
             }
-            // The dropped current input is not counted as explored coverage; it and the
-            // never-started remainder are skipped, keeping explored + skipped == target.
-            explored = idx
-            skipped = target - idx
-            break
+            if collect_evidence {
+                recorded_cases.push(move rec_case)
+            }
+            if pc.corpus && pc.references.len() > 0 {
+                case_origins.push(CorpusCaseOrigin {
+                    case_id: cid.clone()
+                    references: pc.references.clone()
+                })
+            }
+            if was_unreproduced {
+                unreproduced_cases.push(cid.clone())
+            }
+            outcomes.push(move outcome)
+            if over_after_case {
+                // The executed case remains in the report/evidence; only cases that will
+                // never start are counted as skipped (never relabel an executed case).
+                skipped = if idx + 1 < total_planned_now { total_planned_now - idx - 1 } else { 0 }
+                break
+            }
         }
-        if collect_evidence {
-            recorded_cases.push(move rec_case)
+
+        // Ficha 026: when an alteration round finishes, adapt the inputs that revealed a
+        // new response shape into the next reproducible round within the remaining budget.
+        match corpus_cfg {
+            .Some(cc) => {
+                if current_round >= 1 && idx + 1 == round_end {
+                    if retained_for_next.len() > 0 && current_round < cc.rounds {
+                        let remaining = cc.max_cases - corpus_planned
+                        let next_round = current_round + 1u64
+                        let used = append_next_round(
+                            spec, retained_for_next.clone(), plan.clone(), mix_partners.clone(),
+                            seed, next_round, remaining, mut plan, mut seen_inputs,
+                        )
+                        corpus_planned += used
+                        mutated_planned += used
+                        if used > 0 {
+                            current_round = next_round
+                            round_end = plan.len()
+                        } else {
+                            current_round = 0u64
+                            round_end = plan.len()
+                        }
+                    } else {
+                        current_round = 0u64
+                        round_end = plan.len()
+                    }
+                    retained_for_next = []
+                }
+            }
+            .None => {}
         }
-        if was_unreproduced {
-            unreproduced_cases.push(cid.clone())
-        }
-        outcomes.push(move outcome)
-        if over_after_case {
-            // The executed case remains in the report/evidence; only cases that will
-            // never start are counted as skipped (never relabel an executed case).
-            skipped = if idx + 1 < target { target - idx - 1 } else { 0 }
-            break
-        }
+        idx += 1u64
     }
 
+    let target = base_target + corpus_planned
     let tried = outcomes.len()
     let possible = domain_cardinality_saturated(spec)
     let possible_exact = possible < DOMAIN_CARDINALITY_CAP
     let incomplete = generation_incomplete || skipped > 0 || explored < target
     let exhausted = target_info.1 && tried == possible && !incomplete
-    let generation_exhausted = target_info.1 && !generation_incomplete && skipped == 0 && explored == target
+    let generation_exhausted = target_info.1 && !generation_incomplete && skipped == 0 && base_explored == base_target
     let schema_sha256: Option<str> = match config.schema {
         .Some(s) => .Some("sha256:${sha256_hex_str(canonical_json(s))}")
+        .None => .None
+    }
+    let corpus_sha256: Option<str> = match corpus_cfg {
+        .Some(cc) => .Some(cc.extraction.sha256.clone())
+        .None => .None
+    }
+    let campaign_corpus_cases: Option<u64> = match corpus_cfg {
+        .Some(_) => .Some(corpus_planned)
         .None => .None
     }
     let campaign = CampaignEvidence {
@@ -782,6 +1117,8 @@ priv fn run_live_campaign_with_evidence_core(
         incomplete: incomplete
         explored: .Some(explored)
         search_attempts: .Some(search_attempts)
+        corpus_sha256: corpus_sha256
+        corpus_cases: campaign_corpus_cases
     }
     let comparison = finalize_comparison(config.scope, config.domain, policy_tag, move outcomes, skipped)
     comparison.coverage = .Some(move campaign)
@@ -810,6 +1147,21 @@ priv fn run_live_campaign_with_evidence_core(
     } else {
         .None
     }
+    let corpus_evidence: Option<CorpusEvidence> = match corpus_cfg {
+        .Some(cc) => .Some(CorpusEvidence {
+            sha256: cc.extraction.sha256.clone()
+            rounds: cc.rounds
+            files: cc.extraction.files
+            skipped_files: cc.extraction.skipped_files
+            extracted: cc.extraction.extracted
+            unique: cc.extraction.unique
+            mutated: mutated_planned
+            cases: corpus_planned
+            truncated: cc.extraction.truncated
+            case_origins: move case_origins
+        })
+        .None => .None
+    }
     LiveCampaignOutput {
         comparison: move comparison
         recording_json: move recording_json
@@ -825,6 +1177,7 @@ priv fn run_live_campaign_with_evidence_core(
         generation_incomplete: generation_incomplete
         search_attempts: search_attempts
         unreproduced_cases: move unreproduced_cases
+        corpus_evidence: move corpus_evidence
     }
 }
 
