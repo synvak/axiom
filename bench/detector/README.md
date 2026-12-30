@@ -143,12 +143,14 @@ truth is outside the workspace.
   further assertions for compile/setup errors and timeouts).
 - **E044 — methods compared with different inputs ⇒ comparison annulled.**
   `comparison_key` is a SHA-256 over `{change_id, repo, original_sha256,
-  changed_sha256, seed_corpus_sha256, budget}`. `join.validate_comparison`
-  recomputes the expected key from the manifest and annuls every method row of
-  a change when any row carries a different/missing key
-  (`reason: inputs_mismatch`); annulled changes are excluded from metrics and
-  listed under `e044.annulled`. Covered by `E044ComparisonKeyTest` (mismatch
-  annuls, matching inputs score, missing verdict differs from annulment).
+  changed_sha256, diff_sha256, seed_corpus_sha256, budget}`.
+  `join.validate_comparison` recomputes the expected key from the manifest
+  and annuls every method row of a change when any row carries a
+  different/missing key (`reason: inputs_mismatch`); annulled changes are
+  excluded from metrics and listed under `e044.annulled`. Duplicate
+  `(change_id, method)` rows are rejected by `join.build_report`. Covered by
+  `E044ComparisonKeyTest` (mismatch annuls, matching inputs score, missing
+  verdict differs from annulment, duplicate rows rejected).
 
 ## Known limits (honest scope)
 
