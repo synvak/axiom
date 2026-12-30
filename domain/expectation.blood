@@ -645,6 +645,12 @@ priv fn parse_change_evidence_value(v: Value) -> Option<ChangeEvidence> {
     if truncated && words != MAX_CHANGE_WORDS {
         return .None
     }
+    if words == 0u64 && cases > 0u64 {
+        return .None
+    }
+    if !diff_available && help_sha256.is_none() && (words > 0u64 || cases > 0u64) {
+        return .None
+    }
     .Some(ChangeEvidence {
         diff_available: diff_available
         diff_sha256: diff_sha256

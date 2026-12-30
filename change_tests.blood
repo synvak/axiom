@@ -587,6 +587,18 @@ test "f03_028_change_metadata_closed_roundtrip_and_legacy" {
     let too_many_words = good.replace("\"words\":3,\"new_only\":2,\"common\":1,\"old_only\":0", "\"words\":49,\"new_only\":48,\"common\":1,\"old_only\":0")
     assert parse_recording_meta(too_many_words).is_none()
 
+    // Impossible change states: zero words cannot plan change cases, and a
+    // campaign without diff/help source cannot produce words or change cases.
+    let zero_words_cases = good.replace("\"words\":3,\"new_only\":2,\"common\":1,\"old_only\":0,\"cases\":1", "\"words\":0,\"new_only\":0,\"common\":0,\"old_only\":0,\"cases\":1")
+    assert parse_recording_meta(zero_words_cases).is_none()
+    let change_zero = change_test_z()
+    let no_source_with_words = change_test_meta(",\"change\":{\"diff_available\":false,\"words\":2,\"new_only\":2,\"common\":0,\"old_only\":0,\"cases\":1,\"truncated\":false}", "1")
+    assert parse_recording_meta(no_source_with_words).is_none()
+    let no_source_zero = change_test_meta(",\"change\":{\"diff_available\":false,\"words\":0,\"new_only\":0,\"common\":0,\"old_only\":0,\"cases\":0,\"truncated\":false}", "1")
+    assert parse_recording_meta(no_source_zero).is_some()
+    let help_only_with_words = change_test_meta(",\"change\":{\"diff_available\":false,\"help_sha256\":\"sha256:${change_zero}\",\"words\":2,\"new_only\":2,\"common\":0,\"old_only\":0,\"cases\":1,\"truncated\":false}", "1")
+    assert parse_recording_meta(help_only_with_words).is_some()
+
     // change.cases cannot exceed corpus.mutated (or corpus.cases).
     let cases_over_mutated = change_test_meta(change_suffix, "0")
     assert parse_recording_meta(cases_over_mutated).is_none()
