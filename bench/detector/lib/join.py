@@ -99,11 +99,11 @@ def adapter_lines(method: str, repo_id: str) -> int:
     wrapper_go = DETECTOR_DIR / "tools" / "gomutate" / "cmd" / "subjectwrap" / "main.go"
     files = ["lib/adapters/base.py", f"lib/adapters/{repo_id}.py"]
     total = sum(count_lines(DETECTOR_DIR / f) for f in files if (DETECTOR_DIR / f).is_file())
-    if method in ("axiom_current", "axiom_ideas", "axiom_corpus"):
+    if method in ("axiom_current", "axiom_ideas", "axiom_corpus", "axiom_change", "axiom_corpus_free"):
         total += len(inspect.getsourcelines(methods_mod.run_axiom_variant)[0])
         if wrapper_go.is_file():
             total += count_lines(wrapper_go)
-        if method == "axiom_corpus":
+        if method in ("axiom_corpus", "axiom_change", "axiom_corpus_free"):
             corpus_fixture = DETECTOR_DIR / "lib" / "corpus_fixture.py"
             if corpus_fixture.is_file():
                 total += count_lines(corpus_fixture)
@@ -187,6 +187,9 @@ def build_report(
                 "corpus_sha256": None if row is None else row.get("corpus_sha256"),
                 "corpus_rounds": None if row is None else row.get("corpus_rounds"),
                 "corpus_cases_requested": None if row is None else row.get("corpus_cases_requested"),
+                "change_diff_sha256": None if row is None else row.get("change_diff_sha256"),
+                "change_help_old_sha256": None if row is None else row.get("change_help_old_sha256"),
+                "change_help_new_sha256": None if row is None else row.get("change_help_new_sha256"),
             }
         criterion = (
             f"{t['mutation']['kind']} @ {t['mutation']['file']}:{t['mutation']['line']}"
@@ -401,6 +404,8 @@ def markdown_report(report: dict) -> str:
         ("axiom_current", "AXIOM current"),
         ("axiom_ideas", "AXIOM ideas closed-list"),
         ("axiom_corpus", "AXIOM corpus altered"),
+        ("axiom_change", "AXIOM corpus + change words (free fields)"),
+        ("axiom_corpus_free", "AXIOM corpus altered (free fields control)"),
         ("naive_script", "Naive comparison script"),
         ("behave", "behave (free tool)"),
     ]

@@ -122,6 +122,32 @@ records `corpus_sha256`, `corpus_rounds` and `corpus_cases_requested` per row;
 Ficha 026 evidence lives in `docs/progress/0.2.6-bench.md` and
 `docs/progress/0.2.6-bench-report.md`.
 
+### Optional `axiom_change` measurement (AXIOM 0.2.8, Ficha 028)
+
+To measure the change-word guided corpus alteration on the same frozen
+workspace, select `axiom_corpus_free,axiom_change`:
+
+```sh
+PYTHONPATH=bench/detector python3 -u -m lib.evaluate \
+  --workspace "$AXIOM_BENCH_WORKDIR_028" \
+  --methods axiom_corpus_free,axiom_change \
+  --corpus-root "$AXIOM_BENCH_WORKDIR_028/corpus" \
+  --corpus-rounds 2 --corpus-cases 64
+PYTHONPATH=bench/detector python3 -u -m lib.join \
+  --workspace "$AXIOM_BENCH_WORKDIR_028" \
+  --sealed-dir "$HOME/Documentos/Projects/axiom-bench-sealed/0.2.2"
+```
+
+Both methods use the same free-stdin schema (`args` keeps the documented CLI
+variants and `stdin` is open text with the adapter's byte limit) so change words
+can mutate free text while structural corpus seeds still validate. The control
+method `axiom_corpus_free` runs the corpus alteration without change flags;
+`axiom_change` adds `--change-diff` from the pinned diff and `--change-help-old`
+/ `--change-help-new` captured inertly from the original and changed binaries.
+Only hashes of those inputs are stored in rows. E044 still checks the shared
+change/binary/diff/seed/budget key; the per-method `inputs_sha256` includes the
+free-schema hash and, for `axiom_change`, the diff/help hashes.
+
 ## Pinned configuration (`config.json`)
 
 | Area | Values |

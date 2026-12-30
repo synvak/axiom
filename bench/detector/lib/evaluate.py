@@ -38,7 +38,7 @@ from .setup_env import (
 )
 
 METHOD_ORDER = ["axiom_current", "axiom_ideas", "naive_script", "behave"]
-EXTRA_METHODS = ["axiom_corpus"]
+EXTRA_METHODS = ["axiom_corpus", "axiom_change", "axiom_corpus_free"]
 ALL_METHODS = METHOD_ORDER + EXTRA_METHODS
 
 
@@ -133,8 +133,14 @@ def evaluate_task(
             "error_text": f"{type(exc).__name__}: {exc}",
         }
     try:
-        if method in ("axiom_current", "axiom_ideas", "axiom_corpus"):
-            variant = {"axiom_current": "current", "axiom_ideas": "ideas", "axiom_corpus": "corpus"}[method]
+        if method in ("axiom_current", "axiom_ideas", "axiom_corpus", "axiom_change", "axiom_corpus_free"):
+            variant = {
+                "axiom_current": "current",
+                "axiom_ideas": "ideas",
+                "axiom_corpus": "corpus",
+                "axiom_change": "change",
+                "axiom_corpus_free": "corpus_free",
+            }[method]
             repo_dir = workspace / "repos" / change["repo"]
             adapter = adapter_for(change["repo"], str(repo_dir))
             res = run_axiom_variant(
@@ -196,8 +202,8 @@ def main(argv: list[str] | None = None) -> int:
         if m not in ALL_METHODS:
             raise ValueError(f"unknown method: {m}")
     corpus_root = Path(args.corpus_root).expanduser().resolve() if args.corpus_root else (workspace / "corpus")
-    if "axiom_corpus" in methods and not corpus_root.is_dir():
-        raise RuntimeError(f"missing corpus root for axiom_corpus: {corpus_root}")
+    if any(m in methods for m in ("axiom_corpus", "axiom_change", "axiom_corpus_free")) and not corpus_root.is_dir():
+        raise RuntimeError(f"missing corpus root for corpus/change methods: {corpus_root}")
 
     eval_root = workspace / "eval"
     if eval_root.exists():
@@ -228,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     tasks = []
     for change in manifest["changes"]:
         for method in methods:
-            seeds_for_method = eval_seeds if method in ("axiom_current", "axiom_ideas", "axiom_corpus") else [official_seed]
+            seeds_for_method = eval_seeds if method in ("axiom_current", "axiom_ideas", "axiom_corpus", "axiom_change", "axiom_corpus_free") else [official_seed]
             for seed in seeds_for_method:
                 tasks.append((change, method, seed))
     results: list[dict] = []

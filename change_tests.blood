@@ -1,0 +1,1052 @@
+namespace axiom
+
+// Ficha 028 · 0.2.8 · Palabras del cambio (ADR-023, ADR-027, ADR-040)
+//
+// Behaviour list under TDD (red first):
+// 1. E055: a live corpus campaign without --change-diff still runs and declares
+//    diff unavailable in metadata/inspect/report text.
+// 2. E056: words only present in the new version are altered/planned before common
+//    words (global word-rank priority) without ever exposing raw tokens in metadata.
+// 3. Deterministic extraction from unified diff +/- lines and old/new help texts,
+//    including numbers, stopword/long/single-letter filtering and truncation.
+// 4. Closed campaign.change evidence metadata with strict validation and legacy
+//    metadata without change still readable.
+// 5. CLI flags require --corpus and effective --corpus-rounds >= 1, reject with
+//    --recorded, reject duplicates and unsafe files with sanitized diagnostics.
+// 6. Privacy canary: raw diff/help tokens and file paths never appear in public
+//    metadata, inspect, report JSON/text or stderr; origins use rank/word index only.
+
+priv fn change_test_str(entries: [ObjectEntry], key: str) -> str {
+    match obj_field(entries, key) {
+        .Some(.Str(s)) => s
+        _ => ""
+    }
+}
+
+priv fn change_test_u64(entries: [ObjectEntry], key: str) -> u64 {
+    match obj_field(entries, key) {
+        .Some(.Int(n)) => if n < 0 { 0 } else { n.to_u64() }
+        _ => 0
+    }
+}
+
+priv fn change_test_bool(entries: [ObjectEntry], key: str) -> bool {
+    match obj_field(entries, key) {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
+}
+
+priv fn change_test_obj(entries: [ObjectEntry], key: str) -> Vec<ObjectEntry> {
+    let out: Vec<ObjectEntry> = []
+    match obj_field(entries, key) {
+        .Some(.Object(o)) => {
+            for e in o {
+                out.push(ObjectEntry { key: e.key.clone(), value: e.value.clone() })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn change_test_arr(entries: [ObjectEntry], key: str) -> Vec<Value> {
+    match obj_field(entries, key) {
+        .Some(.Array(a)) => a.clone()
+        _ => []
+    }
+}
+
+priv fn change_test_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+priv fn change_test_cleanup(root: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn change_test_z() -> str {
+    "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+// Builds a minimal valid recording_meta/1 carrying campaign.change and corpus.
+// change_field is the JSON snippet appended inside "campaign" (with leading comma
+// or empty to exercise legacy metadata without change).
+priv fn change_test_meta(change_field: str, corpus_mutated: str) -> str {
+    let zero = change_test_z()
+    let schema_txt = "{\"type\":\"boolean\"}"
+    let schema_sha = "sha256:${sha256_hex_str(schema_txt)}"
+    let corpus_sha = "sha256:${zero}"
+    "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"skipped\":0,\"campaign\":{\"generator\":\"ax-gen-2\",\"seed\":42,\"schema_sha256\":\"${schema_sha}\",\"schema\":{\"type\":\"boolean\"},\"binaries\":[{\"subject\":\"old\",\"sha256\":\"${zero}\"},{\"subject\":\"new\",\"sha256\":\"${zero}\"}],\"requested\":1,\"target\":2,\"tried\":2,\"possible\":2,\"possible_exact\":true,\"exhausted\":false,\"incomplete\":false,\"explored\":2,\"search_attempts\":4,\"corpus_sha256\":\"${corpus_sha}\",\"corpus_cases\":1${change_field}},\"corpus\":{\"format\":\"seed_corpus/1\",\"sha256\":\"${corpus_sha}\",\"rounds\":1,\"files\":1,\"skipped_files\":0,\"extracted\":1,\"unique\":1,\"mutated\":${corpus_mutated},\"cases\":1,\"truncated\":false,\"case_origins\":[]}}"
+}
+
+priv fn change_test_valid_change() -> str {
+    let zero = change_test_z()
+    let diff_sha = "sha256:${zero}"
+    let help_sha = "sha256:${zero}"
+    ",\"change\":{\"diff_available\":true,\"diff_sha256\":\"${diff_sha}\",\"help_sha256\":\"${help_sha}\",\"words\":3,\"new_only\":2,\"common\":1,\"old_only\":0,\"cases\":1,\"truncated\":false}"
+}
+
+test "f03_028_e055_campaign_continues_without_diff_and_declares_unavailable" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_e055"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        change_test_write("${root}/corpus/tests/seed.json", "true\n")?
+        change_test_write("${root}/schema.json", "{\"type\":\"boolean\"}")?
+        change_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let store = "${root}/store"
+
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "0",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = change_test_str(entries, "run_id")
+        assert run_id.len() > 0
+
+        let ins_json = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert ins_json.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins_json.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let campaign = change_test_obj(ientries, "campaign")
+        let change = change_test_obj(campaign, "change")
+        assert obj_field(change, "diff_available") == .Some(Value.Bool(false))
+        assert change_test_u64(change, "words") == 0
+        assert change_test_u64(change, "new_only") == 0
+        assert change_test_u64(change, "common") == 0
+        assert change_test_u64(change, "old_only") == 0
+        assert change_test_u64(change, "cases") == 0
+        assert obj_field(change, "truncated") == .Some(Value.Bool(false))
+        assert obj_field(change, "diff_sha256") is .None
+
+        let ins_text = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "text",
+        ])
+        assert ins_text.exit_code == EXIT_OK
+        assert ins_text.stdout.contains("change: diff=unavailable · words=0 · new_only=0 · common=0 · old_only=0 · cases=0 · truncated=no")
+
+        let live_text = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "0",
+            "--format", "text",
+        ])
+        assert live_text.exit_code == EXIT_OK
+        assert live_text.stdout.contains("change: diff=unavailable")
+        change_test_cleanup(root)
+    }
+}
+
+test "f03_028_e056_new_only_words_planned_before_common" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_e056"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        change_test_write("${root}/corpus/tests/seed.json", "\"alpha\"\n")?
+        change_test_write("${root}/schema.json", "{\"type\":\"string\",\"minLength\":1,\"maxLength\":7}")?
+        change_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let diff = "diff --git a/f b/f\nindex 111..222 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n- \"shared\" \"oldword\"\n+ \"newonly\" \"shared\"\n"
+        let help_old = "\"shared\" \"helpold\"\n"
+        let help_new = "\"shared\" \"helpnew\"\n"
+        change_test_write("${root}/diff.txt", diff)?
+        change_test_write("${root}/help-old.txt", help_old)?
+        change_test_write("${root}/help-new.txt", help_new)?
+        let store_a = "${root}/store_a"
+        let store_b = "${root}/store_b"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "8",
+            "--change-diff", "${root}/diff.txt",
+            "--change-help-old", "${root}/help-old.txt",
+            "--change-help-new", "${root}/help-new.txt",
+            "--store", store_a.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stderr.is_empty()
+        let out_b = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "8",
+            "--change-diff", "${root}/diff.txt",
+            "--change-help-old", "${root}/help-old.txt",
+            "--change-help-new", "${root}/help-new.txt",
+            "--store", store_b.clone(),
+            "--format", "json",
+        ])
+        assert out_b.exit_code == EXIT_OK
+        let a_entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let b_entries = match parse_strict_json(out_b.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let ev_a = change_test_str(a_entries, "evidence_id")
+        let ev_b = change_test_str(b_entries, "evidence_id")
+        assert ev_a.starts_with("ev_")
+        assert ev_a == ev_b
+        // Same seed/corpus/change produces identical private recording and metadata.
+        assert std.sys.Fs.read_text("${store_a}/evidence/${ev_a}.json")? == std.sys.Fs.read_text("${store_b}/evidence/${ev_b}.json")?
+
+        let run_id = change_test_str(a_entries, "run_id")
+        let ins = dispatch_cli([
+            "inspect", "--store", store_a.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let campaign = change_test_obj(ientries, "campaign")
+        let change = change_test_obj(campaign, "change")
+        assert obj_field(change, "diff_available") == .Some(Value.Bool(true))
+        assert change_test_str(change, "diff_sha256").starts_with("sha256:")
+        assert change_test_str(change, "help_sha256").starts_with("sha256:")
+        assert change_test_u64(change, "words") == 5
+        assert change_test_u64(change, "new_only") == 2
+        assert change_test_u64(change, "common") == 1
+        assert change_test_u64(change, "old_only") == 2
+        assert change_test_u64(change, "cases") >= 5
+
+        let corpus = change_test_obj(ientries, "corpus")
+        let origins = change_test_arr(corpus, "case_origins")
+        let first_new: u64 = 999999u64
+        let first_common: u64 = 999999u64
+        let first_old: u64 = 999999u64
+        for i in 0..origins.len() {
+            let oe = match origins[i] {
+                .Object(o) => o
+                _ => []
+            }
+            let refs = change_test_arr(oe, "references")
+            for rv in refs {
+                match rv {
+                    .Str(r) => {
+                        if r.contains("mutation:round=1:op=change:") {
+                            assert r.contains(":word=")
+                            assert r.contains(":parent=case_")
+                            // Raw tokens must never leak into provenance references.
+                            assert !r.contains("newonly")
+                            assert !r.contains("shared")
+                            assert !r.contains("oldword")
+                            assert !r.contains("helpnew")
+                            assert !r.contains("helpold")
+                            if r.contains(":rank=new:") && i < first_new {
+                                first_new = i
+                            }
+                            if r.contains(":rank=common:") && i < first_common {
+                                first_common = i
+                            }
+                            if r.contains(":rank=old:") && i < first_old {
+                                first_old = i
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert first_new < 999999u64
+        assert first_common < 999999u64
+        assert first_old < 999999u64
+        assert first_new < first_common
+        assert first_common < first_old
+        change_test_cleanup(root)
+    }
+}
+
+test "f03_028_extraction_words_help_only_and_truncation" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_extraction"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        change_test_write("${root}/schema.json", "{\"type\":\"boolean\"}")?
+        change_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let long_tok = "longtoken01234567890123456789012345678901234567890123456789012345"
+        assert long_tok.len() > 60
+        let diff = "diff --git a/f b/f\nindex 111..222 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n- \"oldlit\" oldonly common func x 7 ${long_tok}\n+ \"newlit\" newonly common func x 8 \"ñandú\" ${long_tok}\n"
+        change_test_write("${root}/diff.txt", diff)?
+        change_test_write("${root}/help-old.txt", "helpold sharedhelp the\n")?
+        change_test_write("${root}/help-new.txt", "helpnew sharedhelp the\n")?
+        let store = "${root}/store"
+
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "4",
+            "--change-diff", "${root}/diff.txt",
+            "--change-help-old", "${root}/help-old.txt",
+            "--change-help-new", "${root}/help-new.txt",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stderr.is_empty()
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = change_test_str(entries, "run_id")
+        let ins = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let campaign = change_test_obj(ientries, "campaign")
+        let change = change_test_obj(campaign, "change")
+        assert obj_field(change, "diff_available") == .Some(Value.Bool(true))
+        assert change_test_str(change, "diff_sha256").starts_with("sha256:")
+        assert change_test_str(change, "help_sha256").starts_with("sha256:")
+        assert change_test_u64(change, "words") == 11
+        assert change_test_u64(change, "new_only") == 5
+        assert change_test_u64(change, "common") == 2
+        assert change_test_u64(change, "old_only") == 4
+        assert obj_field(change, "truncated") == .Some(Value.Bool(false))
+
+        // Help-only without diff: campaign runs, diff_available=false and no diff hash.
+        let help_out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "4",
+            "--change-help-old", "${root}/help-old.txt",
+            "--change-help-new", "${root}/help-new.txt",
+            "--store", "${root}/store_help",
+            "--format", "json",
+        ])
+        assert help_out.exit_code == EXIT_OK
+        let h_entries = match parse_strict_json(help_out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let h_ins = dispatch_cli([
+            "inspect", "--store", "${root}/store_help", "--run", change_test_str(h_entries, "run_id"), "--format", "json",
+        ])
+        assert h_ins.exit_code == EXIT_OK
+        let hi_entries = match parse_strict_json(h_ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let hchange = change_test_obj(change_test_obj(hi_entries, "campaign"), "change")
+        assert obj_field(hchange, "diff_available") == .Some(Value.Bool(false))
+        assert obj_field(hchange, "diff_sha256") is .None
+        assert change_test_str(hchange, "help_sha256").starts_with("sha256:")
+        assert change_test_u64(hchange, "words") == 3
+        assert change_test_u64(hchange, "new_only") == 1
+        assert change_test_u64(hchange, "common") == 1
+        assert change_test_u64(hchange, "old_only") == 1
+
+        // More than MAX_CHANGE_WORDS unique new tokens: cut at 48 and mark truncated.
+        let plus = std.bytes.Bytes.new()
+        plus.push_str("+")
+        for i in 0..60u64 {
+            plus.push_str(" w${i}")
+        }
+        plus.push_str("\n")
+        change_test_write("${root}/big-diff.txt", plus.to_str() ?? "")?
+        let big_out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "4",
+            "--change-diff", "${root}/big-diff.txt",
+            "--store", "${root}/store_big",
+            "--format", "json",
+        ])
+        assert big_out.exit_code == EXIT_OK
+        let b_entries = match parse_strict_json(big_out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let b_ins = dispatch_cli([
+            "inspect", "--store", "${root}/store_big", "--run", change_test_str(b_entries, "run_id"), "--format", "json",
+        ])
+        assert b_ins.exit_code == EXIT_OK
+        let bi_entries = match parse_strict_json(b_ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let bchange = change_test_obj(change_test_obj(bi_entries, "campaign"), "change")
+        assert change_test_u64(bchange, "words") == 48
+        assert change_test_u64(bchange, "new_only") == 48
+        assert change_test_u64(bchange, "common") == 0
+        assert change_test_u64(bchange, "old_only") == 0
+        assert obj_field(bchange, "truncated") == .Some(Value.Bool(true))
+        change_test_cleanup(root)
+    }
+}
+
+test "f03_028_cli_change_flags_validation_and_safe_rejections" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_cli_validation"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        std.sys.Fs.make_dir_all("${root}/adiff")?
+        change_test_write("${root}/schema.json", "{\"type\":\"boolean\"}")?
+        change_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        change_test_write("${root}/diff.txt", "+ \"token\"\n")?
+        change_test_write("${root}/help-old.txt", "old help\n")?
+        change_test_write("${root}/help-new.txt", "new help\n")?
+
+        // Any change flag requires --corpus.
+        let no_corpus = dispatch_cli(["compare", "--change-diff", "${root}/diff.txt"])
+        assert no_corpus.exit_code == EXIT_REJECTED
+        assert no_corpus.stderr.contains("require '--corpus")
+        // Help old/new must be provided together.
+        let half_help = dispatch_cli(["compare", "--corpus", "${root}/corpus", "--change-help-old", "${root}/help-old.txt"])
+        assert half_help.exit_code == EXIT_REJECTED
+        assert half_help.stderr.contains("together")
+        // Effective corpus-rounds must be >= 1 for change inputs.
+        let zero_rounds = dispatch_cli([
+            "compare", "--corpus", "${root}/corpus", "--corpus-rounds", "0",
+            "--change-diff", "${root}/diff.txt",
+        ])
+        assert zero_rounds.exit_code == EXIT_REJECTED
+        assert zero_rounds.stderr.contains("corpus-rounds")
+        // Change inputs are live-only and rejected with --recorded.
+        let recorded_mix = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--change-diff", "${root}/diff.txt",
+        ])
+        assert recorded_mix.exit_code == EXIT_REJECTED
+        assert recorded_mix.stderr.contains("cannot be combined with '--recorded'")
+        // Duplicate flags rejected.
+        let dup = dispatch_cli([
+            "compare", "--corpus", "${root}/corpus",
+            "--change-diff", "${root}/diff.txt", "--change-diff", "${root}/diff.txt",
+        ])
+        assert dup.exit_code == EXIT_REJECTED
+        assert dup.stderr.contains("duplicate option '--change-diff'")
+        let dup_help = dispatch_cli([
+            "compare", "--corpus", "${root}/corpus",
+            "--change-help-old", "${root}/help-old.txt",
+            "--change-help-old", "${root}/help-old.txt",
+        ])
+        assert dup_help.exit_code == EXIT_REJECTED
+        assert dup_help.stderr.contains("duplicate option '--change-help-old'")
+
+        // Read failures fail closed with exit 4 and sanitized flag-only diagnostics.
+        let missing = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json", "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--corpus", "${root}/corpus",
+            "--change-diff", "${root}/does_not_exist.txt",
+        ])
+        assert missing.exit_code == EXIT_REJECTED
+        assert missing.stderr.contains("change-diff")
+        assert !missing.stderr.contains("<secret>")
+
+        let directory = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json", "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--corpus", "${root}/corpus",
+            "--change-diff", "${root}/adiff",
+        ])
+        assert directory.exit_code == EXIT_REJECTED
+        assert directory.stderr.contains("change-diff")
+
+        let target_file = "${root}/diff.txt"
+        let link = "${root}/diff-link.txt"
+        std.sys.Fs.symlink(std.sys.Fs.resolve(target_file)?, link)?
+        let symlink = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json", "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--corpus", "${root}/corpus",
+            "--change-diff", link,
+        ])
+        assert symlink.exit_code == EXIT_REJECTED
+        assert symlink.stderr.contains("change-diff")
+
+        let bad_utf8 = "${root}/bad-utf8.txt"
+        std.sys.Fs.write(bad_utf8, b"\xff\xfe\xfd")?
+        let utf8 = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json", "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--corpus", "${root}/corpus",
+            "--change-diff", bad_utf8,
+        ])
+        assert utf8.exit_code == EXIT_REJECTED
+        assert utf8.stderr.contains("change-diff")
+
+        let big = "a"
+        for _ in 0..20 {
+            big = "${big}${big}"
+        }
+        big = "${big}a"
+        let oversized = "${root}/oversized.txt"
+        change_test_write(oversized, big)?
+        let too_big = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json", "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--corpus", "${root}/corpus",
+            "--change-diff", oversized,
+        ])
+        assert too_big.exit_code == EXIT_REJECTED
+        assert too_big.stderr.contains("change-diff")
+        change_test_cleanup(root)
+    }
+}
+
+test "f03_028_change_metadata_closed_roundtrip_and_legacy" {
+    let change_suffix = change_test_valid_change()
+    let good = change_test_meta(change_suffix, "1")
+    let .Some(parsed) = parse_recording_meta(good) else {
+        assert false
+        return
+    }
+    let .Some(parsed_campaign) = parsed.campaign.clone() else {
+        assert false
+        return
+    }
+    let .Some(parsed_change) = parsed_campaign.change.clone() else {
+        assert false
+        return
+    }
+    assert parsed_change.diff_available
+    assert parsed_change.diff_sha256 is .Some(_)
+    assert parsed_change.help_sha256 is .Some(_)
+    assert parsed_change.words == 3u64
+    assert parsed_change.new_only == 2u64
+    assert parsed_change.common == 1u64
+    assert parsed_change.old_only == 0u64
+    assert parsed_change.cases == 1u64
+    assert !parsed_change.truncated
+
+    // Legacy metadata with corpus but no campaign.change remains readable.
+    let legacy = change_test_meta("", "1")
+    assert parse_recording_meta(legacy).is_some()
+
+    // Closed change object: unknown keys, invalid hashes, broken booleans and
+    // incoherent counters are all rejected.
+    let unknown = good.replace("\"truncated\":false", "\"truncated\":false,\"extra\":1")
+    assert parse_recording_meta(unknown).is_none()
+    let bad_sha = good.replace("\"diff_sha256\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"", "\"diff_sha256\":\"sha256:nothex\"")
+    assert parse_recording_meta(bad_sha).is_none()
+    let missing_diff_sha = good.replace(",\"diff_sha256\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"", "")
+    assert parse_recording_meta(missing_diff_sha).is_none()
+    let broken_bool = good.replace("\"truncated\":false", "\"truncated\":\"no\"")
+    assert parse_recording_meta(broken_bool).is_none()
+    let broken_diff_bool = good.replace("\"diff_available\":true", "\"diff_available\":1")
+    assert parse_recording_meta(broken_diff_bool).is_none()
+    let bad_counts = good.replace("\"words\":3,\"new_only\":2,\"common\":1,\"old_only\":0", "\"words\":4,\"new_only\":2,\"common\":1,\"old_only\":0")
+    assert parse_recording_meta(bad_counts).is_none()
+    let too_many_words = good.replace("\"words\":3,\"new_only\":2,\"common\":1,\"old_only\":0", "\"words\":49,\"new_only\":48,\"common\":1,\"old_only\":0")
+    assert parse_recording_meta(too_many_words).is_none()
+
+    // Impossible change states: zero words cannot plan change cases, and a
+    // campaign without diff/help source cannot produce words or change cases.
+    let zero_words_cases = good.replace("\"words\":3,\"new_only\":2,\"common\":1,\"old_only\":0,\"cases\":1", "\"words\":0,\"new_only\":0,\"common\":0,\"old_only\":0,\"cases\":1")
+    assert parse_recording_meta(zero_words_cases).is_none()
+    let change_zero = change_test_z()
+    let no_source_with_words = change_test_meta(",\"change\":{\"diff_available\":false,\"words\":2,\"new_only\":2,\"common\":0,\"old_only\":0,\"cases\":1,\"truncated\":false}", "1")
+    assert parse_recording_meta(no_source_with_words).is_none()
+    let no_source_zero = change_test_meta(",\"change\":{\"diff_available\":false,\"words\":0,\"new_only\":0,\"common\":0,\"old_only\":0,\"cases\":0,\"truncated\":false}", "1")
+    assert parse_recording_meta(no_source_zero).is_some()
+    let help_only_with_words = change_test_meta(",\"change\":{\"diff_available\":false,\"help_sha256\":\"sha256:${change_zero}\",\"words\":2,\"new_only\":2,\"common\":0,\"old_only\":0,\"cases\":1,\"truncated\":false}", "1")
+    assert parse_recording_meta(help_only_with_words).is_some()
+
+    // change.cases cannot exceed corpus.mutated (or corpus.cases).
+    let cases_over_mutated = change_test_meta(change_suffix, "0")
+    assert parse_recording_meta(cases_over_mutated).is_none()
+    let cases_over_corpus = good.replace("\"cases\":1,\"truncated\":false", "\"cases\":2,\"truncated\":false")
+    assert parse_recording_meta(cases_over_corpus).is_none()
+    let bad_truncated = good.replace("\"new_only\":2,\"common\":1,\"old_only\":0,\"cases\":1,\"truncated\":false", "\"new_only\":2,\"common\":1,\"old_only\":0,\"cases\":1,\"truncated\":true")
+    assert parse_recording_meta(bad_truncated).is_none()
+
+    // campaign.change requires corpus present: a verification-style campaign with
+    // change but no corpus is rejected.
+    let zero = change_test_z()
+    let orphan_change = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"campaign\":{\"binaries\":[{\"subject\":\"old\",\"sha256\":\"${zero}\"},{\"subject\":\"new\",\"sha256\":\"${zero}\"}],\"requested\":2,\"target\":2,\"tried\":2,\"possible\":2,\"possible_exact\":true,\"exhausted\":false,\"incomplete\":false,\"change\":{\"diff_available\":false,\"words\":0,\"new_only\":0,\"common\":0,\"old_only\":0,\"cases\":0,\"truncated\":false}}}"
+    assert parse_recording_meta(orphan_change).is_none()
+}
+
+test "f03_028_privacy_canary_and_origin_refs_never_leak_tokens" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_privacy"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        change_test_write("${root}/schema.json", "{\"type\":\"string\",\"minLength\":0,\"maxLength\":10}")?
+        change_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let canary = "CANARY_NEVER_LEAK_0123456789012345678901234567890123456789012345678901234567890123456789"
+        assert canary.len() > 60
+        let secret = "secretword"
+        let diff = "+ \"${secret}\" ${canary}\n- oldword\n"
+        change_test_write("${root}/diff.txt", diff)?
+        change_test_write("${root}/help-old.txt", "oldword ${canary}\n")?
+        change_test_write("${root}/help-new.txt", "${secret} ${canary}\n")?
+        let store = "${root}/store"
+
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "4",
+            "--change-diff", "${root}/diff.txt",
+            "--change-help-old", "${root}/help-old.txt",
+            "--change-help-new", "${root}/help-new.txt",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stderr.is_empty()
+        assert !out.stdout.contains(secret)
+        assert !out.stdout.contains(canary)
+        assert !out.stderr.contains(secret)
+        assert !out.stderr.contains(canary)
+        let entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let ev_id = change_test_str(entries, "evidence_id")
+        let run_id = change_test_str(entries, "run_id")
+        assert ev_id.starts_with("ev_")
+        let meta_raw = std.sys.Fs.read_text("${store}/evidence/${ev_id}.meta.json")?
+        let rec_raw = std.sys.Fs.read_text("${store}/evidence/${ev_id}.json")?
+        assert !meta_raw.contains(secret)
+        assert !meta_raw.contains(canary)
+        assert !rec_raw.contains(canary)
+        // Positive control: the short token was actually used as a planned input.
+        assert rec_raw.contains(secret)
+
+        let ins_json = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert ins_json.exit_code == EXIT_OK
+        assert !ins_json.stdout.contains(secret)
+        assert !ins_json.stdout.contains(canary)
+        let ins_text = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "text",
+        ])
+        assert ins_text.exit_code == EXIT_OK
+        assert !ins_text.stdout.contains(secret)
+        assert !ins_text.stdout.contains(canary)
+        let live_text = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1",
+            "--corpus-cases", "4",
+            "--change-diff", "${root}/diff.txt",
+            "--change-help-old", "${root}/help-old.txt",
+            "--change-help-new", "${root}/help-new.txt",
+            "--format", "text",
+        ])
+        assert live_text.exit_code == EXIT_OK
+        assert !live_text.stdout.contains(secret)
+        assert !live_text.stdout.contains(canary)
+        assert !live_text.stderr.contains(secret)
+        assert !live_text.stderr.contains(canary)
+        assert live_text.stdout.contains("change: diff=available")
+        change_test_cleanup(root)
+    }
+}
+
+test "f03_028_extraction_direct_order_stopwords_unicode_and_hashes" {
+    let long_tok = "longtoken01234567890123456789012345678901234567890123456789012345"
+    let diff = "diff --git a/f b/f\nindex 111..222 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n- \"common\" \"oldfirst\" 42 ${long_tok}\n+ \"common\" \"newfirst\" 7 -3.5 \"ñandú\" func x ${long_tok}\n"
+    let old_help = "helpold sharedhelp the func"
+    let new_help = "helpnew sharedhelp the func"
+    let cfg = build_change_config(.Some(diff), .Some(old_help), .Some(new_help))
+    assert cfg.diff_available
+    assert cfg.diff_sha256 is .Some(_)
+    assert cfg.help_sha256 is .Some(_)
+    assert !cfg.truncated
+    assert cfg.words.len() == 10u64
+    assert cfg.new_only == 5u64
+    assert cfg.common == 2u64
+    assert cfg.old_only == 3u64
+    let texts: Vec<str> = [w.text.clone() for w in cfg.words]
+    assert texts[0] == "newfirst"
+    assert texts[1] == "7"
+    assert texts[2] == "-3.5"
+    assert texts[3] == "ñandú"
+    assert texts[4] == "helpnew"
+    assert texts[5] == "common"
+    assert texts[6] == "sharedhelp"
+    assert texts[7] == "oldfirst"
+    assert texts[8] == "42"
+    assert texts[9] == "helpold"
+    assert cfg.words[0].rank == 0u64
+    assert cfg.words[4].rank == 0u64
+    assert cfg.words[5].rank == 1u64
+    assert cfg.words[7].rank == 2u64
+    for w in cfg.words.clone() {
+        assert w.text != "func"
+        assert w.text != "the"
+        assert w.text != "x"
+        assert w.text != long_tok
+    }
+    // Help pair alone (no diff) extracts new/shared/old words with diff unavailable.
+    let help_only = build_change_config(.None, .Some("shared oldhelp"), .Some("shared newhelp"))
+    assert !help_only.diff_available
+    assert help_only.diff_sha256 is .None
+    assert help_only.help_sha256 is .Some(_)
+    assert help_only.new_only == 1u64
+    assert help_only.common == 1u64
+    assert help_only.old_only == 1u64
+    assert help_only.words.len() == 3u64
+    // Empty provided diff still means diff_available=true with its content hash.
+    let empty_diff = build_change_config(.Some(""), .None, .None)
+    assert empty_diff.diff_available
+    assert empty_diff.diff_sha256 is .Some(_)
+    assert empty_diff.help_sha256 is .None
+    assert empty_diff.words.len() == 0u64
+    // Strict signed integer parsing from tokens.
+    assert parse_change_int("7") == .Some(7i64)
+    assert parse_change_int("-42") == .Some(-42i64)
+    assert parse_change_int("007") == .Some(7i64)
+    assert parse_change_int("7.5") is .None
+    assert parse_change_int("+7") is .None
+    assert parse_change_int("9007199254740992") is .None
+    assert parse_change_int("-9007199254740991") == .Some(-9007199254740991i64)
+}
+
+test "f03_028_mutation_candidates_strfree_enum_int_object_alternative" {
+    // StrFree: exact token, append/prepend and first identifier/number substitution.
+    let str_spec = parse_domain_spec("{\"type\":\"string\",\"minLength\":0,\"maxLength\":12}")?
+    let parent = Value.Str("x 7")
+    let cands = change_word_candidates(str_spec, parent, "beta", 32u64)
+    assert cands.len() == 5u64
+    assert cands[0] == Value.Str("beta 7")
+    assert cands[1] == Value.Str("x beta")
+    assert cands[2] == Value.Str("x 7beta")
+    assert cands[3] == Value.Str("betax 7")
+    assert cands[4] == Value.Str("beta")
+    for c in cands.clone() {
+        assert validate_against_domain(str_spec, c)
+        assert c != parent
+    }
+    // The per-parent cap keeps shape-preserving substitutions first, so a
+    // structured stdin keeps valid JSON/HTML/CSS while replacing a token.
+    let first_two = change_word_candidates(str_spec, parent, "beta", 2u64)
+    assert first_two.len() == 2u64
+    assert first_two[0] == Value.Str("beta 7")
+    assert first_two[1] == Value.Str("x beta")
+    // Same inputs are deterministic.
+    assert change_word_candidates(str_spec, parent, "beta", 32u64) == cands
+    // Out-of-limits token yields only valid candidates (none here).
+    let tiny_spec = parse_domain_spec("{\"type\":\"string\",\"minLength\":0,\"maxLength\":2}")?
+    let none = change_word_candidates(tiny_spec, Value.Str("ab"), "long", 32u64)
+    assert none.len() == 0u64
+    // Non-integer tokens still work as free text.
+    let word_int = change_word_candidates(str_spec, Value.Str("ab"), "-9", 32u64)
+    assert word_int.len() > 0u64
+    assert validate_against_domain(str_spec, word_int[0])
+
+    // StrEnum only accepts exact enum members different from the parent.
+    let enum_spec = parse_domain_spec("{\"type\":\"string\",\"enum\":[\"yes\",\"no\"]}")?
+    assert change_word_candidates(enum_spec, Value.Str("yes"), "no", 32u64) == [Value.Str("no")]
+    assert change_word_candidates(enum_spec, Value.Str("yes"), "maybe", 32u64).len() == 0u64
+    assert change_word_candidates(enum_spec, Value.Str("yes"), "yes", 32u64).len() == 0u64
+
+    // Integer accepts only strict integer tokens within range.
+    let int_spec = parse_domain_spec("{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}")?
+    assert change_word_candidates(int_spec, Value.Int(1), "7", 32u64) == [Value.Int(7)]
+    assert change_word_candidates(int_spec, Value.Int(1), "-3", 32u64).len() == 0u64
+    assert change_word_candidates(int_spec, Value.Int(1), "7.5", 32u64).len() == 0u64
+    assert change_word_candidates(int_spec, Value.Int(1), "10", 32u64).len() == 0u64
+
+    // Nested object with optional property: preserves keys/order/absence and mutates one leaf.
+    let obj_spec = parse_domain_spec("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"b\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"c\":{\"type\":\"string\",\"enum\":[\"yes\",\"no\"]}},\"required\":[\"c\"]},\"opt\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":5}},\"required\":[\"a\",\"b\"]}")?
+    let obj_parent = parse_strict_json("{\"a\":1,\"b\":{\"c\":\"yes\"}}")?
+    let obj_a = change_word_candidates(obj_spec, obj_parent, "7", 32u64)
+    assert obj_a.len() == 1u64
+    assert canonical_json(obj_a[0]) == canonical_json(parse_strict_json("{\"a\":7,\"b\":{\"c\":\"yes\"}}")?)
+    assert validate_against_domain(obj_spec, obj_a[0])
+    let obj_c = change_word_candidates(obj_spec, obj_parent, "no", 32u64)
+    assert obj_c.len() == 1u64
+    assert canonical_json(obj_c[0]) == canonical_json(parse_strict_json("{\"a\":1,\"b\":{\"c\":\"no\"}}")?)
+    assert validate_against_domain(obj_spec, obj_c[0])
+    assert obj_c[0] != obj_parent
+
+    // Alternative descends only the branch matching the current parent value.
+    let alt_spec = parse_domain_spec("{\"oneOf\":[{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},{\"type\":\"string\",\"minLength\":0,\"maxLength\":10}]}")?
+    let alt_int = change_word_candidates(alt_spec, Value.Int(1), "5", 32u64)
+    assert alt_int == [Value.Int(5)]
+    assert change_word_candidates(alt_spec, Value.Int(1), "beta", 32u64).len() == 0u64
+    let alt_str = change_word_candidates(alt_spec, Value.Str("alpha"), "beta", 32u64)
+    assert alt_str.len() > 0u64
+    let saw_beta = false
+    for c in alt_str {
+        assert validate_against_domain(alt_spec, c)
+        if c == Value.Str("beta") {
+            saw_beta = true
+        }
+    }
+    assert saw_beta
+    // Bool/Null have no token mutations.
+    let bool_spec = parse_domain_spec("{\"type\":\"boolean\"}")?
+    assert change_word_candidates(bool_spec, Value.Bool(true), "no", 32u64).len() == 0u64
+}
+
+test "f03_028_legacy_metadata_without_change_compares_and_replays" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_legacy"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all(root)?
+        let rec_path = "${root}/legacy.json"
+        let meta_path = "${root}/legacy.meta.json"
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"tests\",\"domain\":\"f03-028\",\"policy\":\"strict-int-v1\",\"subjects\":[\"old\",\"new\"],\"cases\":[{\"id\":\"case_0\",\"input\":true,\"series\":[{\"subject\":\"old\",\"attempts\":[{\"kind\":\"value\",\"value\":true},{\"kind\":\"value\",\"value\":true},{\"kind\":\"value\",\"value\":true}]},{\"subject\":\"new\",\"attempts\":[{\"kind\":\"value\",\"value\":true},{\"kind\":\"value\",\"value\":true},{\"kind\":\"value\",\"value\":true}]}]},{\"id\":\"case_1\",\"input\":false,\"series\":[{\"subject\":\"old\",\"attempts\":[{\"kind\":\"value\",\"value\":false},{\"kind\":\"value\",\"value\":false},{\"kind\":\"value\",\"value\":false}]},{\"subject\":\"new\",\"attempts\":[{\"kind\":\"value\",\"value\":false},{\"kind\":\"value\",\"value\":false},{\"kind\":\"value\",\"value\":false}]}]}]}"
+        change_test_write(rec_path, rec)?
+        change_test_write(meta_path, change_test_meta("", "1"))?
+        let cmp = dispatch_cli([
+            "compare", "--recorded", rec_path.clone(), "--format", "json",
+        ])
+        assert cmp.exit_code == EXIT_OK
+        assert cmp.stderr.is_empty()
+        let entries = match parse_strict_json(cmp.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(entries, "evidence_id") == .Some(Value.Str("none"))
+        let rep = dispatch_cli([
+            "replay", "--recorded", rec_path.clone(), "--format", "json",
+        ])
+        assert rep.exit_code == EXIT_INCONCLUSIVE
+        assert !rep.stdout.is_empty()
+        assert rep.stderr.contains("observation_only")
+    }
+}
+
+test "f03_028_change_metadata_survives_recorded_store_and_replay" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_preserve"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        change_test_write("${root}/corpus/tests/seed.json", "\"alpha\"\n")?
+        change_test_write("${root}/schema.json", "{\"type\":\"string\",\"minLength\":1,\"maxLength\":7}")?
+        change_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        change_test_write("${root}/diff.txt", "+ \"newonly\"\n")?
+        let store_src = "${root}/store_src"
+        let live = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1", "--corpus-cases", "4",
+            "--change-diff", "${root}/diff.txt",
+            "--store", store_src.clone(), "--format", "json",
+        ])
+        assert live.exit_code == EXIT_OK
+        let l_entries = match parse_strict_json(live.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let ev_id = change_test_str(l_entries, "evidence_id")
+        let raw = std.sys.Fs.read_text("${store_src}/evidence/${ev_id}.json")?
+        let meta_raw = std.sys.Fs.read_text("${store_src}/evidence/${ev_id}.meta.json")?
+        let exported = "${root}/exported.json"
+        change_test_write(exported, raw)?
+        change_test_write("${root}/exported.meta.json", meta_raw)?
+
+        let store_dst = "${root}/store_dst"
+        let imported = dispatch_cli([
+            "compare", "--recorded", exported.clone(),
+            "--store", store_dst.clone(), "--format", "json",
+        ])
+        assert imported.exit_code == EXIT_OK
+        assert imported.stderr.is_empty()
+        let i_entries = match parse_strict_json(imported.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let new_run = change_test_str(i_entries, "run_id")
+        let ins = dispatch_cli([
+            "inspect", "--store", store_dst.clone(), "--run", new_run.clone(), "--format", "json",
+        ])
+        assert ins.exit_code == EXIT_OK
+        let ins_entries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let change = change_test_obj(change_test_obj(ins_entries, "campaign"), "change")
+        assert obj_field(change, "diff_available") == .Some(Value.Bool(true))
+        assert change_test_u64(change, "words") == 1u64
+        assert change_test_u64(change, "new_only") == 1u64
+        assert change_test_u64(change, "cases") == 1u64
+        let corpus = change_test_obj(ins_entries, "corpus")
+        let origins = change_test_arr(corpus, "case_origins")
+        let saw_change_ref = false
+        for ov in origins {
+            let oe = match ov {
+                .Object(o) => o
+                _ => []
+            }
+            for rv in change_test_arr(oe, "references") {
+                match rv {
+                    .Str(r) => {
+                        if r.contains("mutation:round=1:op=change:rank=new:word=0:") {
+                            saw_change_ref = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert saw_change_ref
+
+        let rep_file = dispatch_cli([
+            "replay", "--recorded", exported, "--format", "text",
+        ])
+        assert rep_file.exit_code == EXIT_INCONCLUSIVE
+        assert rep_file.stderr.contains("observation_only")
+        assert rep_file.stdout.contains("change: diff=available")
+        let rep_store = dispatch_cli([
+            "replay", "--store", store_dst, "--run", new_run, "--format", "text",
+        ])
+        assert rep_store.exit_code == EXIT_OK
+        assert rep_store.stdout.contains("change: diff=available")
+        change_test_cleanup(root)
+    }
+}
+
+test "f03_028_change_word_structured_stdin_detects_and_fair_word_budget" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_e2e_detect"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        change_test_write("${root}/corpus/tests/seed.json", "{\"args\":\"\",\"stdin\":\"{\\\"sha\\\":1}\"}\n")?
+        change_test_write("${root}/schema.json", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"args\":{\"type\":\"string\",\"enum\":[\"\"]},\"stdin\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":32}},\"required\":[\"args\",\"stdin\"]}")?
+        change_test_write("${root}/old.sh", "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *'\\\"debugger\\\":'*) printf '{\"v\":\"old\"}\\n' ;;\n  *) printf '{\"v\":\"same\"}\\n' ;;\nesac\n")?
+        change_test_write("${root}/new.sh", "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *'\\\"debugger\\\":'*) printf '{\"v\":\"new\"}\\n' ;;\n  *) printf '{\"v\":\"same\"}\\n' ;;\nesac\n")?
+        for p in ["${root}/old.sh", "${root}/new.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        change_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"${root}/old.sh\"},{\"id\":\"new\",\"path\":\"${root}/new.sh\"}]}")?
+        change_test_write("${root}/diff.txt", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n- \"debugger\": true\n+ \"debugger\": false\n")?
+
+        // Control without change inputs: nothing in the corpus/base cases contains
+        // the changed key, so the campaign stays observed_ok.
+        let control = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1", "--corpus-cases", "4",
+            "--format", "json",
+        ])
+        assert control.exit_code == EXIT_OK
+
+        // With the change, the first new_only word must not starve the common
+        // identifier: both words get planned and the structured stdin substitution
+        // triggers the observable difference.
+        let store = "${root}/store"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1", "--corpus-cases", "4",
+            "--change-diff", "${root}/diff.txt",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let out_entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = change_test_str(out_entries, "run_id")
+        let ins = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let change = change_test_obj(change_test_obj(ientries, "campaign"), "change")
+        assert change_test_u64(change, "cases") >= 2u64
+        let corpus = change_test_obj(ientries, "corpus")
+        let saw_new = false
+        let saw_common = false
+        for ov in change_test_arr(corpus, "case_origins") {
+            let oe = match ov {
+                .Object(o) => o
+                _ => []
+            }
+            for rv in change_test_arr(oe, "references") {
+                match rv {
+                    .Str(r) => {
+                        if r.contains(":rank=new:word=0:") { saw_new = true }
+                        if r.contains(":rank=common:word=1:") { saw_common = true }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert saw_new
+        assert saw_common
+        change_test_cleanup(root)
+    }
+}
