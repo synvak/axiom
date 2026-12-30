@@ -597,6 +597,9 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
         }
         _ => return .None
     }
+    if requested == 0 || requested > MAX_REPORT_COUNT || target == 0 || target > requested || target > MAX_REPORT_COUNT || tried > target {
+        return .None
+    }
     let explored: u64 = match explored_opt {
         .Some(e) => e,
         .None => tried
@@ -606,15 +609,14 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
     }
     match search_attempts {
         .Some(sa) => {
-            // One exploration attempt per subject per explored input (Ficha 025/ADR-038).
-            if sa < explored * binaries.len() {
+            // One exploration attempt per subject per explored/planned input (Ficha 025/ADR-038).
+            let min_sa = explored * binaries.len()
+            let max_sa = target * binaries.len()
+            if sa < min_sa || sa > max_sa {
                 return .None
             }
         }
         .None => {}
-    }
-    if requested == 0 || requested > MAX_REPORT_COUNT || target == 0 || target > requested || target > MAX_REPORT_COUNT || tried > target {
-        return .None
     }
     if possible == 0 || possible > DOMAIN_CARDINALITY_CAP {
         return .None
@@ -661,6 +663,10 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
             // Verification campaigns do not generate inputs: every suite case is one
             // possible comparison, the target equals the suite and exhaustion is never proved.
             if requested != possible || target != possible || !possible_exact || exhausted {
+                return .None
+            }
+            // Search-stage fields only exist for generated live campaigns (Ficha 025).
+            if explored_opt.is_some() || search_attempts.is_some() {
                 return .None
             }
         }

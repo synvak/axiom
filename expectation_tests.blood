@@ -477,6 +477,12 @@ test "f03_025_meta_explored_search_unreproduced_roundtrip_and_validation" {
             requested: 5, target: 2, tried: 1, possible: 2, possible_exact: true, exhausted: false, incomplete: false,
             explored: .Some(2u64), search_attempts: .Some(3000001u64),
         }
+        CampaignEvidence {
+            generator: .Some("ax-gen-2"), seed: .Some(42), schema_sha256: .Some(bool_sha.clone()), schema: .Some(bool_schema.clone()),
+            binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }, SubjectFingerprint { subject: "b", sha256: zero.clone() }],
+            requested: 5, target: 2, tried: 1, possible: 2, possible_exact: true, exhausted: false, incomplete: false,
+            explored: .Some(2u64), search_attempts: .Some(5u64),
+        }
     ]
     for bad in bad_campaigns {
         let bad_raw = serialize_recording_meta(RecordingMeta {
@@ -486,6 +492,42 @@ test "f03_025_meta_explored_search_unreproduced_roundtrip_and_validation" {
         })
         assert parse_recording_meta(bad_raw).is_none()
     }
+
+    // Verification campaigns have no search stage: explored/search_attempts are rejected.
+    let bad_verification_campaigns = [
+        CampaignEvidence {
+            binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }],
+            requested: 5, target: 5, tried: 1, possible: 5, possible_exact: true, exhausted: false, incomplete: false,
+            explored: .Some(5u64), search_attempts: .Some(5u64),
+        }
+        CampaignEvidence {
+            binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }],
+            requested: 5, target: 5, tried: 5, possible: 5, possible_exact: true, exhausted: false, incomplete: false,
+            search_attempts: .Some(5u64),
+        }
+    ]
+    for bad in bad_verification_campaigns {
+        let bad_raw = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            campaign: .Some(bad.clone())
+        })
+        assert parse_recording_meta(bad_raw).is_none()
+    }
+    let valid_verification_campaign = CampaignEvidence {
+        binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }],
+        requested: 5, target: 5, tried: 3, possible: 5, possible_exact: true, exhausted: false, incomplete: true,
+    }
+    let valid_verification_raw = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        campaign: .Some(valid_verification_campaign.clone())
+    })
+    let .Some(parsed_verification) = parse_recording_meta(valid_verification_raw) else {
+        assert false
+        return
+    }
+    assert parsed_verification.campaign == .Some(valid_verification_campaign)
 
     // Unreproduced case ids must be unique valid identifiers; shape/keys are closed.
     let bad_id = serialize_recording_meta(RecordingMeta {
