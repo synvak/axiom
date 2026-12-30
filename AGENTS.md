@@ -30,6 +30,13 @@ blood build -o target/axiom    # compilar binario CLI local
 - **I11:** Cambios semánticos con rastro, migración y lectura/restauración previa.
 - **I12:** Toda capacidad anunciada tiene evidencia negra de extremo a extremo.
 
+## Práctica TDD obligatoria (red → green → refactor)
+- **Primero el comportamiento, después el código:** antes de tocar código de producción, escribe la lista breve de comportamientos/casos de aceptación y convierte el primero en una prueba que falle por la razón esperada. Ejecuta `blood test -k <filtro>` y guarda en `docs/progress/<version>.md` el comando y el fallo observado (evidencia roja).
+- **Pasos pequeños y verticales:** implementa solo lo mínimo para pasar la prueba en rojo; vuelve a ejecutarla en verde; refactoriza únicamente con la suite en verde. No adelantes funcionalidades especulativas ni escribas producción sin prueba que la exija.
+- **Regresiones y comportamiento nuevo:** todo bugfix o cambio de comportamiento añade o actualiza una prueba de regresión que habría fallado antes del cambio. No debilites aserciones, no añadas excepciones ni cambies expectativas o presupuestos para forzar verde.
+- **Pruebas honestas y deterministas:** una conducta por prueba, offline y sin red, con controles negativos significativos (entrada inválida, límite, error de infraestructura) y sin tautologías. Prefiere pruebas negras de extremo a extremo para capacidades públicas y añade unitarias donde acoten la causa; respeta los contratos cerrados y los límites de recursos.
+- **Puerta completa antes de commitear/PR:** `blood check`, `blood lint` (0 hallazgos) y `blood test` (0 fallos, 0 omitidos) en verde; las pruebas van en el mismo commit que la implementación que justifican (o en commits rojo/verde separados solo si el CI los acepta) y el cierre documenta el ciclo rojo → verde.
+
 ## Fronteras y normas de equipo
 - Trabajo 100 % offline en ejecución normal (sin red, sin LLM, sin telemetría).
 - Ningún agente aprueba decisiones de negocio en nombre del usuario.
