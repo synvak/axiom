@@ -132,9 +132,12 @@ jobs:
             --cases 60 --seed 42 --store "${dogfood_store}" --fixture-demo --format json > "${smoke_dir}/ci-dogfood-canon.json"
           python3 -m json.tool "${smoke_dir}/ci-dogfood-canon.json" >/dev/null
           grep -q '"status":"observed_ok"' "${smoke_dir}/ci-dogfood-canon.json"
-          grep -q '"attempts":360' "${smoke_dir}/ci-dogfood-canon.json"
+          # Ficha 025: 60 inputs explored once per subject (120 search attempts) and a
+          # deterministic control sample of 6 inputs confirmed (36 attempts, planned=6).
+          grep -q '"attempts":36' "${smoke_dir}/ci-dogfood-canon.json"
           grep -q '"violation":0' "${smoke_dir}/ci-dogfood-canon.json"
-          grep -q '"ok":60' "${smoke_dir}/ci-dogfood-canon.json"
+          grep -q '"ok":6' "${smoke_dir}/ci-dogfood-canon.json"
+          grep -q '"skipped":0' "${smoke_dir}/ci-dogfood-canon.json"
 
       - name: Release package dry-run and out-of-tree install smoke
         run: |

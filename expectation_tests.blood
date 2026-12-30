@@ -399,3 +399,109 @@ test "f03_023_campaign_metadata_roundtrip_and_strict_validation" {
         assert parse_recording_meta(unknown_key).is_none()
     }
 }
+
+test "f03_025_meta_explored_search_unreproduced_roundtrip_and_validation" {
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let bool_schema = parse_strict_json("{\"type\":\"boolean\"}")?
+    let bool_sha = "sha256:${sha256_hex_str(canonical_json(bool_schema))}"
+    let valid_campaign = CampaignEvidence {
+        generator: .Some("ax-gen-2")
+        seed: .Some(42)
+        schema_sha256: .Some(bool_sha.clone())
+        schema: .Some(bool_schema.clone())
+        binaries: [
+            SubjectFingerprint { subject: "a", sha256: zero.clone() }
+            SubjectFingerprint { subject: "b", sha256: zero.clone() }
+        ]
+        requested: 5
+        target: 2
+        tried: 1
+        possible: 2
+        possible_exact: true
+        exhausted: false
+        incomplete: false
+        explored: .Some(2u64)
+        search_attempts: .Some(4u64)
+    }
+    let raw = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        skipped: 0
+        campaign: .Some(valid_campaign.clone())
+        unreproduced_cases: ["case_0"]
+    })
+    let .Some(parsed) = parse_recording_meta(raw) else {
+        assert false
+        return
+    }
+    assert parsed.campaign == .Some(valid_campaign.clone())
+    assert parsed.unreproduced_cases == ["case_0"]
+
+    // Legacy metadata without the new fields remains readable.
+    let legacy = serialize_recording_meta(RecordingMeta { store_env: .Production, active_rules: [] })
+    let .Some(old) = parse_recording_meta(legacy) else {
+        assert false
+        return
+    }
+    assert old.campaign is .None
+    assert old.unreproduced_cases.is_empty()
+
+    let bad_campaigns = [
+        CampaignEvidence {
+            generator: .Some("ax-gen-2"), seed: .Some(42), schema_sha256: .Some(bool_sha.clone()), schema: .Some(bool_schema.clone()),
+            binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }, SubjectFingerprint { subject: "b", sha256: zero.clone() }],
+            requested: 5, target: 2, tried: 1, possible: 2, possible_exact: true, exhausted: false, incomplete: false,
+            explored: .Some(0u64), search_attempts: .Some(4u64),
+        }
+        CampaignEvidence {
+            generator: .Some("ax-gen-2"), seed: .Some(42), schema_sha256: .Some(bool_sha.clone()), schema: .Some(bool_schema.clone()),
+            binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }, SubjectFingerprint { subject: "b", sha256: zero.clone() }],
+            requested: 5, target: 2, tried: 1, possible: 2, possible_exact: true, exhausted: false, incomplete: false,
+            explored: .Some(3u64), search_attempts: .Some(6u64),
+        }
+        CampaignEvidence {
+            generator: .Some("ax-gen-2"), seed: .Some(42), schema_sha256: .Some(bool_sha.clone()), schema: .Some(bool_schema.clone()),
+            binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }, SubjectFingerprint { subject: "b", sha256: zero.clone() }],
+            requested: 5, target: 2, tried: 1, possible: 2, possible_exact: true, exhausted: false, incomplete: false,
+            explored: .Some(2u64), search_attempts: .Some(3u64),
+        }
+        CampaignEvidence {
+            generator: .Some("ax-gen-2"), seed: .Some(42), schema_sha256: .Some(bool_sha.clone()), schema: .Some(bool_schema.clone()),
+            binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }, SubjectFingerprint { subject: "b", sha256: zero.clone() }],
+            requested: 5, target: 2, tried: 1, possible: 2, possible_exact: true, exhausted: false, incomplete: true,
+            explored: .Some(2u64), search_attempts: .Some(4u64),
+        }
+        CampaignEvidence {
+            generator: .Some("ax-gen-2"), seed: .Some(42), schema_sha256: .Some(bool_sha.clone()), schema: .Some(bool_schema.clone()),
+            binaries: [SubjectFingerprint { subject: "a", sha256: zero.clone() }, SubjectFingerprint { subject: "b", sha256: zero.clone() }],
+            requested: 5, target: 2, tried: 1, possible: 2, possible_exact: true, exhausted: false, incomplete: false,
+            explored: .Some(2u64), search_attempts: .Some(3000001u64),
+        }
+    ]
+    for bad in bad_campaigns {
+        let bad_raw = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            campaign: .Some(bad.clone())
+        })
+        assert parse_recording_meta(bad_raw).is_none()
+    }
+
+    // Unreproduced case ids must be unique valid identifiers; shape/keys are closed.
+    let bad_id = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        unreproduced_cases: ["bad id"]
+    })
+    assert parse_recording_meta(bad_id).is_none()
+    let duplicate = serialize_recording_meta(RecordingMeta {
+        store_env: .Production
+        active_rules: []
+        unreproduced_cases: ["case_0", "case_0"]
+    })
+    assert parse_recording_meta(duplicate).is_none()
+    let not_array = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"unreproduced_cases\":\"case_0\"}"
+    assert parse_recording_meta(not_array).is_none()
+    let non_string = "{\"format\":\"recording_meta/1\",\"store_env\":\"production\",\"active_rules\":[],\"unreproduced_cases\":[1]}"
+    assert parse_recording_meta(non_string).is_none()
+}

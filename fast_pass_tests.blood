@@ -1,0 +1,435 @@
+namespace axiom
+
+// Ficha 025 · 0.2.5 · Búsqueda separada y pasada rápida (ADR-012, ADR-013, ADR-032, ADR-038)
+//
+// Behaviour list under TDD:
+// 1. Exploration runs one attempt per subject per input, classifies differences and
+//    errors as candidates, and never produces a CaseOutcome by itself.
+// 2. Every candidate finding and a deterministic control sample of clean inputs are
+//    confirmed with exactly three attempts per subject (stable profile ADR-013).
+// 3. A candidate difference that does not repeat under confirmation is Inconclusive
+//    (E049), including after store/replay (metadata marks unreproduced cases).
+// 4. Exploration without differences never yields observed_ok by itself (E050):
+//    confirmation of the control sample is required; budget for exploration alone is
+//    rejected before spawning, and a difference appearing only in confirmation is not
+//    green.
+// 5. Report attempts count the confirmed primary observations; search attempts and
+//    explored inputs are distinct in campaign coverage metadata. A 20-case clean
+//    campaign needs 20*2 exploration + 2*6 control confirmation = 52 invocations
+//    (old stable-only campaign needed 20*2*3 = 120).
+
+test "f03_025_e049_unreproduced_difference_is_inconclusive" {
+    provide { std.os.Libc, std.sys.Host } {
+        let marker = "/tmp/axiom_f03_025_e049_old_count"
+        let _ = try { std.sys.Fs.remove(marker)?; true } catch { std.sys.IoError { .. } => false }
+        let old_body = "#!/bin/sh\n/bin/cat >/dev/null\nn=0\nif [ -f /tmp/axiom_f03_025_e049_old_count ]; then\n  n=$$(cat /tmp/axiom_f03_025_e049_old_count)\nfi\nn=$$((n+1))\nprintf '%s\\n' \"$$n\" > /tmp/axiom_f03_025_e049_old_count\nprintf '0\\n'\nexit 0\n"
+        // During exploration old has been invoked once; return 7 so the candidate
+        // difference appears. During confirmation old has been invoked 4 times; return
+        // the same 0 as old so the candidate does not reproduce.
+        let new_body = "#!/bin/sh\n/bin/cat >/dev/null\noldn=0\nif [ -f /tmp/axiom_f03_025_e049_old_count ]; then\n  oldn=$$(cat /tmp/axiom_f03_025_e049_old_count)\nfi\nif [ \"$$oldn\" = \"1\" ]; then\n  printf '7\\n'\nelse\n  printf '0\\n'\nfi\nexit 0\n"
+        std.sys.write_text("target/f03_025_e049_old.sh", old_body)?
+        std.sys.write_text("target/f03_025_e049_new.sh", new_body)?
+        for p in ["target/f03_025_e049_old.sh", "target/f03_025_e049_new.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        std.sys.write_text("target/f03_025_e049_schema.json", "{\"type\":\"boolean\"}")?
+        std.sys.write_text(
+            "target/f03_025_e049_catalog.json",
+            "{\"subjects\":[{\"id\":\"old\",\"path\":\"target/f03_025_e049_old.sh\"},{\"id\":\"new\",\"path\":\"target/f03_025_e049_new.sh\"}]}",
+        )?
+        let store = "target/test_f03_025_e049_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-025",
+            "--schema", "target/f03_025_e049_schema.json",
+            "--catalog", "target/f03_025_e049_catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--store", store.clone(), "--format", "json",
+        ])
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        let parsed = parse_strict_json(out.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(entries, "status") == .Some(Value.Str("inconclusive"))
+        assert obj_field(entries, "attempts") == .Some(Value.Int(6))
+        let .Some(Value.Object(counts)) = obj_field(entries, "counts") else {
+            assert false
+            return
+        }
+        assert obj_field(counts, "planned") == .Some(Value.Int(1))
+        assert obj_field(counts, "inconclusive") == .Some(Value.Int(1))
+        assert obj_field(counts, "needs_decision") == .Some(Value.Int(0))
+        let run_id = match obj_field(entries, "run_id") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        assert run_id.starts_with("run_")
+
+        // The stored evidence must replay to the same inconclusive verdict: the
+        // confirmation series alone (three equal 0 attempts) would look green.
+        let rep = replay_from_store(store, run_id)?
+        assert rep.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert rep.comparison.counts.planned == 1
+        assert rep.comparison.counts.inconclusive == 1
+        assert rep.comparison.counts.needs_decision == 0
+        assert rep.comparison.attempts == 6
+        let _ = try std.sys.Fs.remove_tree(store)
+        let _ = try { std.sys.Fs.remove(marker)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "f03_025_e050_exploration_without_differences_is_not_green_by_itself" {
+    provide { std.os.Libc, std.sys.Host } {
+        let marker = "/tmp/axiom_f03_025_e050_new_count"
+        let _ = try { std.sys.Fs.remove(marker)?; true } catch { std.sys.IoError { .. } => false }
+        let old_body = "#!/bin/sh\n/bin/cat >/dev/null\nprintf '0\\n'\nexit 0\n"
+        // First invocation (exploration) looks identical to old; later invocations
+        // (confirmation) diverge. The campaign must not return observed_ok.
+        let new_body = "#!/bin/sh\n/bin/cat >/dev/null\nn=0\nif [ -f /tmp/axiom_f03_025_e050_new_count ]; then\n  n=$$(cat /tmp/axiom_f03_025_e050_new_count)\nfi\nn=$$((n+1))\nprintf '%s\\n' \"$$n\" > /tmp/axiom_f03_025_e050_new_count\nif [ \"$$n\" = \"1\" ]; then\n  printf '0\\n'\nelse\n  printf '7\\n'\nfi\nexit 0\n"
+        std.sys.write_text("target/f03_025_e050_old.sh", old_body)?
+        std.sys.write_text("target/f03_025_e050_new.sh", new_body)?
+        for p in ["target/f03_025_e050_old.sh", "target/f03_025_e050_new.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        std.sys.write_text("target/f03_025_e050_schema.json", "{\"type\":\"boolean\"}")?
+        std.sys.write_text(
+            "target/f03_025_e050_catalog.json",
+            "{\"subjects\":[{\"id\":\"old\",\"path\":\"target/f03_025_e050_old.sh\"},{\"id\":\"new\",\"path\":\"target/f03_025_e050_new.sh\"}]}",
+        )?
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-025",
+            "--schema", "target/f03_025_e050_schema.json",
+            "--catalog", "target/f03_025_e050_catalog.json",
+            "--cases", "1", "--seed", "42", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(out.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(entries, "status") == .Some(Value.Str("needs_decision"))
+        assert obj_field(entries, "attempts") == .Some(Value.Int(6))
+        let .Some(Value.Object(counts)) = obj_field(entries, "counts") else {
+            assert false
+            return
+        }
+        assert obj_field(counts, "needs_decision") == .Some(Value.Int(1))
+        assert obj_field(counts, "ok") == .Some(Value.Int(0))
+
+        // Budget for exploration alone is rejected before spawning anything.
+        let _ = try { std.sys.Fs.remove(marker)?; true } catch { std.sys.IoError { .. } => false }
+        let too_small = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-025",
+            "--schema", "target/f03_025_e050_schema.json",
+            "--catalog", "target/f03_025_e050_catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--max-invocations", "2", "--format", "json",
+        ])
+        assert too_small.exit_code == EXIT_REJECTED
+        assert too_small.stdout.is_empty()
+        assert too_small.stderr.contains("essential invocations")
+        let marker_exists = try { std.sys.Fs.exists(marker)? } catch { std.sys.IoError { .. } => false }
+        assert !marker_exists
+        let _ = try { std.sys.Fs.remove(marker)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "f03_025_search_explores_once_and_confirms_control_sample_within_budget" {
+    provide { std.os.Libc, std.sys.Host } {
+        for m in ["/tmp/axiom_f03_025_fast_a_count", "/tmp/axiom_f03_025_fast_b_count"] {
+            let _ = try { std.sys.Fs.remove(m)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let body_a = "#!/bin/sh\n/bin/cat >/dev/null\nn=0\nif [ -f /tmp/axiom_f03_025_fast_a_count ]; then\n  n=$$(cat /tmp/axiom_f03_025_fast_a_count)\nfi\nn=$$((n+1))\nprintf '%s\\n' \"$$n\" > /tmp/axiom_f03_025_fast_a_count\nprintf '0\\n'\nexit 0\n"
+        let body_b = "#!/bin/sh\n/bin/cat >/dev/null\nn=0\nif [ -f /tmp/axiom_f03_025_fast_b_count ]; then\n  n=$$(cat /tmp/axiom_f03_025_fast_b_count)\nfi\nn=$$((n+1))\nprintf '%s\\n' \"$$n\" > /tmp/axiom_f03_025_fast_b_count\nprintf '0\\n'\nexit 0\n"
+        std.sys.write_text("target/f03_025_fast_a.sh", body_a)?
+        std.sys.write_text("target/f03_025_fast_b.sh", body_b)?
+        for p in ["target/f03_025_fast_a.sh", "target/f03_025_fast_b.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        std.sys.write_text("target/f03_025_fast_schema.json", "{\"type\":\"integer\",\"minimum\":0,\"maximum\":19}")?
+        std.sys.write_text(
+            "target/f03_025_fast_catalog.json",
+            "{\"subjects\":[{\"id\":\"a\",\"path\":\"target/f03_025_fast_a.sh\"},{\"id\":\"b\",\"path\":\"target/f03_025_fast_b.sh\"}]}",
+        )?
+        // 20 inputs x 2 subjects x 1 exploration = 40 invocations; control sample of
+        // 2 inputs (10% deterministic) x 2 subjects x 3 confirmation = 12; total 52.
+        // The old stable-only pass needed 20*2*3 = 120 invocations, so a budget of 52
+        // now fits and an exploration-only budget of 51 is rejected.
+        let out = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--scope", "tests", "--domain", "f03-025",
+            "--schema", "target/f03_025_fast_schema.json",
+            "--catalog", "target/f03_025_fast_catalog.json",
+            "--cases", "20", "--seed", "42",
+            "--max-invocations", "52", "--format", "text",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stdout.contains("status=observed_ok")
+        assert out.stdout.contains("counts: planned=2 ok=2 needs_decision=0 violation=0 inconclusive=0 skipped=0 attempts=12")
+        assert out.stdout.contains("coverage: tried=2 of 20 possible (exact) remaining=18")
+        assert out.stdout.contains("explored=20")
+        assert out.stdout.contains("exhausted=no")
+        assert out.stdout.contains("incomplete=no")
+        // Each subject ran 20 exploration attempts + 2 control cases * 3 confirmation.
+        assert std.sys.Fs.read_text("/tmp/axiom_f03_025_fast_a_count")? == "26\n"
+        assert std.sys.Fs.read_text("/tmp/axiom_f03_025_fast_b_count")? == "26\n"
+
+        // One invocation below the minimum is rejected before spawning any subject.
+        for m in ["/tmp/axiom_f03_025_fast_a_count", "/tmp/axiom_f03_025_fast_b_count"] {
+            let _ = try { std.sys.Fs.remove(m)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let rejected_out = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--scope", "tests", "--domain", "f03-025",
+            "--schema", "target/f03_025_fast_schema.json",
+            "--catalog", "target/f03_025_fast_catalog.json",
+            "--cases", "20", "--seed", "42",
+            "--max-invocations", "51", "--format", "json",
+        ])
+        assert rejected_out.exit_code == EXIT_REJECTED
+        assert rejected_out.stderr.contains("essential invocations")
+        let still_absent = try { std.sys.Fs.exists("/tmp/axiom_f03_025_fast_a_count")? } catch { std.sys.IoError { .. } => false }
+        assert !still_absent
+        for m in ["/tmp/axiom_f03_025_fast_a_count", "/tmp/axiom_f03_025_fast_b_count"] {
+            let _ = try { std.sys.Fs.remove(m)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+test "f03_025_finite_domain_fast_pass_does_not_claim_coverage_exhausted" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text("target/f03_025_enum_schema.json", "{\"type\":\"integer\",\"minimum\":0,\"maximum\":19}")?
+        std.sys.write_text(
+            "target/f03_025_enum_catalog.json",
+            "{\"subjects\":[{\"id\":\"a\",\"path\":\"/bin/cat\"},{\"id\":\"b\",\"path\":\"/bin/cat\"}]}",
+        )?
+        let out = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--scope", "tests", "--domain", "f03-025",
+            "--schema", "target/f03_025_enum_schema.json",
+            "--catalog", "target/f03_025_enum_catalog.json",
+            "--cases", "100", "--seed", "42", "--format", "text",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stdout.contains("status=observed_ok")
+        assert out.stdout.contains("counts: planned=2 ok=2 needs_decision=0 violation=0 inconclusive=0 skipped=0 attempts=12")
+        assert out.stdout.contains("coverage: tried=2 of 20 possible (exact) remaining=18 · explored=20")
+        assert out.stdout.contains("exhausted=no")
+        assert out.stdout.contains("incomplete=no")
+        assert out.stderr.contains("target adjusted to 20")
+        assert !out.stderr.contains("proven domain exhaustion")
+    }
+}
+
+test "f03_025_rule_covered_input_outside_control_sample_is_confirmed" {
+    provide { std.os.Libc, std.sys.Host } {
+        let schema_raw = "{\"type\":\"integer\",\"minimum\":0,\"maximum\":19}"
+        let catalog_raw = "{\"subjects\":[{\"id\":\"a\",\"path\":\"/bin/cat\"},{\"id\":\"b\",\"path\":\"/bin/cat\"}]}"
+        let schema_value = parse_strict_json(schema_raw)?
+        let spec_clean = parse_domain_spec(schema_raw)?
+        let cat_clean = parse_trusted_catalog(catalog_raw)?
+        let clean_cfg = LiveCampaignConfig {
+            generator: .AxGen2
+            scope: "tests"
+            domain: "f03-025"
+            schema: .Some(schema_value.clone())
+            profile: .StrictIntV1
+        }
+        let clean = run_live_campaign_with_evidence_configured_campaign(
+            spec_clean, cat_clean, ["a", "b"], 20, 42, false,
+            DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
+            clean_cfg,
+        )?
+        // Control sample has 2 cases; pick an input outside that deterministic sample.
+        assert clean.comparison.cases.len() == 2
+        let control_inputs: Set<str> = Set.new()
+        for c in clean.comparison.cases {
+            let _ = control_inputs.insert(canonical_json(c.input))
+        }
+        let chosen: u64 = 0
+        for k in 0..20u64 {
+            let cand = "${k}"
+            if !control_inputs.contains(cand) {
+                chosen = k
+                break
+            }
+        }
+        let chosen_canon = "${chosen}"
+        assert !control_inputs.contains(chosen_canon)
+
+        let expected_val = if chosen == 19u64 { 18u64 } else { chosen + 1u64 }
+        let rs = RuleScope { scope: "tests", domain: "f03-025", policy: PROFILE_VALUE }
+        let rule_a = expectation_rule_new(
+            "e_rule_input_a", rs, parse_strict_json(chosen_canon)?, parse_strict_json("${expected_val}")?,
+        )
+        let rule_b = expectation_rule_new(
+            "e_rule_input_b", rs, parse_strict_json(chosen_canon)?, parse_strict_json("${expected_val}")?,
+        )
+        let schema_value2 = parse_strict_json(schema_raw)?
+        let spec_rule = parse_domain_spec(schema_raw)?
+        let cat_rule = parse_trusted_catalog(catalog_raw)?
+        let rule_cfg = LiveCampaignConfig {
+            generator: .AxGen2
+            scope: "tests"
+            domain: "f03-025"
+            schema: .Some(schema_value2)
+            profile: .StrictIntV1
+            active_rules: [rule_a]
+        }
+        let live = run_live_campaign_with_evidence_configured_campaign(
+            spec_rule, cat_rule, ["a", "b"], 20, 42, false,
+            DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
+            rule_cfg,
+        )?
+        let judged = apply_expectation_table(live.comparison, .Some(ExpectationTable { rules: [rule_b] }))
+        assert judged.counts.violation == 1
+        let found_rule_case = false
+        for c in judged.cases {
+            if canonical_json(c.input) == chosen_canon {
+                found_rule_case = true
+                assert c.category == .Violation
+            }
+        }
+        assert found_rule_case
+    }
+}
+
+test "f03_025_unreproduced_metadata_is_fail_closed_and_never_satisfies_rules" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rec = "{\"format\":\"recording/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subjects\":[\"a\",\"b\"],\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"series\":[{\"subject\":\"a\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]},{\"subject\":\"b\",\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}},{\"kind\":\"value\",\"value\":{\"stock\":7}}]}]}]}"
+
+        // A stored/trusted active rule that would otherwise accept the equal series
+        // cannot turn an unreproduced exploration finding into a green verdict.
+        let rs = RuleScope { scope: "inventario", domain: "orders-1", policy: PROFILE_VALUE }
+        let inp = parse_strict_json("{\"initial\":10}")?
+        let expected = parse_strict_json("{\"stock\":7}")?
+        let rule = expectation_rule_new("e_unrepro_rule", rs, inp, expected)
+        let with_unrepro = try {
+            replay_from_raw_with_meta("run_unrepro_rule", rec, RecordingMeta {
+                store_env: .Production
+                active_rules: [rule]
+                unreproduced_cases: ["c1"]
+            })?
+        } catch {
+            RecordingError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert with_unrepro.comparison.exit_code == EXIT_INCONCLUSIVE
+        assert with_unrepro.comparison.counts.inconclusive == 1
+        assert with_unrepro.comparison.counts.ok == 0
+        assert with_unrepro.case_summaries[0].category == .Inconclusive
+
+        // Control: the same series and rule without unreproduced metadata is green.
+        let rule2 = expectation_rule_new("e_unrepro_rule", rs, inp, expected)
+        let without_unrepro = try {
+            replay_from_raw_with_meta("run_repro_rule", rec, RecordingMeta {
+                store_env: .Production
+                active_rules: [rule2]
+            })?
+        } catch {
+            RecordingError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert without_unrepro.comparison.exit_code == EXIT_OK
+        assert without_unrepro.comparison.counts.ok == 1
+
+        // Unknown unreproduced case ids fail closed on replay.
+        let unknown_rejected = try {
+            let _ = replay_from_raw_with_meta("run_unknown_unrepro", rec, RecordingMeta {
+                store_env: .Production
+                active_rules: []
+                unreproduced_cases: ["missing_case"]
+            })?
+            false
+        } catch {
+            RecordingError { message } => message.contains("unknown case")
+        }
+        assert unknown_rejected
+
+        // Imported evidence with unreproduced metadata stays inconclusive and the
+        // metadata is preserved when compare --recorded persists it into a store.
+        std.sys.write_text("target/f03_025_unrepro.json", rec)?
+        let meta_raw = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            unreproduced_cases: ["c1"]
+        })
+        std.sys.write_text("target/f03_025_unrepro.meta.json", meta_raw)?
+        let imported = dispatch_cli([
+            "compare", "--recorded", "target/f03_025_unrepro.json", "--format", "json",
+        ])
+        assert imported.exit_code == EXIT_INCONCLUSIVE
+        assert imported.stdout.contains("\"status\":\"inconclusive\"")
+        assert imported.stdout.contains("\"inconclusive\":1")
+        assert imported.stdout.contains("\"ok\":0")
+
+        let store = "target/test_f03_025_unrepro_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let stored = dispatch_cli([
+            "compare", "--recorded", "target/f03_025_unrepro.json",
+            "--store", store.clone(), "--format", "json",
+        ])
+        assert stored.exit_code == EXIT_INCONCLUSIVE
+        let parsed = parse_strict_json(stored.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = match obj_field(entries, "run_id") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        assert run_id.starts_with("run_")
+        let replayed = dispatch_cli([
+            "replay", "--store", store.clone(), "--run", run_id, "--format", "json",
+        ])
+        assert replayed.exit_code == EXIT_INCONCLUSIVE
+        assert replayed.stdout.contains("\"status\":\"inconclusive\"")
+        assert replayed.stdout.contains("\"ok\":0")
+        let _ = try std.sys.Fs.remove_tree(store)
+
+        // Unknown ids in imported sibling metadata are rejected, never ignored.
+        std.sys.write_text(
+            "target/f03_025_unrepro.meta.json",
+            serialize_recording_meta(RecordingMeta {
+                store_env: .Production
+                active_rules: []
+                unreproduced_cases: ["missing_case"]
+            }),
+        )?
+        let bad_import = dispatch_cli([
+            "compare", "--recorded", "target/f03_025_unrepro.json", "--format", "json",
+        ])
+        assert bad_import.exit_code == EXIT_REJECTED
+        assert bad_import.stderr.contains("unreproduced")
+        let bad_resolve = dispatch_cli([
+            "resolve", "--recorded", "target/f03_025_unrepro.json",
+        ])
+        assert bad_resolve.exit_code == EXIT_REJECTED
+        assert bad_resolve.stderr.contains("unreproduced")
+        let bad_explain = dispatch_cli([
+            "explain", "--recorded", "target/f03_025_unrepro.json", "--case", "c1",
+        ])
+        assert bad_explain.exit_code == EXIT_REJECTED
+        assert bad_explain.stderr.contains("unreproduced")
+    }
+}

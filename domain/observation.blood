@@ -104,11 +104,81 @@ pub struct CampaignEvidence {
     pub binaries: Vec<SubjectFingerprint> = []
     pub requested: u64 = 0
     pub target: u64 = 0
+    // Number of confirmed cases (recording/1 entries for compare campaigns).
     pub tried: u64 = 0
     pub possible: u64 = 0
     pub possible_exact: bool = false
     pub exhausted: bool = false
     pub incomplete: bool = false
+    // Ficha 025 / ADR-038: search and verdict are separate stages. `tried` keeps
+    // counting confirmed verdict cases; `explored` counts inputs run once in the
+    // exploration pass (one attempt per subject). Legacy metadata without this field
+    // is treated as explored = tried.
+    pub explored: Option<u64> = .None
+    pub search_attempts: Option<u64> = .None
+}
+
+// Ficha 025: the stable confirmation profile (ADR-013) is the only source of verdicts.
+// An exploration candidate that does not reproduce under confirmation must stay
+// Inconclusive even though its confirmation attempts are equal.
+pub fn force_outcome_inconclusive(c: CaseOutcome) -> CaseOutcome {
+    if c.category == .Inconclusive {
+        return c.clone()
+    }
+    let unstable: Vec<str> = c.unstable_subjects.clone()
+    for p in c.partitions {
+        for s in p.subjects {
+            let seen = for u in unstable {
+                if u == s { break true }
+            } else { false }
+            if !seen {
+                unstable.push(s.clone())
+            }
+        }
+    }
+    CaseOutcome {
+        case_id: c.case_id.clone()
+        input: c.input.clone()
+        category: CaseCategory.Inconclusive
+        partitions: c.partitions.clone()
+        unstable_subjects: move unstable
+        error_subjects: c.error_subjects.clone()
+        attempts_count: c.attempts_count
+    }
+}
+
+pub fn unreproduced_ids_present(cases: [CaseOutcome], ids: [str]) -> bool {
+    for id in ids {
+        let found = for c in cases {
+            if c.case_id == id { break true }
+        } else { false }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+pub fn force_cases_inconclusive(comp: ComparisonResult, ids: [str]) -> ComparisonResult {
+    if ids.len() == 0 {
+        return comp.clone()
+    }
+    let outcomes: Vec<CaseOutcome> = []
+    for c in comp.cases {
+        let listed = for id in ids {
+            if id == c.case_id { break true }
+        } else { false }
+        if listed {
+            outcomes.push(force_outcome_inconclusive(c))
+        } else {
+            outcomes.push(c.clone())
+        }
+    }
+    let skipped = comp.counts.skipped
+    let coverage = comp.coverage.clone()
+    let res = finalize_comparison(comp.scope, comp.domain, comp.policy, move outcomes, skipped)
+    res.coverage = coverage
+    res
 }
 
 // Optional intent-judgment metadata stored alongside a private recording so `replay`
@@ -119,6 +189,10 @@ pub struct RecordingMeta {
     pub active_rules: Vec<ExpectationRule>
     pub skipped: u64 = 0
     pub campaign: Option<CampaignEvidence> = .None
+    // Ficha 025 (E049): case ids explored as candidate differences that did not
+    // reproduce under the three-attempt confirmation profile. Replay keeps them
+    // Inconclusive instead of upgrading equal confirmation attempts to ObservedOk.
+    pub unreproduced_cases: Vec<str> = []
 }
 
 @derive(Eq)

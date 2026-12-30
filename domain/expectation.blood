@@ -83,6 +83,18 @@ priv fn lookup_expectation(
     .None
 }
 
+// Ficha 025: an active rule covering a generated input makes that input require
+// confirmation; exploration alone can never satisfy or bypass the rule.
+pub fn rules_cover_input(rules: [ExpectationRule], rs: RuleScope, input: Value) -> bool {
+    let target = compute_case_identity(rs, input)
+    for r in rules {
+        if case_identity_matches(r.identity, target) {
+            return true
+        }
+    }
+    false
+}
+
 // M10 (A01): single expectation engine shared by compare, replay and verify.
 // A rule is looked up by the identity of the ORIGINAL case input; the verdicts and the
 // final category of the case derive exclusively from the observations of that same input.
@@ -337,6 +349,14 @@ priv fn campaign_to_value(c: CampaignEvidence) -> Value {
     entries.push(ObjectEntry { key: "possible_exact", value: Value.Bool(c.possible_exact) })
     entries.push(ObjectEntry { key: "exhausted", value: Value.Bool(c.exhausted) })
     entries.push(ObjectEntry { key: "incomplete", value: Value.Bool(c.incomplete) })
+    match c.explored {
+        .Some(e) => entries.push(ObjectEntry { key: "explored", value: Value.Int(e.to_i64()) })
+        .None => {}
+    }
+    match c.search_attempts {
+        .Some(s) => entries.push(ObjectEntry { key: "search_attempts", value: Value.Int(s.to_i64()) })
+        .None => {}
+    }
     Value.Object(move entries)
 }
 
@@ -353,6 +373,10 @@ pub fn serialize_recording_meta(meta: RecordingMeta) -> str {
     match meta.campaign {
         .Some(c) => entries.push(ObjectEntry { key: "campaign", value: campaign_to_value(c) })
         .None => {}
+    }
+    if !meta.unreproduced_cases.is_empty() {
+        let unrepro_vals: Vec<Value> = [Value.Str(id.clone()) for id in meta.unreproduced_cases]
+        entries.push(ObjectEntry { key: "unreproduced_cases", value: Value.Array(move unrepro_vals) })
     }
     canonical_json(Value.Object(move entries))
 }
@@ -408,6 +432,8 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
             && e.key != "possible_exact"
             && e.key != "exhausted"
             && e.key != "incomplete"
+            && e.key != "explored"
+            && e.key != "search_attempts"
         {
             return .None
         }
@@ -547,6 +573,46 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
         .Some(.Bool(b)) => b
         _ => return .None
     }
+    let explored_opt: Option<u64> = match obj_field(entries, "explored") {
+        .None => .None
+        .Some(.Int(n)) => {
+            if n < 0 {
+                return .None
+            }
+            .Some(n.to_u64())
+        }
+        _ => return .None
+    }
+    let search_attempts: Option<u64> = match obj_field(entries, "search_attempts") {
+        .None => .None
+        .Some(.Int(n)) => {
+            if n < 0 {
+                return .None
+            }
+            let u = n.to_u64()
+            if u > MAX_CONFIGURABLE_INVOCATIONS {
+                return .None
+            }
+            .Some(u)
+        }
+        _ => return .None
+    }
+    let explored: u64 = match explored_opt {
+        .Some(e) => e,
+        .None => tried
+    }
+    if explored < tried || explored > target {
+        return .None
+    }
+    match search_attempts {
+        .Some(sa) => {
+            // One exploration attempt per subject per explored input (Ficha 025/ADR-038).
+            if sa < explored * binaries.len() {
+                return .None
+            }
+        }
+        .None => {}
+    }
     if requested == 0 || requested > MAX_REPORT_COUNT || target == 0 || target > requested || target > MAX_REPORT_COUNT || tried > target {
         return .None
     }
@@ -554,7 +620,7 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
         return .None
     }
     if possible_exact {
-        if possible >= DOMAIN_CARDINALITY_CAP || tried > possible || target > possible {
+        if possible >= DOMAIN_CARDINALITY_CAP || tried > possible || explored > possible || target > possible {
             return .None
         }
     } else {
@@ -562,7 +628,7 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
             return .None
         }
     }
-    if incomplete != (tried < target) {
+    if incomplete != (explored < target) {
         return .None
     }
     if exhausted && (!possible_exact || tried != possible || incomplete) {
@@ -612,6 +678,8 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
         possible_exact: possible_exact
         exhausted: exhausted
         incomplete: incomplete
+        explored: explored_opt
+        search_attempts: search_attempts
     })
 }
 
@@ -637,7 +705,14 @@ pub fn campaign_matches_recording(
     if c.tried != rec.cases.len() {
         return false
     }
-    if tried_with_skipped_overflows(c.tried, skipped) || c.tried + skipped != c.target {
+    let explored: u64 = match c.explored {
+        .Some(e) => e,
+        .None => c.tried
+    }
+    if explored < c.tried || explored > c.target {
+        return false
+    }
+    if tried_with_skipped_overflows(explored, skipped) || explored + skipped != c.target {
         return false
     }
     let seen_inputs: Set<str> = Set.new()
@@ -689,7 +764,7 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
         .Object(entries) => {
             // B03/R3: the metadata format is closed: reject unknown keys and invalid identifiers.
             for e in entries {
-                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" && e.key != "skipped" && e.key != "campaign" {
+                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" && e.key != "skipped" && e.key != "campaign" && e.key != "unreproduced_cases" {
                     return .None
                 }
             }
@@ -790,14 +865,41 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
                     _ => return .None
                 }
             }
+            let unreproduced_cases: Vec<str> = match obj_field(entries, "unreproduced_cases") {
+                .None => []
+                .Some(.Array(items)) => {
+                    if items.len() > 100000 {
+                        return .None
+                    }
+                    let out: Vec<str> = []
+                    let seen_unrepro: Set<str> = Set.new()
+                    for item in items {
+                        match item {
+                            .Str(id) => {
+                                if !is_valid_id(id) || !seen_unrepro.insert(id.clone()) {
+                                    return .None
+                                }
+                                out.push(id.clone())
+                            }
+                            _ => return .None
+                        }
+                    }
+                    move out
+                }
+                .Some(_) => return .None
+            }
             let campaign: Option<CampaignEvidence> = match obj_field(entries, "campaign") {
                 .None => .None
                 .Some(cv) => {
                     let .Some(c) = parse_campaign_value(cv) else {
                         return .None
                     }
-                    // Generated live campaigns account every target case as executed or skipped.
-                    if c.generator.is_some() && c.tried + skipped != c.target {
+                    // Generated live campaigns account every target case as explored or skipped.
+                    let exp: u64 = match c.explored {
+                        .Some(e) => e,
+                        .None => c.tried
+                    }
+                    if c.generator.is_some() && (tried_with_skipped_overflows(exp, skipped) || exp + skipped != c.target) {
                         return .None
                     }
                     .Some(move c)
@@ -808,6 +910,7 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
                 active_rules: move rules
                 skipped: skipped
                 campaign: move campaign
+                unreproduced_cases: move unreproduced_cases
             })
         }
         _ => .None

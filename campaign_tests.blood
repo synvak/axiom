@@ -384,11 +384,13 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
             "target/r4_wide_schema.json",
             "{\"type\":\"integer\",\"minimum\":0,\"maximum\":100000}",
         )?
+        // Ficha 025: 4000 inputs need 4000*2 exploration + 400*6 control confirmation
+        // = 10400 essential invocations, above the default 10000 budget.
         let default_cap = dispatch_cli([
             "compare", "--old", "old_inv", "--new", "new_inv", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/r4_wide_schema.json",
             "--catalog", "target/r4_big_catalog.json",
-            "--cases", "2000", "--format", "json",
+            "--cases", "4000", "--format", "json",
         ])
         assert default_cap.exit_code == EXIT_REJECTED
         assert default_cap.stderr.contains("--max-invocations")
@@ -529,8 +531,12 @@ test "r11_m04_campaign_exhausts_finite_domains_dedups_and_reports_incomplete" {
 
 test "r12_rev2_b01_evidence_quota_overflow_preserves_retained_prefix" {
     provide { std.os.Libc, std.sys.Host } {
+        // Eight subjects x three confirmation attempts + one stored input means each
+        // confirmed case retains 25 copies of the input value. An array of 32 strings
+        // of 5300 ASCII bytes stays under the conservative schema byte bound while
+        // pushing four sampled cases past the 16 MiB recording/evidence cap.
         let item: str = "q"
-        for _ in 0..2000 {
+        for _ in 0..5299 {
             item.push("q")
         }
         let variants: str = ""
@@ -543,19 +549,36 @@ test "r12_rev2_b01_evidence_quota_overflow_preserves_retained_prefix" {
         let schema = "{\"type\":\"array\",\"minItems\":32,\"maxItems\":32,\"items\":{\"type\":\"string\",\"enum\":[${variants}]}}"
         std.sys.write_text("target/r12_quota_schema.json", schema)?
         let spec = parse_domain_spec(std.sys.Fs.read_text("target/r12_quota_schema.json")?)?
-        let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}")?
+        let subs: str = ""
+        let ids: Vec<str> = []
+        for k in 0..8 {
+            if k > 0 {
+                subs = "${subs},"
+            }
+            let sid = "c${k}"
+            subs = "${subs}{\"id\":\"${sid}\",\"path\":\"/bin/cat\"}"
+            ids.push(sid)
+        }
+        let cat = parse_trusted_catalog("{\"subjects\":[${subs}]}")?
         let far_deadline = std.perf.now_ns() + 120000u64 * 1000000u64
         let live = run_live_campaign_with_evidence_full(
-            spec, cat, ["c1", "c2"], 40, 42, true, far_deadline,
+            spec, cat, ids, 4, 42, true, far_deadline,
             DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_RETAINED_BYTES,
         )?
-        assert live.generation_target == 40u64
-        assert live.comparison.counts.planned == 40u64
+        assert live.generation_target == 4u64
+        assert live.comparison.counts.planned == 4u64
         assert live.comparison.cases.len() > 0
-        assert live.comparison.cases.len() < 40
-        assert live.comparison.counts.skipped == 40u64 - live.comparison.cases.len()
+        assert live.comparison.cases.len() < 4
+        assert live.comparison.counts.skipped == 4u64 - live.comparison.cases.len()
         assert live.comparison.counts.skipped > 0
         assert live.comparison.exit_code == EXIT_INCONCLUSIVE
+        let .Some(cov) = live.comparison.coverage else {
+            assert false
+            return ()
+        }
+        assert cov.tried == live.comparison.cases.len()
+        assert cov.explored is .Some(_)
+        assert cov.incomplete
         // Prior retained cases survive in recording/1; overflowing case is not included.
         let .Some(rec_json) = live.recording_json else {
             assert false
