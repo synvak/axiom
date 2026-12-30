@@ -958,8 +958,8 @@ test "f03_028_change_word_structured_stdin_detects_and_fair_word_budget" {
         std.sys.Fs.make_dir_all("${root}/corpus/tests")?
         change_test_write("${root}/corpus/tests/seed.json", "{\"args\":\"\",\"stdin\":\"{\\\"sha\\\":1}\"}\n")?
         change_test_write("${root}/schema.json", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"args\":{\"type\":\"string\",\"enum\":[\"\"]},\"stdin\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":32}},\"required\":[\"args\",\"stdin\"]}")?
-        change_test_write("${root}/old.sh", "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *debugger*) printf '{\"v\":\"old\"}\\n' ;;\n  *) printf '{\"v\":\"same\"}\\n' ;;\nesac\n")?
-        change_test_write("${root}/new.sh", "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *debugger*) printf '{\"v\":\"new\"}\\n' ;;\n  *) printf '{\"v\":\"same\"}\\n' ;;\nesac\n")?
+        change_test_write("${root}/old.sh", "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *'\\\"debugger\\\":'*) printf '{\"v\":\"old\"}\\n' ;;\n  *) printf '{\"v\":\"same\"}\\n' ;;\nesac\n")?
+        change_test_write("${root}/new.sh", "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *'\\\"debugger\\\":'*) printf '{\"v\":\"new\"}\\n' ;;\n  *) printf '{\"v\":\"same\"}\\n' ;;\nesac\n")?
         for p in ["${root}/old.sh", "${root}/new.sh"] {
             let ch = std.sys.command("chmod")
             std.sys.arg(mut ch, "+x")
