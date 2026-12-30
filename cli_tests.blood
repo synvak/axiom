@@ -1363,3 +1363,46 @@ test "r14_rev3_m01_store_path_trailing_slash_and_dot_do_not_bypass_dir_validatio
         let _ = try std.sys.Fs.remove_tree(src)
     }
 }
+
+test "r25_audit_cli_does_not_announce_proven_exhaustion_when_incomplete" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text(
+            "target/r25_two_bools_schema.json",
+            "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\"]}",
+        )?
+        std.sys.write_text(
+            "target/r25_cat_catalog.json",
+            "{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}",
+        )?
+        let out = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/r25_two_bools_schema.json",
+            "--catalog", "target/r25_cat_catalog.json",
+            "--cases", "10", "--seed", "42", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_INCONCLUSIVE
+        assert out.stderr.contains("campaign incomplete")
+        assert !out.stderr.contains("proven domain exhaustion")
+        let parsed = parse_strict_json(out.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(entries, "status") == .Some(Value.Str("inconclusive"))
+        let .Some(Value.Object(counts)) = obj_field(entries, "counts") else {
+            assert false
+            return
+        }
+        assert obj_field(counts, "planned") == .Some(Value.Int(4))
+        assert obj_field(counts, "skipped") == .Some(Value.Int(1))
+
+        let out3 = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/r25_two_bools_schema.json",
+            "--catalog", "target/r25_cat_catalog.json",
+            "--cases", "3", "--seed", "42", "--format", "json",
+        ])
+        assert out3.exit_code == EXIT_OK
+        assert !out3.stderr.contains("proven domain exhaustion")
+    }
+}
