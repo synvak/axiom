@@ -18,8 +18,8 @@
     "breaking_per_repo": 20,
     "neutral_per_repo": 5,
     "max_per_file": 4,
-    "max_candidates_tested": 5000,
-    "workers": 8,
+    "max_candidates_tested": 7000,
+    "workers": 12,
     "test_timeout_s": 30
   },
   "oracle": {
