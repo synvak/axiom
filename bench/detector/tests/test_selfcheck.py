@@ -306,6 +306,28 @@ class E044ComparisonKeyTest(unittest.TestCase):
             )
         self.assertEqual(report["metrics"]["naive_script"]["no_verdict"], 1)
 
+    def test_duplicate_result_rows_are_rejected(self) -> None:
+        manifest = self._manifest()
+        change = manifest["changes"][0]
+        expected = comparison_key(change, manifest["repos"]["gron"], manifest["budget"])
+        row = {
+            "method": "axiom_current",
+            "change_id": "gron-01",
+            "comparison_key": expected,
+            "detected": True,
+            "status": "needs_decision",
+            "seconds": 1.0,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError):
+                build_report(
+                    manifest,
+                    {"format": "axiom-detector-bench-results/1", "methods": ["axiom_current"], "results": [row, dict(row)]},
+                    self._truth(),
+                    Path(td),
+                    {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+                )
+
 
 class BenchContractTest(unittest.TestCase):
     def test_detected_from_status_keeps_no_verdict_none(self) -> None:
