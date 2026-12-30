@@ -647,7 +647,10 @@ test "f03_027_review_a01_recorded_case_index_must_be_explored" {
 }
 
 test "f03_027_review_m01_object_exact_cap_is_not_truncated" {
-    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"a0\",\"a1\",\"a2\",\"a3\",\"a4\",\"a5\",\"a6\",\"a7\"]},\"b\":{\"type\":\"string\",\"enum\":[\"b0\",\"b1\",\"b2\",\"b3\",\"b4\",\"b5\",\"b6\",\"b7\"]}},\"required\":[\"a\",\"b\"]}"
+    // Six required booleans give an exact 2^6 = 64-value domain and 64 distinct
+    // boundary combinations, preserving the exact-cap assertion without relying
+    // on object enums (which now contribute only first/last values).
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"},\"c\":{\"type\":\"boolean\"},\"d\":{\"type\":\"boolean\"},\"e\":{\"type\":\"boolean\"},\"f\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\"]}"
     let spec = parse_domain_spec(schema)?
     assert domain_cardinality_saturated(spec) == 64u64
     let plan = boundary_plan(spec)
@@ -714,30 +717,55 @@ test "f03_027_review_m03_free_text_default_cases_100_is_complete" {
 }
 
 test "f03_027_review_b01_object_sweeps_each_property_before_cap" {
-    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"a0\",\"a1\",\"a2\",\"a3\",\"a4\",\"a5\",\"a6\",\"a7\"]},\"b\":{\"type\":\"string\",\"enum\":[\"b0\",\"b1\",\"b2\",\"b3\",\"b4\",\"b5\",\"b6\",\"b7\"]},\"c\":{\"type\":\"string\",\"enum\":[\"c0\",\"c1\",\"c2\",\"c3\",\"c4\",\"c5\",\"c6\",\"c7\"]},\"d\":{\"type\":\"string\",\"enum\":[\"d0\",\"d1\",\"d2\",\"d3\",\"d4\",\"d5\",\"d6\",\"d7\"]}},\"required\":[\"a\",\"b\",\"c\",\"d\"]}"
+    // Four bounded free-text properties each contribute 8 distinct boundary values
+    // (empty, minimum/maximum lengths, length neighbours, weird/quoted/Unicode and
+    // maximum weird text). The product overflows the 64-candidate cap, so the
+    // univariate sweep must still visit every boundary of every property.
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":9},\"b\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":9},\"c\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":9},\"d\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":9}},\"required\":[\"a\",\"b\",\"c\",\"d\"]}"
     let spec = parse_domain_spec(schema)?
     let plan = boundary_plan(spec)
     assert plan.candidates.len() == MAX_BOUNDARY_CANDIDATES
     assert plan.truncated
     let seen_a: Set<str> = Set.new()
+    let seen_b: Set<str> = Set.new()
+    let seen_c: Set<str> = Set.new()
+    let seen_d: Set<str> = Set.new()
     for c in plan.candidates {
         assert validate_against_domain(spec, c.value)
         match c.value {
             .Object(entries) => {
                 for e in entries {
-                    if e.key == "a" {
-                        match e.value {
-                            .Str(s) => { let _ = seen_a.insert(s.clone()) }
-                            _ => assert false
+                    match e.value {
+                        .Str(s) => {
+                            if e.key == "a" { let _ = seen_a.insert(s.clone()) }
+                            if e.key == "b" { let _ = seen_b.insert(s.clone()) }
+                            if e.key == "c" { let _ = seen_c.insert(s.clone()) }
+                            if e.key == "d" { let _ = seen_d.insert(s.clone()) }
                         }
+                        _ => assert false
                     }
                 }
             }
             _ => assert false
         }
     }
-    for i in 0..8 {
-        assert seen_a.contains("a${i}")
+    let saw_a_weird = false
+    let saw_a_unicode = false
+    for s in seen_a.items_view() {
+        if s.contains("\n") && s.contains("\\") { saw_a_weird = true }
+        if s.contains("😀") { saw_a_unicode = true }
+    }
+    assert saw_a_weird
+    assert saw_a_unicode
+    for seen in [seen_a, seen_b, seen_c, seen_d] {
+        // 8 boundaries (empty, min+1, max-1, max, weird, quotes, Unicode, weird-max)
+        // plus the structural maximum exemplar "zzzzzzzzz" from gen_node bias 1.
+        assert seen.len() == 9u64
+        assert seen.contains("")
+        assert seen.contains("a")
+        assert seen.contains("aaaaaaaa")
+        assert seen.contains("aaaaaaaaa")
+        assert seen.contains("zzzzzzzzz")
     }
 }
 
@@ -867,5 +895,245 @@ test "f03_027_review_b03_legacy_generators_reproducible_without_boundaries" {
             assert obj_field(campaign, "boundaries") is .None
         }
         let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+// Ficha 027 · correction round: object-scoped enum boundaries only keep first/last.
+// Root enums (outside any object) keep enumerating every value; object enums must
+// propagate the scope through nested oneOf/anyOf alternatives and array items.
+
+test "f03_027_r3_object_two_large_enums_plan_small_random_and_deterministic" {
+    let args_vals = ""
+    for i in 0..26 {
+        if i > 0 {
+            args_vals = "${args_vals},"
+        }
+        args_vals = "${args_vals}\"arg${i}\""
+    }
+    let stdin_vals = ""
+    for i in 0..39 {
+        if i > 0 {
+            stdin_vals = "${stdin_vals},"
+        }
+        stdin_vals = "${stdin_vals}\"in${i}\""
+    }
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"args\":{\"type\":\"string\",\"enum\":[${args_vals}]},\"stdin\":{\"type\":\"string\",\"enum\":[${stdin_vals}]}},\"required\":[\"args\",\"stdin\"]}"
+    let spec = parse_domain_spec(schema)?
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == 4u64
+    assert !plan.truncated
+    let seen: Set<str> = Set.new()
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        assert seen.insert(canonical_json(c.value))
+        match c.value {
+            .Object(entries) => {
+                for e in entries {
+                    match e.value {
+                        .Str(s) => {
+                            if e.key == "args" {
+                                assert s == "arg0" || s == "arg25"
+                            } else if e.key == "stdin" {
+                                assert s == "in0" || s == "in38"
+                            } else {
+                                assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+            }
+            _ => assert false
+        }
+    }
+    assert seen.len() == 4u64
+    assert seen.contains("{\"args\":\"arg0\",\"stdin\":\"in0\"}")
+    assert seen.contains("{\"args\":\"arg25\",\"stdin\":\"in38\"}")
+    assert seen.contains("{\"args\":\"arg25\",\"stdin\":\"in0\"}")
+    assert seen.contains("{\"args\":\"arg0\",\"stdin\":\"in38\"}")
+
+    // Deterministic plan: same schema yields identical ordered candidates.
+    let plan2 = boundary_plan(spec)
+    assert plan2.candidates.len() == plan.candidates.len()
+    for i in 0..4 {
+        assert canonical_json(plan.candidates[i].value) == canonical_json(plan2.candidates[i].value)
+    }
+
+    // The boundary plan consumes only 4 slots, so base exploration keeps the rest
+    // of its budget for seeded random cases.
+    let cov = boundary_coverage_for(spec, 20u64)
+    assert cov.planned == 4u64
+    assert cov.tested == 4u64
+    assert cov.omitted == 0u64
+    assert !cov.truncated
+
+    let boundary_seen: Set<str> = Set.new()
+    for c in plan.candidates {
+        let _ = boundary_seen.insert(canonical_json(c.value))
+    }
+    let random_seen: Set<str> = Set.new()
+    let saw_interior = false
+    for i in 0..8 {
+        let idx = 4u64 + i
+        let v = generate_case_value_with(spec, 42u64, .AxGen3, idx)
+        let again = generate_case_value_with(spec, 42u64, .AxGen3, idx)
+        assert validate_against_domain(spec, v)
+        let canon = canonical_json(v)
+        assert canon == canonical_json(again)
+        assert !boundary_seen.contains(canon)
+        assert random_seen.insert(canon)
+        match v {
+            .Object(entries) => {
+                for e in entries {
+                    match e.value {
+                        .Str(s) => {
+                            if e.key == "args" {
+                                if s != "arg0" && s != "arg25" {
+                                    saw_interior = true
+                                }
+                            } else if e.key == "stdin" {
+                                if s != "in0" && s != "in38" {
+                                    saw_interior = true
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert random_seen.len() == 8u64
+    assert saw_interior
+}
+
+test "f03_027_r3_object_anyof_enum_uses_first_last" {
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"p\":{\"anyOf\":[{\"type\":\"string\",\"enum\":[\"a0\",\"a1\",\"a2\",\"a3\",\"a4\"]},{\"type\":\"null\"}]}},\"required\":[\"p\"]}"
+    let spec = parse_domain_spec(schema)?
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == 3u64
+    assert !plan.truncated
+    let seen: Set<str> = Set.new()
+    let canon_seen: Set<str> = Set.new()
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        let _ = canon_seen.insert(canonical_json(c.value))
+        match c.value {
+            .Object(entries) => {
+                assert entries.len() == 1u64
+                assert entries[0].key == "p"
+                match entries[0].value {
+                    .Str(s) => {
+                        assert s == "a0" || s == "a4"
+                        let _ = seen.insert(s.clone())
+                    }
+                    .Null => {}
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+    }
+    assert seen.contains("a0")
+    assert seen.contains("a4")
+    assert canon_seen.contains("{\"p\":null}")
+}
+
+test "f03_027_r3_object_nested_oneof_anyof_enum_uses_first_last" {
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"p\":{\"oneOf\":[{\"anyOf\":[{\"type\":\"string\",\"enum\":[\"n0\",\"n1\",\"n2\",\"n3\"]},{\"type\":\"null\"}]},{\"type\":\"integer\",\"minimum\":0,\"maximum\":1}]}},\"required\":[\"p\"]}"
+    let spec = parse_domain_spec(schema)?
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == 5u64
+    assert !plan.truncated
+    let seen_strings: Set<str> = Set.new()
+    let saw_null = false
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        match c.value {
+            .Object(entries) => {
+                assert entries.len() == 1u64
+                assert entries[0].key == "p"
+                match entries[0].value {
+                    .Str(s) => {
+                        assert s == "n0" || s == "n3"
+                        let _ = seen_strings.insert(s.clone())
+                    }
+                    .Null => { saw_null = true }
+                    .Int(n) => { assert n == 0 || n == 1 }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+    }
+    assert seen_strings.contains("n0")
+    assert seen_strings.contains("n3")
+    assert saw_null
+}
+
+test "f03_027_r3_object_single_value_enum_once_deduplicated" {
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"p\":{\"type\":\"string\",\"enum\":[\"only\"]}},\"required\":[\"p\"]}"
+    let spec = parse_domain_spec(schema)?
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == 1u64
+    assert !plan.truncated
+    assert canonical_json(plan.candidates[0].value) == "{\"p\":\"only\"}"
+    let cov = boundary_coverage_for(spec, 1u64)
+    assert cov.planned == 1u64
+    assert cov.tested == 1u64
+    assert cov.omitted == 0u64
+}
+
+test "f03_027_r3_object_array_enum_uses_first_last" {
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"p\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":2,\"items\":{\"type\":\"string\",\"enum\":[\"a0\",\"a1\",\"a2\",\"a3\"]}}},\"required\":[\"p\"]}"
+    let spec = parse_domain_spec(schema)?
+    let plan = boundary_plan(spec)
+    assert !plan.truncated
+    let seen: Set<str> = Set.new()
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        match c.value {
+            .Object(entries) => {
+                for e in entries {
+                    match e.value {
+                        .Array(elems) => {
+                            for elem in elems {
+                                match elem {
+                                    .Str(s) => {
+                                        assert s == "a0" || s == "a3"
+                                        let _ = seen.insert(s.clone())
+                                    }
+                                    _ => assert false
+                                }
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+            }
+            _ => assert false
+        }
+    }
+    assert seen.contains("a0")
+    assert seen.contains("a3")
+}
+
+test "f03_027_r3_root_enum_keeps_all_values" {
+    let schema = "{\"type\":\"string\",\"enum\":[\"r0\",\"r1\",\"r2\",\"r3\"]}"
+    let spec = parse_domain_spec(schema)?
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == 4u64
+    assert !plan.truncated
+    let seen: Set<str> = Set.new()
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        match c.value {
+            .Str(s) => { let _ = seen.insert(s.clone()) }
+            _ => assert false
+        }
+    }
+    for i in 0..4 {
+        assert seen.contains("r${i}")
     }
 }
