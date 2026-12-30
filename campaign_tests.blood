@@ -9,7 +9,7 @@ test "e019_two_subjects_failing_identically_returns_exit_3_inconclusive" {
         let out = dispatch_cli([
             "compare",
             "--old", "bad_a",
-            "--new", "bad_b",
+            "--new", "bad_b", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "tests/fixtures/input.json",
             "--catalog", "target/e019_catalog.json",
             "--cases", "2",
@@ -38,7 +38,7 @@ test "e020_live_inventory_campaign_finds_7_vs_4_and_witness" {
         let out = dispatch_cli([
             "compare",
             "--old", "old_inv",
-            "--new", "new_inv",
+            "--new", "new_inv", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "tests/fixtures/input.json",
             "--catalog", "target/e020_catalog.json",
             "--cases", "2",
@@ -70,7 +70,7 @@ test "e020_live_inventory_campaign_finds_7_vs_4_and_witness" {
         let eq = dispatch_cli([
             "compare",
             "--old", "new_inv",
-            "--new", "same_inv",
+            "--new", "same_inv", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "tests/fixtures/input.json",
             "--catalog", "target/e020_catalog.json",
             "--cases", "2",
@@ -93,7 +93,7 @@ test "regression_live_compare_with_store_persists_real_evidence_replayable_witho
         let out = dispatch_cli([
             "compare",
             "--old", "old_inv",
-            "--new", "new_inv",
+            "--new", "new_inv", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "tests/fixtures/input.json",
             "--catalog", "target/e020_store_catalog.json",
             "--cases", "2",
@@ -138,7 +138,7 @@ test "a02_a03_a04_reduction_witness_is_secondary_and_counts_match_replay" {
         let out = dispatch_cli([
             "compare",
             "--old", "old_inv",
-            "--new", "new_inv",
+            "--new", "new_inv", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/red_schema.json",
             "--catalog", "target/red_catalog.json",
             "--cases", "2",
@@ -215,7 +215,7 @@ test "m01_deep_schema_recording_is_not_announced_when_it_fails_its_own_parser" {
         let out = dispatch_cli([
             "compare",
             "--old", "t1",
-            "--new", "t2",
+            "--new", "t2", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/m01_schema.json",
             "--catalog", "target/m01_catalog.json",
             "--cases", "1",
@@ -249,7 +249,7 @@ test "r3_compare_live_validates_store_before_spawning_subjects" {
         let out = dispatch_cli([
             "compare",
             "--old", "missing_a",
-            "--new", "missing_b",
+            "--new", "missing_b", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "tests/fixtures/input.json",
             "--catalog", "target/r3_prevalidate_catalog.json",
             "--cases", "1",
@@ -369,7 +369,7 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
 
         // CLI enforces explicit budget preflight before spawning any subject.
         let too_many = dispatch_cli([
-            "compare", "--old", "old_inv", "--new", "new_inv",
+            "compare", "--old", "old_inv", "--new", "new_inv", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/r4_big_schema.json",
             "--catalog", "target/r4_big_catalog.json",
             "--cases", "10", "--max-invocations", "10", "--format", "json",
@@ -385,7 +385,7 @@ test "r4_campaign_skips_evidence_without_store_and_enforces_retained_budget" {
             "{\"type\":\"integer\",\"minimum\":0,\"maximum\":100000}",
         )?
         let default_cap = dispatch_cli([
-            "compare", "--old", "old_inv", "--new", "new_inv",
+            "compare", "--old", "old_inv", "--new", "new_inv", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/r4_wide_schema.json",
             "--catalog", "target/r4_big_catalog.json",
             "--cases", "2000", "--format", "json",
@@ -405,6 +405,21 @@ test "r5_r6_campaign_wall_clock_deadline_counts_remaining_skipped" {
         assert out.comparison.counts.planned == 2
         assert out.comparison.counts.skipped == 2
         assert out.comparison.counts.ok == 0
+        // ADR-041: a partial campaign declares what was left out and never claims exhaustion.
+        let .Some(cov) = out.comparison.coverage else {
+            assert false
+            return
+        }
+        assert cov.tried == 0u64
+        assert cov.possible == 2u64
+        assert cov.possible_exact
+        assert cov.incomplete
+        assert !cov.exhausted
+        let report = render_report_text(out.comparison)
+        assert report.contains("coverage: tried=0 of 2 possible (exact) remaining=2")
+        assert report.contains("exhausted=no")
+        assert report.contains("incomplete=yes")
+        assert !report.contains("exhausted=yes")
     }
 }
 
@@ -555,7 +570,7 @@ test "r12_rev2_b01_evidence_quota_overflow_preserves_retained_prefix" {
     }
 }
 
-test "r25_audit_multi_bool_incomplete_is_not_reported_as_proven_exhaustion" {
+test "r25_audit_legacy_ax_gen_1_multi_bool_incomplete_is_not_reported_as_proven_exhaustion" {
     provide { std.os.Libc, std.sys.Host } {
         std.sys.write_text(
             "target/r25_two_bools_schema.json",
@@ -563,7 +578,18 @@ test "r25_audit_multi_bool_incomplete_is_not_reported_as_proven_exhaustion" {
         )?
         let spec = parse_domain_spec(std.sys.Fs.read_text("target/r25_two_bools_schema.json")?)?
         let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}")?
-        let live = run_live_campaign_with_evidence(spec, cat, ["c1", "c2"], 10, 42, false)?
+        // ax-gen-1 stays reproducible for old campaigns and still shows the legacy low-bit
+        // correlation that motivated ax-gen-2; it must never be reported as exhausted.
+        let legacy_cfg = LiveCampaignConfig {
+            generator: .AxGen1
+            scope: LIVE_CAMPAIGN_SCOPE
+            domain: LIVE_CAMPAIGN_DOMAIN
+        }
+        let live = run_live_campaign_with_evidence_configured_campaign(
+            spec, cat, ["c1", "c2"], 10, 42, false,
+            DEFAULT_MAX_INVOCATIONS, MAX_CAMPAIGN_DEADLINE_MS, MAX_CAMPAIGN_RETAINED_BYTES,
+            legacy_cfg,
+        )?
         assert live.generation_target == 4u64
         assert live.generation_incomplete
         assert !live.generation_exhausted
@@ -581,5 +607,53 @@ test "r25_audit_multi_bool_incomplete_is_not_reported_as_proven_exhaustion" {
         let note = generation_stderr_note(10, 4, live.generation_attempts, live.generation_exhausted, live.generation_incomplete)
         assert note.contains("campaign incomplete")
         assert !note.contains("proven domain exhaustion")
+        let .Some(cov) = live.comparison.coverage else {
+            assert false
+            return
+        }
+        assert cov.generator == .Some("ax-gen-1")
+        assert cov.incomplete
+        assert !cov.exhausted
+    }
+}
+
+test "e045_ax_gen_2_two_bools_yield_all_four_combinations" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text(
+            "target/e045_two_bools_schema.json",
+            "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\"]}",
+        )?
+        let spec = parse_domain_spec(std.sys.Fs.read_text("target/e045_two_bools_schema.json")?)?
+        let cat = parse_trusted_catalog("{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}")?
+        // Default generator for new campaigns is ax-gen-2; seed 42 must reach all 4 combos.
+        let live = run_live_campaign_with_evidence(spec, cat, ["c1", "c2"], 10, 42, false)?
+        assert live.generation_target == 4u64
+        assert !live.generation_incomplete
+        assert live.generation_exhausted
+        assert live.comparison.counts.planned == 4u64
+        assert live.comparison.counts.skipped == 0u64
+        assert live.comparison.cases.len() == 4
+        let seen: Set<str> = Set.new()
+        for c in live.comparison.cases {
+            assert seen.insert(canonical_json(c.input))
+        }
+        assert seen.contains("{\"a\":false,\"b\":false}")
+        assert seen.contains("{\"a\":true,\"b\":true}")
+        assert seen.contains("{\"a\":true,\"b\":false}")
+        assert seen.contains("{\"a\":false,\"b\":true}")
+        let .Some(cov) = live.comparison.coverage else {
+            assert false
+            return
+        }
+        assert cov.generator == .Some("ax-gen-2")
+        assert cov.seed == .Some(42u64)
+        assert cov.requested == 10u64
+        assert cov.target == 4u64
+        assert cov.tried == 4u64
+        assert cov.possible == 4u64
+        assert cov.possible_exact
+        assert cov.exhausted
+        assert !cov.incomplete
+        assert cov.binaries.len() == 2
     }
 }

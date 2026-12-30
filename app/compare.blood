@@ -26,6 +26,51 @@ pub struct LiveCampaignOutput {
 // reports the remaining planned cases as skipped instead of discarding completed work.
 pub const MAX_CAMPAIGN_RETAINED_BYTES: u64 = 268435456
 
+// Ficha 023 / ADR-008 / ADR-019 / ADR-041: a live campaign records its own identity
+// (generator, seed, domain schema, binary fingerprints) and runs under the operator's
+// own scope/domain so two projects never share a rule by accident.
+@derive(Eq)
+pub struct LiveCampaignConfig {
+    pub generator: GeneratorKind
+    pub scope: str
+    pub domain: str
+    pub schema: Option<Value> = .None
+}
+
+priv fn normalize_binary_digest(digest: Option<str>) -> str {
+    let out: str = "unresolvable"
+    match digest {
+        .Some(d) => {
+            if d.starts_with("sha256:") {
+                let hex = d[7..d.len()]
+                if is_lower_hex64(hex) {
+                    out = hex.clone()
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn campaign_fingerprints(cat: TrustedCatalog, subject_ids: [str]) -> Vec<SubjectFingerprint> {
+    let out: Vec<SubjectFingerprint> = []
+    for sid in subject_ids {
+        let dig: Option<str> = .None
+        for s in cat.subjects {
+            if s.id == sid {
+                dig = s.expected_digest.clone()
+                break
+            }
+        }
+        out.push(SubjectFingerprint {
+            subject: sid.clone()
+            sha256: normalize_binary_digest(dig)
+        })
+    }
+    out
+}
+
 priv fn retained_value_bytes(v: Value) -> u64 {
     canonical_json(v).len()
 }
@@ -318,8 +363,51 @@ priv fn run_live_campaign_with_evidence_full(
     max_invocations: u64,
     retained_budget: u64,
 ) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
-    // R11/M04 (ax-gen-1): exact cardinality up to the saturation cap. A finite domain
-    // with fewer values than requested adjusts the target and proves exhaustion.
+    run_live_campaign_with_evidence_core(
+        spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns,
+        max_invocations, retained_budget,
+        LiveCampaignConfig {
+            generator: .AxGen2
+            scope: LIVE_CAMPAIGN_SCOPE
+            domain: LIVE_CAMPAIGN_DOMAIN
+        },
+    )?
+}
+
+priv fn run_live_campaign_with_evidence_configured_campaign(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+    max_invocations: u64,
+    deadline_ms: u64,
+    retained_budget: u64,
+    config: LiveCampaignConfig,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    let deadline_ns = std.perf.now_ns() + deadline_ms * 1000000
+    run_live_campaign_with_evidence_core(
+        spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns,
+        max_invocations, retained_budget, config,
+    )?
+}
+
+priv fn run_live_campaign_with_evidence_core(
+    spec: DomainSpec,
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    num_cases: u64,
+    seed: u64,
+    collect_evidence: bool,
+    deadline_ns: u64,
+    max_invocations: u64,
+    retained_budget: u64,
+    config: LiveCampaignConfig,
+) -> LiveCampaignOutput needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    // R11/M04: exact cardinality up to the saturation cap. A finite domain with fewer
+    // values than requested adjusts the target and proves exhaustion only if every
+    // planned unique input is actually generated.
     let target_info = effective_generation_target(spec, num_cases)
     let target = target_info.0
     let per_case = subject_ids.len() * 3
@@ -345,9 +433,10 @@ priv fn run_live_campaign_with_evidence_full(
     // R8: 16 MiB recording/evidence document cap is tracked before executing a case so
     // the report and completed observations are never discarded after the campaign.
     let evidence_bytes: u64 = 1024
-    // R11/M04: one sequential ax-gen-1 stream produces unique inputs by canonical bytes;
-    // 20 * target + 100 sampling attempts is the default limit (guide 04).
-    let gen = ax_gen_new(seed)
+    // R11/M04 / Ficha 023: one sequential generator stream produces unique inputs by
+    // canonical bytes; 20 * target + 100 sampling attempts is the default limit (guide 04).
+    // New campaigns use ax-gen-2; ax-gen-1 stays selectable for old campaigns.
+    let gen = ax_gen_new_kind(seed, config.generator)
     let seen_inputs: Set<str> = Set.new()
     let generation_attempts: u64 = 0
     let generation_incomplete = false
@@ -359,9 +448,10 @@ priv fn run_live_campaign_with_evidence_full(
             break
         }
         let cid = "case_$idx"
-        // R3-M01/B-02 / R11-M04: bounded, deduplicated sampling from the ax-gen-1 stream.
-        // First two candidates are the structural minimum and maximum exemplars; later
-        // draws come from the seeded stream. Failure leaves the campaign incomplete.
+        // R3-M01/B-02 / R11/M04: bounded, deduplicated sampling from the selected
+        // generator stream. First two candidates are the structural minimum and maximum
+        // exemplars; later draws come from the seeded stream. Failure leaves the campaign
+        // incomplete.
         let input = Value.Null
         let got_input = false
         while generation_attempts < attempt_limit && !got_input {
@@ -476,9 +566,33 @@ priv fn run_live_campaign_with_evidence_full(
         }
     }
 
-    let comparison = finalize_comparison(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, move outcomes, skipped)
+    let tried = outcomes.len()
+    let possible = domain_cardinality_saturated(spec)
+    let possible_exact = possible < DOMAIN_CARDINALITY_CAP
+    let exhausted = target_info.1 && !generation_incomplete && skipped == 0
+    let incomplete = generation_incomplete || skipped > 0
+    let schema_sha256: Option<str> = match config.schema {
+        .Some(s) => .Some("sha256:${sha256_hex_str(canonical_json(s))}")
+        .None => .None
+    }
+    let campaign = CampaignEvidence {
+        generator: .Some(generator_kind_tag(config.generator))
+        seed: .Some(seed)
+        schema_sha256: schema_sha256
+        schema: config.schema.clone()
+        binaries: campaign_fingerprints(pinned_cat, subject_ids)
+        requested: num_cases
+        target: target
+        tried: tried
+        possible: possible
+        possible_exact: possible_exact
+        exhausted: exhausted
+        incomplete: incomplete
+    }
+    let comparison = finalize_comparison(config.scope, config.domain, PROFILE_VALUE, move outcomes, skipped)
+    comparison.coverage = .Some(move campaign)
     let recording_json: Option<str> = if collect_evidence && !recorded_cases.is_empty() {
-        let rj = serialize_recording_json(LIVE_CAMPAIGN_SCOPE, LIVE_CAMPAIGN_DOMAIN, PROFILE_VALUE, subject_ids, recorded_cases)
+        let rj = serialize_recording_json(config.scope, config.domain, PROFILE_VALUE, subject_ids, recorded_cases)
         if rj.len() > MAX_RECORDING_BYTES {
             if witness_error.is_none() {
                 witness_error = .Some("campaign recording exceeds the 16 MiB document limit")
@@ -513,7 +627,7 @@ priv fn run_live_campaign_with_evidence_full(
         generation_attempts: generation_attempts
         // Only announce proven exhaustion after every planned unique input was
         // actually generated: an incomplete or shortened campaign never proves it.
-        generation_exhausted: target_info.1 && !generation_incomplete && skipped == 0
+        generation_exhausted: exhausted
         generation_incomplete: generation_incomplete
     }
 }

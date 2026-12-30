@@ -3,7 +3,13 @@
 All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
-## [Unreleased]
+## [0.2.3] - 2026-12-30
+### Added (F03 · Ficha 023 — Evidencia completa, ámbito propio y verde honesto)
+- **`ax-gen-2` generator and `--generator` selection:** new SplitMix64 64-bit stream with unbiased rejection sampling (independent of the `ax-gen-1` low-bit correlation), deterministic vectors and legacy `ax-gen-1` selection preserved for reproducing old campaigns; new live campaigns default to `ax-gen-2` and never announce exhaustion before generation completes.
+- **Self-identifying campaign evidence:** live `compare` and `verify` persist a closed `campaign` block inside `recording_meta/1` with generator id, seed, full domain schema + `schema_sha256`, subject binary SHA-256 fingerprints, and `requested/target/tried/possible/possible_exact/exhausted/incomplete`; strict parsing validates schema hash, exact domain cardinality, effective target, exhaustion/incompleteness and attempted+skipped accounting, rejects mixed shapes and untrusted metadata whose tried count disagrees with the recording, and keeps legacy metadata without `campaign` readable.
+- **Own scope and domain for live compare:** `compare` now requires `--scope <id>` and `--domain <id>` (validated ids), records them in comparison/evidence/report, and applies only rules of that own scope/domain so two projects sharing a store never share a rule by accident (E046); `--recorded` rejects live flags.
+- **Honest coverage in reports:** text reports (compare/verify/replay) and `inspect` declare `coverage: tried=N of M possible ... exhausted/incomplete` plus `campaign: generator/seed/schema_sha256/binaries`; partial campaigns are never presented as exhaustive, `inspect` adds the `campaign` object and `not_exhaustive` limitation, and `report/1` JSON stays closed/unchanged.
+- **Acceptance and regression tests:** E045 (`ax-gen-2` two booleans reach all four combinations), E046 (same input in two scopes/domains of one store does not share rules), generator vectors/bounds, campaign metadata round-trip/strict rejection (cardinality/target/exhaustion/shape/skipped), text/JSON report coverage, stored evidence inspect/replay/verify coverage, forged metadata mismatch, and CLI flag/generator rejection (180 Blood tests cold).
 ### Fixed (Bench harness sanitation before 0.2.3)
 - **Go subject wrapper replaces the Python per-invocation wrapper:** `bench/detector/tools/gomutate/cmd/subjectwrap` keeps the JSON protocol, minimal environment, isolated per-call workdir, bounded output with full SHA-256 hashes and process-group timeout; removes ~30 ms Python startup per subject call.
 - **I02 timeouts/spawn failures emit no comparable JSON:** wrapper exits 124/127 without a value payload, so timeouts can no longer become `observed_ok`; covered by self-checks.

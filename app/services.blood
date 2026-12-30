@@ -147,13 +147,16 @@ pub fn apply_expectation_table(comparison: ComparisonResult, active_table: Optio
             }
             let aligned = align_judgments_with_contradictions(comparison, details)
             let outcomes: Vec<CaseOutcome> = [d.outcome.clone() for d in aligned]
-            finalize_comparison(
+            let coverage = comparison.coverage.clone()
+            let judged = finalize_comparison(
                 comparison.scope,
                 comparison.domain,
                 comparison.policy,
                 move outcomes,
                 comparison.counts.skipped,
             )
+            judged.coverage = coverage
+            judged
         }
     }
 }

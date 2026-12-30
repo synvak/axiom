@@ -204,6 +204,7 @@ def run_axiom_variant(
     cmd = [
         axiom_bin, "compare",
         "--old", "original", "--new", "changed",
+        "--scope", "bench", "--domain", "bench-domain-1",
         "--schema", str(schema_path),
         "--catalog", str(catalog_path),
         "--cases", str(budget["max_cases"]),

@@ -102,9 +102,9 @@ jobs:
           {"subjects":[{"id":"old_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_apply_all"},{"id":"new_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_dedup"},{"id":"bad_a","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"},{"id":"bad_b","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"}]}
           EOF
           set +e
-          ./target/axiom compare --old old_inv --new new_inv --schema tests/fixtures/input.json --catalog "${smoke_dir}/ci-catalog.json" --cases 2 --seed 42 --format json > "${smoke_dir}/ci-e020.json"
+          ./target/axiom compare --old old_inv --new new_inv --schema tests/fixtures/input.json --scope smoke --domain smoke-domain-1 --catalog "${smoke_dir}/ci-catalog.json" --cases 2 --seed 42 --format json > "${smoke_dir}/ci-e020.json"
           rc_e020=$?
-          ./target/axiom compare --old bad_a --new bad_b --schema tests/fixtures/input.json --catalog "${smoke_dir}/ci-catalog.json" --cases 2 --seed 42 --format json > "${smoke_dir}/ci-e019.json"
+          ./target/axiom compare --old bad_a --new bad_b --schema tests/fixtures/input.json --scope smoke --domain smoke-domain-1 --catalog "${smoke_dir}/ci-catalog.json" --cases 2 --seed 42 --format json > "${smoke_dir}/ci-e019.json"
           rc_e019=$?
           set -e
           test "${rc_e020}" -eq 1
@@ -126,7 +126,7 @@ jobs:
           cat <<EOF > "${smoke_dir}/ci-dogfood-catalog.json"
           {"subjects":[{"id":"canon_ref","path":"${GITHUB_WORKSPACE}/target/subjects/dogfood_canon_reference"},{"id":"canon_cur","path":"${GITHUB_WORKSPACE}/target/subjects/dogfood_canon_current"}]}
           EOF
-          ./target/axiom compare --old canon_ref --new canon_cur \
+          ./target/axiom compare --old canon_ref --new canon_cur --scope dogfood --domain dogfood-domain-1 \
             --schema tests/fixtures/dogfood_canon_schema.json \
             --catalog "${smoke_dir}/ci-dogfood-catalog.json" \
             --cases 60 --seed 42 --store "${dogfood_store}" --fixture-demo --format json > "${smoke_dir}/ci-dogfood-canon.json"

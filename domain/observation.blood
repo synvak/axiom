@@ -60,6 +60,31 @@ pub struct Recording {
     pub skipped: u64
 }
 
+@derive(Eq)
+pub struct SubjectFingerprint {
+    pub subject: str
+    pub sha256: str
+}
+
+// Ficha 023 / ADR-008 / ADR-041: self-identifying campaign evidence. Optional generator,
+// seed and schema are present for live compare campaigns; verification evidence only
+// carries binary fingerprints and coverage. No authority is granted by this metadata.
+@derive(Eq)
+pub struct CampaignEvidence {
+    pub generator: Option<str> = .None
+    pub seed: Option<u64> = .None
+    pub schema_sha256: Option<str> = .None
+    pub schema: Option<Value> = .None
+    pub binaries: Vec<SubjectFingerprint> = []
+    pub requested: u64 = 0
+    pub target: u64 = 0
+    pub tried: u64 = 0
+    pub possible: u64 = 0
+    pub possible_exact: bool = false
+    pub exhausted: bool = false
+    pub incomplete: bool = false
+}
+
 // Optional intent-judgment metadata stored alongside a private recording so `replay`
 // can reconstruct the verdict of a run (never a false green over a violation).
 @derive(Eq)
@@ -67,6 +92,7 @@ pub struct RecordingMeta {
     pub store_env: StoreEnvironment
     pub active_rules: Vec<ExpectationRule>
     pub skipped: u64 = 0
+    pub campaign: Option<CampaignEvidence> = .None
 }
 
 @derive(Eq)
@@ -116,6 +142,8 @@ pub struct ComparisonResult {
     pub status: str
     pub attempts: u64
     pub cases: Vec<CaseOutcome>
+    // Presentation-only coverage/campaign identity (report/1 JSON stays unchanged).
+    pub coverage: Option<CampaignEvidence> = .None
 }
 
 @derive(Eq, Show)

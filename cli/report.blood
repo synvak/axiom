@@ -82,6 +82,40 @@ priv fn bound_report_text(text: str) -> str {
     "${text[0..cut]}\n[truncated]\n"
 }
 
+// Ficha 023 / ADR-041: every text report with campaign metadata declares how many
+// inputs were tested of how many possible and what was left out; a partial campaign is
+// never presented as exhaustive. This line is presentation-only (report/1 JSON stays
+// unchanged) and every field is escaped for terminal safety.
+priv fn coverage_bool_tag(value: bool) -> str {
+    if value { "yes" } else { "no" }
+}
+
+priv fn render_coverage_lines(cov: CampaignEvidence) -> str {
+    let out = std.bytes.Bytes.new()
+    if cov.possible_exact {
+        let remaining = if cov.possible > cov.tried { cov.possible - cov.tried } else { 0 }
+        out.push_str("coverage: tried=${cov.tried} of ${cov.possible} possible (exact) remaining=$remaining · exhausted=${coverage_bool_tag(cov.exhausted)} · incomplete=${coverage_bool_tag(cov.incomplete)}\n")
+    } else {
+        out.push_str("coverage: tried=${cov.tried} of at_least=${cov.possible} possible remaining=unknown · exhausted=${coverage_bool_tag(cov.exhausted)} · incomplete=${coverage_bool_tag(cov.incomplete)}\n")
+    }
+    let safe_gen = match cov.generator {
+        .Some(g) => escape_terminal_text(g)
+        .None => "none"
+    }
+    let seed_text = match cov.seed {
+        .Some(s) => "${s}"
+        .None => "none"
+    }
+    let safe_schema = match cov.schema_sha256 {
+        .Some(h) => escape_terminal_text(h)
+        .None => "none"
+    }
+    let bin_parts: Vec<str> = ["${escape_terminal_text(f.subject)}=${escape_terminal_text(f.sha256)}" for f in cov.binaries]
+    let safe_bins = std.text.join(bin_parts, ",")
+    out.push_str("campaign: generator=$safe_gen · seed=$seed_text · schema_sha256=$safe_schema · binaries=$safe_bins\n")
+    out.to_str() ?? ""
+}
+
 priv fn render_report_text_with_identity(res: ComparisonResult, ident: ReportIdentity) -> str {
     let out = std.bytes.Bytes.new()
     let safe_mode = escape_terminal_text(ident.mode)
@@ -92,6 +126,10 @@ priv fn render_report_text_with_identity(res: ComparisonResult, ident: ReportIde
     let safe_run = escape_terminal_text(ident.run_id)
     out.push_str("AXIOM $safe_mode · scope=$safe_scope · status=$safe_status · exit=${res.exit_code} · source=$safe_source · evidence_id=$safe_ev · run_id=$safe_run\n")
     out.push_str(render_report_counts_line(res))
+    match res.coverage {
+        .Some(cov) => out.push_str(render_coverage_lines(cov))
+        .None => {}
+    }
     for c in res.cases {
         let safe_case = escape_terminal_text(c.case_id)
         match c.category {
@@ -123,6 +161,10 @@ priv fn render_report_text_mode(res: ComparisonResult, mode: str) -> str {
     let safe_status = escape_terminal_text(res.status)
     out.push_str("AXIOM $safe_mode · scope=$safe_scope · status=$safe_status · exit=${res.exit_code}\n")
     out.push_str(render_report_counts_line(res))
+    match res.coverage {
+        .Some(cov) => out.push_str(render_coverage_lines(cov))
+        .None => {}
+    }
     for c in res.cases {
         let safe_case = escape_terminal_text(c.case_id)
         match c.category {

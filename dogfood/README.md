@@ -51,6 +51,7 @@ EOF
 
 ./target/axiom compare \
   --old canon_ref --new canon_cur \
+  --scope dogfood --domain dogfood-domain-1 \
   --schema tests/fixtures/dogfood_canon_schema.json \
   --catalog target/dogfood_canon_catalog.json \
   --cases 60 --seed 42 \
