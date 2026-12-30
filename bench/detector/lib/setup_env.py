@@ -70,25 +70,49 @@ def download_behave(cfg: dict, workspace: Path, allow_network: bool) -> Path:
     behave_cfg = cfg["behave"]
     tools_dir = workspace / "tools" / "behave"
     binary = tools_dir / "behave"
+    from .common import sha256_file
+    expected_binary = behave_cfg.get("binary_sha256")
     if binary.is_file():
+        if expected_binary and sha256_file(binary) != expected_binary:
+            raise RuntimeError(f"cached behave binary sha256 mismatch: {binary}")
         return binary
     cache = workspace / "cache" / "behave_0.1.8_linux_amd64.tar.gz"
     if not cache.is_file():
         if not allow_network:
             raise RuntimeError("behave asset missing and network disabled")
         cache.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(behave_cfg["asset_url"], cache)
-    from .common import sha256_file
+        tmp_cache = cache.with_name(cache.name + ".tmp")
+        try:
+            with urllib.request.urlopen(behave_cfg["asset_url"], timeout=60) as resp, open(tmp_cache, "wb") as dst:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+            os.replace(tmp_cache, cache)
+        finally:
+            if tmp_cache.exists():
+                tmp_cache.unlink()
     got = sha256_file(cache)
     if got != behave_cfg["asset_sha256"]:
         raise RuntimeError(f"behave sha256 mismatch: {got}")
     tools_dir.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(cache, "r:gz") as tf:
-        # only extract the expected single binary safely
-        member = tf.getmember("behave")
-        with tf.extractfile(member) as src, open(binary, "wb") as dst:  # type: ignore[union-attr]
-            shutil.copyfileobj(src, dst)
-    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+    tmp_bin = binary.with_name(binary.name + ".tmp")
+    try:
+        with tarfile.open(cache, "r:gz") as tf:
+            # only extract the expected single binary safely
+            member = tf.getmember("behave")
+            if not member.isfile():
+                raise RuntimeError("behave archive member is not a regular file")
+            with tf.extractfile(member) as src, open(tmp_bin, "wb") as dst:  # type: ignore[union-attr]
+                shutil.copyfileobj(src, dst)
+        tmp_bin.chmod(tmp_bin.stat().st_mode | stat.S_IXUSR)
+        if expected_binary and sha256_file(tmp_bin) != expected_binary:
+            raise RuntimeError("extracted behave binary sha256 mismatch")
+        os.replace(tmp_bin, binary)
+    finally:
+        if tmp_bin.exists():
+            tmp_bin.unlink()
     return binary
 
 
@@ -102,13 +126,18 @@ def build_gomutate(workspace: Path) -> Path:
     return out
 
 
-def build_axiom(workspace: Path) -> Path:
+def build_axiom(workspace: Path, cfg: dict) -> Path:
     out = workspace / "bins" / "axiom-0.2.1" / "axiom"
     out.parent.mkdir(parents=True, exist_ok=True)
     blood = shutil.which("blood") or str(Path.home() / ".blood/bin/blood")
     env = dict(os.environ)
     env["PATH"] = f"{Path.home() / '.blood/bin'}:{env.get('PATH', '')}"
     _run([blood, "build", "-o", str(out)], cwd=PRODUCT_DIR, env=env, timeout=600)
+    from .common import sha256_file
+    expected = cfg["axiom"].get("binary_sha256")
+    got = sha256_file(out)
+    if expected and got != expected:
+        raise RuntimeError(f"built axiom binary sha256 mismatch: {got} != {expected}")
     return out
 
 
@@ -175,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
             "license": entry["license"],
         }
 
-    axiom_bin = build_axiom(workspace)
+    axiom_bin = build_axiom(workspace, cfg)
     p = subprocess.run([str(axiom_bin), "--version"], capture_output=True, text=True)
     version_line = p.stdout.strip().splitlines()[0] if p.stdout.strip() else ""
     if cfg["axiom"]["version"] not in version_line:

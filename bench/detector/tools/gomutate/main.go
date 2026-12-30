@@ -61,12 +61,18 @@ func main() {
 	sort.Strings(files)
 	var out []Candidate
 	idx := 0
-	add := func(fname string, fset *token.FileSet, start, end int, old, new, kind string) {
+	seen := map[string]bool{}
+	add := func(fname string, fset *token.FileSet, pos token.Pos, start, end int, old, new, kind string) {
 		if old == new || start < 0 || end <= start {
 			return
 		}
-		line := fset.Position(token.Pos(start)).Line
+		line := fset.Position(pos).Line
 		rel, _ := filepath.Rel(root, fname)
+		key := fmt.Sprintf("%s:%d:%d:%s", rel, start, end, new)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		out = append(out, Candidate{Index: idx, File: rel, Start: start, End: end, Old: old, New: new, Kind: kind, Line: line})
 		idx++
 	}
@@ -96,12 +102,12 @@ func main() {
 				start := fset.Position(x.OpPos).Offset
 				old := x.Op.String()
 				if r, ok := reps[x.Op]; ok && r.String() != old {
-					add(fname, fset, start, start+len(old), old, r.String(), "binop:"+old+"->"+r.String())
+					add(fname, fset, x.OpPos, start, start+len(old), old, r.String(), "binop:"+old+"->"+r.String())
 				}
 			case *ast.UnaryExpr:
 				if x.Op == token.NOT {
 					start := fset.Position(x.OpPos).Offset
-					add(fname, fset, start, start+1, "!", "", "unary:drop-not")
+					add(fname, fset, x.OpPos, start, start+1, "!", "", "unary:drop-not")
 				}
 			case *ast.BasicLit:
 				start := fset.Position(x.Pos()).Offset
@@ -112,27 +118,27 @@ func main() {
 					if v, err := strconv.ParseInt(old, 0, 64); err == nil {
 						for _, rep := range []string{strconv.FormatInt(v+1, 10), strconv.FormatInt(v-1, 10), "0", "1"} {
 							if rep != old {
-								add(fname, fset, start, end, old, rep, "int")
+								add(fname, fset, x.Pos(), start, end, old, rep, "int")
 							}
 						}
 					}
 				case token.STRING:
 					if len(old) >= 2 && strings.HasPrefix(old, "`") {
 						inner := old[1 : len(old)-1]
-						add(fname, fset, start, end, old, "`"+inner+"x`", "string-add")
+						add(fname, fset, x.Pos(), start, end, old, "`"+inner+"x`", "string-add")
 					} else if strings.HasPrefix(old, "\"") && len(old) >= 2 {
 						inner := strings.TrimSuffix(strings.TrimPrefix(old, "\""), "\"")
-						add(fname, fset, start, end, old, "\""+inner+"x\"", "string-add")
+						add(fname, fset, x.Pos(), start, end, old, "\""+inner+"x\"", "string-add")
 					}
 				}
 			case *ast.Ident:
 				start := fset.Position(x.Pos()).Offset
 				end := fset.Position(x.End()).Offset
 				if x.Name == "true" {
-					add(fname, fset, start, end, "true", "false", "bool")
+					add(fname, fset, x.Pos(), start, end, "true", "false", "bool")
 				}
 				if x.Name == "false" {
-					add(fname, fset, start, end, "false", "true", "bool")
+					add(fname, fset, x.Pos(), start, end, "false", "true", "bool")
 				}
 			case *ast.IncDecStmt:
 				start := fset.Position(x.TokPos).Offset
@@ -141,13 +147,13 @@ func main() {
 				if old == "++" {
 					rep = "--"
 				}
-				add(fname, fset, start, start+len(old), old, rep, "incdec")
+				add(fname, fset, x.TokPos, start, start+len(old), old, rep, "incdec")
 			case *ast.AssignStmt:
 				start := fset.Position(x.TokPos).Offset
 				old := x.Tok.String()
 				assignReps := map[string]string{"+=": "-=", "-=": "+=", "*=": "/="}
 				if r, ok := assignReps[old]; ok {
-					add(fname, fset, start, start+len(old), old, r, "assign:"+old)
+					add(fname, fset, x.TokPos, start, start+len(old), old, r, "assign:"+old)
 				}
 			}
 			return true

@@ -1,8 +1,10 @@
 """The four benchmark methods, all evaluated on the same change, corpus and budget."""
 from __future__ import annotations
 
+import shlex
 import shutil
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,15 +28,74 @@ from .common import (
 DETECT_STATUSES = {"needs_decision", "violation"}
 
 
+def detected_from_status(status: str) -> bool | None:
+    """True=behavioral difference reported, False=explicit no-difference, None=no verdict."""
+    if status in DETECT_STATUSES:
+        return True
+    if status == "observed_ok":
+        return False
+    return None
+
+
+def subject_timeout(manifest: dict) -> float:
+    """Effective per-call subject timeout shared by all methods.
+
+    AXIOM's frozen 0.2.1 runner enforces a 2 s per-attempt timeout, so wrappers
+    and external baselines use the same 1.75 s margin to report their own
+    timeout result deterministically instead of racing AXIOM's kill.
+    """
+    return max(0.1, float(manifest["budget"]["per_call_timeout_s"]) - 0.25)
+
+
 def comparison_key(change: dict, repo_entry: dict, budget: dict) -> str:
     return sha256_json({
         "change_id": change["id"],
         "repo": change["repo"],
         "original_sha256": change["original_sha256"],
         "changed_sha256": change["changed_sha256"],
+        "diff_sha256": change.get("diff_sha256"),
         "seed_corpus_sha256": repo_entry["seed_sha256"],
         "budget": budget,
     })
+
+
+def _resolve_in_workspace(workspace: Path, rel: str) -> Path:
+    p = (workspace / rel).resolve()
+    w = workspace.resolve()
+    if p != w and w not in p.parents:
+        raise ValueError(f"path escapes workspace: {rel}")
+    return p
+
+
+def verified_comparison_key(workspace: Path, manifest: dict, change: dict) -> str:
+    """Recompute the E044 comparison key from the files actually on disk.
+
+    Each method calls this immediately before using its inputs, so a swapped
+    binary, diff or seed file is detected instead of trusting manifest labels.
+    """
+    repo_entry = manifest["repos"][change["repo"]]
+    actual = {
+        "original_sha256": sha256_file(_resolve_in_workspace(workspace, change["original_bin"])),
+        "changed_sha256": sha256_file(_resolve_in_workspace(workspace, change["changed_bin"])),
+        "diff_sha256": sha256_file(_resolve_in_workspace(workspace, change["diff_file"])),
+    }
+    actual_seed = sha256_file(_resolve_in_workspace(workspace, repo_entry["seed_file"]))
+    expected = {
+        "original_sha256": change["original_sha256"],
+        "changed_sha256": change["changed_sha256"],
+        "diff_sha256": change["diff_sha256"],
+    }
+    if actual != expected:
+        raise RuntimeError(f"input hash mismatch for {change['id']}: {actual} != {expected}")
+    if actual_seed != repo_entry["seed_sha256"]:
+        raise RuntimeError(f"seed hash mismatch for {change['repo']}")
+    actual_change = {**change, **actual}
+    actual_repo = {**repo_entry, "seed_sha256": actual_seed}
+    return comparison_key(actual_change, actual_repo, manifest["budget"])
+
+
+def behave_spec_dir(workspace: Path, repo_id: str, binary_name: str) -> Path:
+    return workspace / "behave_specs" / repo_id / "record" / f"behave-{binary_name}"
 
 
 def capture_help(binary: str) -> str:
@@ -42,9 +103,12 @@ def capture_help(binary: str) -> str:
     return (out + err).decode("utf-8", "replace")
 
 
-def make_launcher(path: Path, wrapper_py: Path, binary: Path) -> None:
-    import sys
-    text = f"#!/bin/sh\nexec {sys.executable} {wrapper_py} {binary}\n"
+def make_launcher(path: Path, wrapper_py: Path, binary: Path, timeout_s: float) -> None:
+    text = (
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(wrapper_py))} "
+        f"--timeout {shlex.quote(str(timeout_s))} {shlex.quote(str(binary))}\n"
+    )
     write_text(path, text)
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
@@ -58,9 +122,9 @@ def run_axiom_variant(
     seed: dict,
     adapter: Any,
     eval_root: Path,
-    comp_key: str,
 ) -> dict:
     budget = manifest["budget"]
+    comp_key = verified_comparison_key(workspace, manifest, change)
     axiom_bin = str((workspace / manifest["axiom"]["binary"]).resolve())
     wrapper_py = Path(__file__).with_name("wrapper.py").resolve()
     ev_dir = eval_root / variant / change["id"]
@@ -69,10 +133,11 @@ def run_axiom_variant(
     (ev_dir / "sandbox").mkdir(parents=True)
     orig_bin = workspace / change["original_bin"]
     changed_bin = workspace / change["changed_bin"]
+    wrapper_timeout = subject_timeout(manifest)
     launcher_o = ev_dir / "wrap_original"
     launcher_c = ev_dir / "wrap_changed"
-    make_launcher(launcher_o, wrapper_py, orig_bin.resolve())
-    make_launcher(launcher_c, wrapper_py, changed_bin.resolve())
+    make_launcher(launcher_o, wrapper_py, orig_bin.resolve(), wrapper_timeout)
+    make_launcher(launcher_c, wrapper_py, changed_bin.resolve(), wrapper_timeout)
     catalog = {
         "subjects": [
             {"id": "original", "path": str(launcher_o.resolve())},
@@ -101,9 +166,6 @@ def run_axiom_variant(
     write_json(schema_path, schema)
     meta["schema_sha256"] = sha256_file(schema_path)
 
-    # Leave a margin below AXIOM's per-call timeout so a hanging subject is
-    # reported as a stable wrapper result instead of racing the runner's kill.
-    wrapper_timeout = max(0.1, float(budget["per_call_timeout_s"]) - 0.25)
     env = offline_env({
         "AXIOM_BENCH_SANDBOX": str((ev_dir / "sandbox").resolve()),
         "AXIOM_BENCH_TIMEOUT": str(wrapper_timeout),
@@ -134,15 +196,14 @@ def run_axiom_variant(
     }
     try:
         report = __import__("json").loads(out.decode("utf-8"))
+        status = report.get("status", "unknown")
         result.update({
-            "status": report.get("status", "unknown"),
+            "status": status,
             "counts": report.get("counts"),
             "attempts": report.get("attempts"),
-            "detected": report.get("status") in DETECT_STATUSES,
+            "detected": detected_from_status(status),
             "report_exit": report.get("exit"),
         })
-        if result["detected"] is None:
-            result["detected"] = rc in (1, 2)
     except Exception as exc:
         result["stderr_tail"] = (err.decode("utf-8", "replace"))[-400:]
         result["parse_error"] = str(exc)
@@ -150,8 +211,9 @@ def run_axiom_variant(
     return result
 
 
-def run_naive(*, change: dict, manifest: dict, workspace: Path, comp_key: str) -> dict:
+def run_naive(*, change: dict, manifest: dict, workspace: Path) -> dict:
     budget = manifest["budget"]
+    comp_key = verified_comparison_key(workspace, manifest, change)
     script = Path(__file__).with_name("naive_diff.py").resolve()
     seed_path = workspace / manifest["repos"][change["repo"]]["seed_file"]
     cmd = [
@@ -160,7 +222,7 @@ def run_naive(*, change: dict, manifest: dict, workspace: Path, comp_key: str) -
         "--changed", str((workspace / change["changed_bin"]).resolve()),
         "--seed-file", str(seed_path.resolve()),
         "--max-cases", str(budget["max_cases"]),
-        "--timeout", str(budget["per_call_timeout_s"]),
+        "--timeout", str(subject_timeout(manifest)),
     ]
     rc, out, err, elapsed = run_capture(cmd, cwd=workspace, timeout=300, env=offline_env())
     result: dict[str, Any] = {
@@ -186,11 +248,11 @@ def run_naive(*, change: dict, manifest: dict, workspace: Path, comp_key: str) -
     return result
 
 
-def run_behave(*, change: dict, manifest: dict, workspace: Path, comp_key: str, eval_root: Path) -> dict:
-    budget = manifest["budget"]
+def run_behave(*, change: dict, manifest: dict, workspace: Path, eval_root: Path) -> dict:
+    comp_key = verified_comparison_key(workspace, manifest, change)
     behave_bin = str((workspace / manifest["behave"]["binary"]).resolve())
     repo = manifest["repos"][change["repo"]]
-    spec_dir = workspace / "behave_specs" / change["repo"] / f"behave-{repo['binary_name']}"
+    spec_dir = behave_spec_dir(workspace, change["repo"], repo["binary_name"])
     runner = Path(__file__).with_name("behave_runner.py").resolve()
     run_dir = eval_root / "behave" / change["id"]
     cmd = [
@@ -207,6 +269,7 @@ def run_behave(*, change: dict, manifest: dict, workspace: Path, comp_key: str, 
         "method": "behave",
         "change_id": change["id"],
         "comparison_key": comp_key,
+        "seed_corpus_used": False,
         "exit": rc,
         "seconds": round(elapsed, 4),
         "detected": None,

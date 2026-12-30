@@ -3,7 +3,8 @@
   "bench_version": "0.2.2",
   "axiom": {
     "version": "0.2.1",
-    "code_commit": "c9b43845728e393a9d42c4f56553d5f402cf4170"
+    "code_commit": "c9b43845728e393a9d42c4f56553d5f402cf4170",
+    "binary_sha256": "9b9d033d88e14e6a3ffc7b6b9e0d7721c33a4288bfc4c5ee802bc84c13278ee8"
   },
   "budget": {
     "max_cases": 100,
@@ -45,6 +46,7 @@
   "behave": {
     "version": "0.1.8",
     "asset_url": "https://github.com/emirmrkaljevic/behave/releases/download/v0.1.8/behave_0.1.8_linux_amd64.tar.gz",
-    "asset_sha256": "98eee8b133640b06979c924c371f904cfcded25d25ad2781badccb0ee88aac65"
+    "asset_sha256": "98eee8b133640b06979c924c371f904cfcded25d25ad2781badccb0ee88aac65",
+    "binary_sha256": "ea3558f91a4e89695da96ff4e8faaf810758624e01eba251ff2b1bd27939e687"
   }
 }

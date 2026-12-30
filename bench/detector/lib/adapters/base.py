@@ -6,7 +6,7 @@ import re
 import shlex
 from typing import Any, Iterable
 
-from ..common import join_args, sha256_text
+from ..common import join_args, run_capture, sha256_text
 
 MAX_INPUT_BYTES = 8192
 MAX_CASES = 100
@@ -402,8 +402,7 @@ class RepoAdapter:
         raise NotImplementedError
 
     def build(self, repo_dir: str, out_path: str, env: dict | None = None) -> None:
-        import subprocess
         cmd = [out_path if part == "{out}" else part for part in self.build_cmd]
-        p = subprocess.run(cmd, cwd=repo_dir, env=env, capture_output=True)
-        if p.returncode != 0:
-            raise RuntimeError(f"build failed for {self.id}: {p.stderr.decode('utf-8', 'replace')[-500:]}")
+        rc, _out, err, _elapsed = run_capture(cmd, cwd=repo_dir, env=env, timeout=120.0)
+        if rc != 0:
+            raise RuntimeError(f"build failed for {self.id}: {err.decode('utf-8', 'replace')[-500:]}")

@@ -126,14 +126,26 @@ class MinifyAdapter(RepoAdapter):
         args_variants = list(dict.fromkeys(args_variants))
         by_type = self._type_samples()
         stdin_samples: list[str] = []
-        examples: list[dict] = []
         for t in MAIN_TYPES:
             for s in by_type[t]:
                 stdin_samples.append(s)
-            for s in by_type[t]:
-                for a in self._args_for_type(t):
-                    examples.append({"args": a, "stdin": s})
         stdin_samples = list(dict.fromkeys(stdin_samples))
+        per_type: dict[str, list[dict]] = {
+            t: [
+                {"args": a, "stdin": s}
+                for s in by_type[t]
+                for a in self._args_for_type(t)
+            ]
+            for t in MAIN_TYPES
+        }
+        # Round-robin across input types before the shared 100-example cap so
+        # json/svg/xml are not crowded out by earlier types.
+        examples: list[dict] = []
+        longest = max((len(v) for v in per_type.values()), default=0)
+        for i in range(longest):
+            for t in MAIN_TYPES:
+                if i < len(per_type[t]):
+                    examples.append(per_type[t][i])
         return {
             "repo": self.id,
             "help": help_text,

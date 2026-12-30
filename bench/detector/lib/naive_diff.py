@@ -3,19 +3,18 @@
 import argparse
 import hashlib
 import json
-import subprocess
+import shlex
 import sys
+import tempfile
 import time
+
+from common import run_capture
 
 
 def run(binary, args, stdin, timeout):
-    try:
-        p = subprocess.run([binary, *args], input=stdin.encode(), capture_output=True, timeout=timeout, cwd="/tmp")
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return 124, b"", b"[timeout]"
-    except OSError as exc:
-        return 127, b"", str(exc).encode()
+    with tempfile.TemporaryDirectory(prefix="axiom-naive-") as workdir:
+        rc, out, err, _ = run_capture([binary, *args], stdin=stdin, timeout=timeout, cwd=workdir)
+    return rc, out, err
 
 
 def main():
@@ -27,12 +26,16 @@ def main():
     ap.add_argument("--timeout", type=float, default=2.0)
     a = ap.parse_args()
     t0 = time.monotonic()
-    seed = json.load(open(a.seed_file, encoding="utf-8"))
+    with open(a.seed_file, encoding="utf-8") as fh:
+        seed = json.load(fh)
     examples = seed.get("examples", [])[: a.max_cases]
     diffs = []
     cases = 0
     for i, ex in enumerate(examples):
-        args = ex["args"].split() if ex["args"] else []
+        try:
+            args = shlex.split(ex["args"]) if ex["args"] else []
+        except ValueError:
+            args = ex["args"].split() if ex["args"] else []
         stdin = ex["stdin"]
         o = run(a.original, args, stdin, a.timeout)
         c = run(a.changed, args, stdin, a.timeout)

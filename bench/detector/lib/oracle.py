@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import tempfile
 from typing import Any
 
 from .common import offline_env, run_capture
 
 
 def outcome(binary: str, args: list[str], stdin: str, timeout: float = 2.0) -> tuple[int, bytes, bytes]:
-    rc, out, err, _ = run_capture([binary, *args], stdin=stdin, timeout=timeout, env=offline_env(), cwd="/tmp")
+    with tempfile.TemporaryDirectory(prefix="axiom-oracle-") as workdir:
+        rc, out, err, _ = run_capture([binary, *args], stdin=stdin, timeout=timeout, env=offline_env(), cwd=workdir)
     return rc, out, err
 
 

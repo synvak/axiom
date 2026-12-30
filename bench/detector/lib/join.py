@@ -86,6 +86,8 @@ def build_report(
         t = truth_by_id.get(cid)
         if t is None:
             raise RuntimeError(f"truth missing for {cid}")
+        if t.get("diff_sha256") != change.get("diff_sha256") or t.get("binary_sha256") != change.get("changed_sha256"):
+            raise RuntimeError(f"truth/manifest hash mismatch for {cid}")
         rows = rows_by_change.get(cid, {})
         cmp_info = validate_comparison(change, rows, manifest)
         valid = cmp_info["valid"]
@@ -167,6 +169,8 @@ def build_report(
             generation_stats[rid] = d.get("stats", {})
     e043_examples = []
     for rid in sorted(manifest["repos"]):
+        if len(e043_examples) >= 5:
+            break
         dpath = workspace / "generation" / f"discards_{rid}.json"
         if dpath.is_file():
             for item in load_json(dpath).get("discards", []):
@@ -174,10 +178,17 @@ def build_report(
                     e043_examples.append({"repo": rid, **item})
                     if len(e043_examples) >= 5:
                         break
+    cfg = load_config()
     report = {
         "format": "axiom-detector-bench-report/1",
         "bench_version": manifest["bench_version"],
         "hashes": hashes,
+        "seeds": {
+            "generation": truth_obj.get("generation_seed"),
+            "oracle": cfg.get("oracle", {}).get("seed"),
+            "evaluation": manifest["budget"].get("seed"),
+        },
+        "config_sha256": sha256_file(DETECTOR_DIR / "config.json"),
         "repos": manifest["repos"],
         "axiom": manifest.get("axiom"),
         "behave": manifest.get("behave"),
@@ -210,6 +221,8 @@ def markdown_report(report: dict) -> str:
     lines.append(f"- truth sha256: `{report['hashes']['truth_sha256']}`")
     lines.append(f"- results sha256: `{report['hashes']['results_sha256']}`")
     lines.append(f"- manifest sha256: `{report['hashes']['manifest_sha256']}`")
+    lines.append(f"- config sha256: `{report.get('config_sha256')}`")
+    lines.append(f"- seeds: `{json.dumps(report.get('seeds', {}), sort_keys=True)}`")
     lines.append(f"- budget: `{json.dumps(report['budget'], sort_keys=True)}`")
     lines.append("")
     lines.append("## Summary by method")
@@ -303,9 +316,11 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("truth sha256 does not match pinned TRUTH_SHA256.txt")
     if manifest.get("truth_sha256") != truth_sha:
         raise RuntimeError("truth sha256 does not match manifest truth_sha256")
-    # refuse truth file inside workspace (must stay sealed outside evaluator reach)
+    # refuse truth file inside workspace or product repository (must stay sealed outside evaluator reach)
     if truth_path == workspace or workspace in truth_path.parents:
         raise RuntimeError("truth file must be outside evaluator workspace")
+    if truth_path == PRODUCT_DIR or PRODUCT_DIR in truth_path.parents:
+        raise RuntimeError("truth file must be outside the product repository")
     truth_obj = load_json(truth_path)
 
     report = build_report(manifest, results_obj, truth_obj, workspace, {
@@ -318,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     out_md = Path(args.out_md).expanduser() if args.out_md else workspace / "report.md"
     write_json(out_json, report)
     write_text(out_md, markdown_report(report))
-    for m in ("axiom_current", "axiom_ideas", "naive_script", "behave"):
+    for m in report.get("methods", []):
         mm = report["metrics"][m]
         print(f"{m}: breaking={mm['breaking_detected']}/{mm['breaking']} ({mm['detection_rate_pct']}%) false_alarms={mm['false_alarms']}/{mm['neutral']} no_verdict={mm['no_verdict']} seconds={mm['seconds_total']}")
     print(f"annulled={report['e044']['annulled_count']} report_json={out_json} report_md={out_md}")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -21,7 +22,7 @@ from lib.common import (
     sha256_file,
 )
 from lib.join import build_report, markdown_report, validate_comparison
-from lib.methods import comparison_key
+from lib.methods import behave_spec_dir, comparison_key, detected_from_status, subject_timeout
 from lib.mutations import (
     classify_test_output,
     evaluate_candidate_in_worker,
@@ -52,6 +53,8 @@ def process_is_alive(pid: int, proc_root: Path = Path("/proc")) -> bool:
 FIXTURE_GO = """package main
 
 func Add(a, b int) int { return a + b }
+
+func One() int { return 1 }
 
 func Untested() int { return 100 }
 
@@ -137,6 +140,18 @@ class E043TestRedDiscardTest(unittest.TestCase):
             self.assertEqual(stats["test_red"], 1)
             self.assertFalse((base / "bins" / "red" / "fixturebin").exists())
 
+    def test_gomutate_emits_unique_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = _make_go_fixture(base / "repo")
+            gomutate = _build_gomutate(base / "gomutate")
+            candidates = load_candidates(str(gomutate), str(repo))
+            keys = [(c["file"], c["start"], c["end"], c["new"]) for c in candidates]
+            self.assertEqual(len(keys), len(set(keys)))
+            self.assertTrue(any(c["kind"] == "int" and c["old"] == "1" and c["new"] == "0" for c in candidates))
+            binop = next(c for c in candidates if c["kind"] == "binop:+->-")
+            self.assertEqual(binop["line"], 3)
+
     def test_compile_error_and_timeout_are_not_test_red(self) -> None:
         setup_failed = (
             "FAIL\texample.com/x [setup failed]\n"
@@ -163,20 +178,24 @@ class E044ComparisonKeyTest(unittest.TestCase):
                     "repo": "gron",
                     "original_sha256": "orig-hash",
                     "changed_sha256": "changed-hash",
+                    "diff_sha256": "diff-hash",
                 }
             ],
         }
 
     def _truth(self) -> dict:
         return {
+            "generation_seed": 424242,
             "changes": [
                 {
                     "id": "gron-01",
                     "repo": "gron",
                     "truth": "breaking",
+                    "diff_sha256": "diff-hash",
+                    "binary_sha256": "changed-hash",
                     "mutation": {"kind": "binop:+->-", "file": "main.go", "line": 12},
                 }
-            ]
+            ],
         }
 
     def test_methods_with_different_inputs_are_annulled(self) -> None:
@@ -279,6 +298,71 @@ class E044ComparisonKeyTest(unittest.TestCase):
                 {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
             )
         self.assertEqual(report["metrics"]["naive_script"]["no_verdict"], 1)
+
+
+class BenchContractTest(unittest.TestCase):
+    def test_detected_from_status_keeps_no_verdict_none(self) -> None:
+        self.assertTrue(detected_from_status("needs_decision"))
+        self.assertTrue(detected_from_status("violation"))
+        self.assertFalse(detected_from_status("observed_ok"))
+        self.assertIsNone(detected_from_status("inconclusive"))
+        self.assertIsNone(detected_from_status("error"))
+
+    def test_comparison_key_covers_diff_and_budget(self) -> None:
+        change = {
+            "id": "gron-01",
+            "repo": "gron",
+            "original_sha256": "orig",
+            "changed_sha256": "changed",
+            "diff_sha256": "diff-a",
+        }
+        repo = {"seed_sha256": "seed"}
+        budget = {"max_cases": 10, "seed": 42}
+        base = comparison_key(change, repo, budget)
+        self.assertNotEqual(base, comparison_key({**change, "diff_sha256": "diff-b"}, repo, budget))
+        self.assertNotEqual(base, comparison_key(change, repo, {**budget, "seed": 43}))
+
+    def test_behave_spec_dir_includes_record_directory(self) -> None:
+        self.assertEqual(
+            behave_spec_dir(Path("/work"), "minify", "minify"),
+            Path("/work/behave_specs/minify/record/behave-minify"),
+        )
+
+    def test_subject_timeout_is_shared_margin(self) -> None:
+        self.assertEqual(subject_timeout({"budget": {"per_call_timeout_s": 2}}), 1.75)
+
+    def test_wrapper_reports_hashes_and_rejects_bad_protocol(self) -> None:
+        wrapper = DETECTOR_DIR / "lib" / "wrapper.py"
+        rc, out, err, _ = run_capture(
+            [sys.executable, str(wrapper), "--timeout", "1", "/bin/cat"],
+            stdin='{"args":"","stdin":"hola"}',
+            timeout=5,
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out.decode("utf-8"))
+        self.assertEqual(data["stdout"], "hola")
+        self.assertEqual(data["exit"], 0)
+        self.assertFalse(data["truncated"])
+        self.assertEqual(len(data["stdout_sha256"]), 64)
+        rc_bad, out_bad, _err_bad, _ = run_capture(
+            [sys.executable, str(wrapper), "--timeout", "1", "/bin/cat"],
+            stdin="not-json",
+            timeout=5,
+        )
+        self.assertNotEqual(rc_bad, 0)
+        self.assertEqual(out_bad, b"")
+
+    def test_sealed_guard_rejects_workspace_inside_product_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "producto"
+            workspace = repo / "workspace"
+            sealed = root / "sealed"
+            workspace.mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                ensure_sealed_outside_workspace(workspace, sealed, repo)
+            with self.assertRaises(ValueError):
+                ensure_sealed_outside_workspace(sealed, sealed, repo)
 
 
 class IdeasProbeTest(unittest.TestCase):

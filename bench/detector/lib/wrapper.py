@@ -1,55 +1,111 @@
 #!/usr/bin/env python3
 """AXIOM subject wrapper for the detector bench.
 
-Usage: wrapper.py <subject-binary>
+Usage: wrapper.py [--timeout SECONDS] <subject-binary>
 Reads one strict JSON object from stdin. Accepted shapes:
   {"args": "<shell-like CLI args>", "stdin": "<text>"}
   {"payload": "<JSON string of {args, stdin}>"}
-Writes one JSON object {"exit": int, "stdout": str, "stderr": str} to stdout.
+Writes one JSON object {"exit": int, "stdout": str, "stderr": str, ...} to stdout.
 """
+import hashlib
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 
 MAX_OUTPUT_BYTES = 200_000
-TIMEOUT_S = float(os.environ.get("AXIOM_BENCH_TIMEOUT", "2"))
-SANDBOX = os.environ.get("AXIOM_BENCH_SANDBOX", "/tmp")
 
 
-def decode(data: bytes) -> str:
-    if len(data) > MAX_OUTPUT_BYTES:
-        data = data[:MAX_OUTPUT_BYTES]
-    return data.decode("utf-8", "replace")
+def payload(data: bytes) -> tuple[str, str, bool]:
+    truncated = len(data) > MAX_OUTPUT_BYTES
+    shown = data[:MAX_OUTPUT_BYTES]
+    return shown.decode("utf-8", "replace"), hashlib.sha256(data).hexdigest(), truncated
 
 
-def main() -> None:
-    binary = sys.argv[1]
+def main() -> int:
+    argv = sys.argv[1:]
+    timeout_s = float(os.environ.get("AXIOM_BENCH_TIMEOUT", "2"))
+    if len(argv) >= 2 and argv[0] == "--timeout":
+        try:
+            timeout_s = float(argv[1])
+        except ValueError:
+            print("wrapper: invalid timeout", file=sys.stderr)
+            return 2
+        argv = argv[2:]
+    if not argv:
+        print("wrapper: missing subject binary", file=sys.stderr)
+        return 2
+    binary = argv[0]
     try:
         obj = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("input must be a JSON object")
         if "payload" in obj:
             obj = json.loads(obj["payload"])
-        args = shlex.split(obj.get("args", ""))
-        stdin = obj.get("stdin", "").encode("utf-8")
+        if not isinstance(obj, dict):
+            raise ValueError("payload must decode to a JSON object")
+        raw_args = obj.get("args", "")
+        raw_stdin = obj.get("stdin", "")
+        if not isinstance(raw_args, str) or not isinstance(raw_stdin, str):
+            raise ValueError("args/stdin must be strings")
+        args = shlex.split(raw_args)
+        stdin = raw_stdin.encode("utf-8")
     except Exception as exc:
-        print(json.dumps({"exit": 127, "stdout": "", "stderr": f"bad wrapper input: {exc}"}))
-        return
+        # Protocol errors must never look like a comparable subject result.
+        print(f"wrapper: bad input: {exc}", file=sys.stderr)
+        return 2
+    cwd = os.environ.get("AXIOM_BENCH_SANDBOX") or os.getcwd()
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [binary, *args],
-            input=stdin,
-            cwd=SANDBOX,
-            capture_output=True,
-            timeout=TIMEOUT_S,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            start_new_session=True,
         )
-        out = {"exit": proc.returncode, "stdout": decode(proc.stdout), "stderr": decode(proc.stderr)}
-    except subprocess.TimeoutExpired:
-        out = {"exit": 124, "stdout": "", "stderr": "timeout"}
+        try:
+            out_b, err_b = proc.communicate(input=stdin, timeout=timeout_s)
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            out_b, err_b = b"", b""
+            exit_code = 124
+        out_s, out_h, out_t = payload(out_b)
+        err_s, err_h, err_t = payload(err_b)
+        out = {
+            "exit": exit_code,
+            "stdout": out_s,
+            "stderr": err_s,
+            "stdout_sha256": out_h,
+            "stderr_sha256": err_h,
+            "truncated": out_t or err_t,
+        }
     except OSError as exc:
-        out = {"exit": 127, "stdout": "", "stderr": str(exc)}
+        err_s, err_h, _ = payload(str(exc).encode("utf-8", "replace"))
+        out = {
+            "exit": 127,
+            "stdout": "",
+            "stderr": err_s,
+            "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+            "stderr_sha256": err_h,
+            "truncated": False,
+        }
     sys.stdout.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

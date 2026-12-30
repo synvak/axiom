@@ -21,10 +21,12 @@ from .common import (
     write_text,
 )
 from .methods import (
-    comparison_key,
+    behave_spec_dir,
     run_axiom_variant,
     run_behave,
     run_naive,
+    subject_timeout,
+    verified_comparison_key,
 )
 from .setup_env import (
     DEFAULT_SEALED,
@@ -45,9 +47,39 @@ def resolve_in_workspace(workspace: Path, rel: str) -> Path:
     return p
 
 
+def verify_manifest_hashes(workspace: Path, manifest: dict) -> None:
+    """Verify every pinned input/output hash against the files actually on disk."""
+    for rid, repo in manifest["repos"].items():
+        for rel_key, hash_key in (("seed_file", "seed_sha256"), ("original_bin", "original_sha256")):
+            path = resolve_in_workspace(workspace, repo[rel_key])
+            if not path.is_file():
+                raise RuntimeError(f"missing {rid} {rel_key}: {repo[rel_key]}")
+            if sha256_file(path) != repo[hash_key]:
+                raise RuntimeError(f"{rid} {rel_key} hash mismatch")
+    for tool in ("axiom", "behave"):
+        info = manifest[tool]
+        path = resolve_in_workspace(workspace, info["binary"])
+        if not path.is_file():
+            raise RuntimeError(f"missing {tool} binary: {info['binary']}")
+        if info.get("sha256") and sha256_file(path) != info["sha256"]:
+            raise RuntimeError(f"{tool} binary hash mismatch")
+    for change in manifest["changes"]:
+        for rel_key, hash_key in (
+            ("original_bin", "original_sha256"),
+            ("changed_bin", "changed_sha256"),
+            ("diff_file", "diff_sha256"),
+        ):
+            path = resolve_in_workspace(workspace, change[rel_key])
+            if not path.is_file():
+                raise RuntimeError(f"missing change file: {change['id']} {rel_key}={change[rel_key]}")
+            if sha256_file(path) != change[hash_key]:
+                raise RuntimeError(f"change hash mismatch: {change['id']} {rel_key}")
+
+
 def prepare_behave_specs(workspace: Path, manifest: dict) -> None:
     behave_bin = resolve_in_workspace(workspace, manifest["behave"]["binary"])
     max_cases = str(manifest["budget"]["max_cases"])
+    timeout_ms = str(max(1, round(subject_timeout(manifest) * 1000)))
     for rid, repo in manifest["repos"].items():
         root = workspace / "behave_specs" / rid
         record = root / "record"
@@ -60,12 +92,12 @@ def prepare_behave_specs(workspace: Path, manifest: dict) -> None:
         shutil.copy2(orig_src, target)
         target.chmod(target.stat().st_mode | stat.S_IXUSR)
         rc, out, err, _ = run_capture(
-            [str(behave_bin), "probe", f"./{name}", "--max", max_cases],
+            [str(behave_bin), "probe", f"./{name}", "--max", max_cases, "--timeout", timeout_ms],
             cwd=record,
             timeout=300,
             env=offline_env(),
         )
-        spec_dir = record / f"behave-{name}"
+        spec_dir = behave_spec_dir(workspace, rid, name)
         if rc != 0 or not spec_dir.is_dir():
             raise RuntimeError(
                 f"behave probe failed for {rid}: rc={rc} out={out[-300:]!r} err={err[-300:]!r}"
@@ -74,8 +106,17 @@ def prepare_behave_specs(workspace: Path, manifest: dict) -> None:
 
 def evaluate_task(task: tuple[dict, str], *, workspace: Path, manifest: dict, seeds: dict, eval_root: Path) -> dict:
     change, method = task
-    repo_entry = manifest["repos"][change["repo"]]
-    comp_key = comparison_key(change, repo_entry, manifest["budget"])
+    try:
+        comp_key = verified_comparison_key(workspace, manifest, change)
+    except Exception as exc:
+        return {
+            "method": method,
+            "change_id": change["id"],
+            "comparison_key": "inputs_unverified",
+            "detected": None,
+            "status": "error",
+            "error_text": f"{type(exc).__name__}: {exc}",
+        }
     try:
         if method in ("axiom_current", "axiom_ideas"):
             variant = "current" if method == "axiom_current" else "ideas"
@@ -89,12 +130,11 @@ def evaluate_task(task: tuple[dict, str], *, workspace: Path, manifest: dict, se
                 seed=seeds[change["repo"]],
                 adapter=adapter,
                 eval_root=eval_root,
-                comp_key=comp_key,
             )
         elif method == "naive_script":
-            res = run_naive(change=change, manifest=manifest, workspace=workspace, comp_key=comp_key)
+            res = run_naive(change=change, manifest=manifest, workspace=workspace)
         elif method == "behave":
-            res = run_behave(change=change, manifest=manifest, workspace=workspace, comp_key=comp_key, eval_root=eval_root)
+            res = run_behave(change=change, manifest=manifest, workspace=workspace, eval_root=eval_root)
         else:
             raise ValueError(method)
     except Exception as exc:
@@ -133,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(eval_root)
     eval_root.mkdir(parents=True)
 
+    verify_manifest_hashes(workspace, manifest)
+
     seeds = {}
     for rid, repo in manifest["repos"].items():
         seed_path = resolve_in_workspace(workspace, repo["seed_file"])
@@ -140,18 +182,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if "behave" in methods:
         prepare_behave_specs(workspace, manifest)
-
-    # validate all change paths before starting
-    for change in manifest["changes"]:
-        for key in ("original_bin", "changed_bin", "diff_file"):
-            p = resolve_in_workspace(workspace, change[key])
-            if not p.is_file():
-                raise RuntimeError(f"missing change file: {change['id']} {key}={change[key]}")
-        if sha256_file(resolve_in_workspace(workspace, change["changed_bin"])) != change["changed_sha256"]:
-            raise RuntimeError(f"changed binary hash mismatch: {change['id']}")
-    for rid, repo in manifest["repos"].items():
-        if sha256_file(resolve_in_workspace(workspace, repo["seed_file"])) != repo["seed_sha256"]:
-            raise RuntimeError(f"seed hash mismatch: {rid}")
 
     tasks = [(change, method) for change in manifest["changes"] for method in methods]
     results: list[dict] = []

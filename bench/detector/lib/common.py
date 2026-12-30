@@ -140,9 +140,11 @@ def ensure_sealed_outside_workspace(workspace: Path, sealed: Path, repo: Path | 
     """Refuse a sealed truth directory inside the evaluator workspace or the product repo."""
     w = workspace.resolve()
     s = sealed.resolve()
-    if s == w or w in s.parents:
+    if s == w or w in s.parents or s in w.parents:
         raise ValueError(f"sealed directory must be outside workspace: {s}")
     if repo is not None:
         r = repo.resolve()
+        if w == r or r in w.parents:
+            raise ValueError(f"workspace must be outside the product repository: {w}")
         if s == r or r in s.parents:
             raise ValueError(f"sealed directory must be outside the product repository: {s}")

@@ -191,14 +191,14 @@ def neutral_file_list(adapter: Any, repo_dir: str) -> list[str]:
 def neutral_template(repo_id: str, idx: int) -> tuple[str, str]:
     """Return (operator, added_text) for a semantics-preserving source edit."""
     if idx == 0:
-        return "append-line-comment", f"\n// detector-bench neutral comment {repo_id}-{idx}: documentation only\n"
+        return "append-line-comment", f"\n// documentation note {repo_id}-{idx}\n"
     if idx == 1:
-        return "append-block-comment", f"\n/* detector-bench neutral block comment {repo_id}-{idx} */\n"
+        return "append-block-comment", f"\n/* documentation note {repo_id}-{idx} */\n"
     if idx == 2:
-        return "append-unused-const", f'\nconst _detectorBenchNeutralConst{idx} = "{repo_id}-neutral-{idx}"\n'
+        return "append-unused-const", f'\nconst _benchmarkDocConst{idx} = "{repo_id}-note-{idx}"\n'
     if idx == 3:
-        return "append-unused-var", f"\nvar _detectorBenchNeutralVar{idx} = 42\n"
-    return "append-unused-func", f"\nfunc _detectorBenchNeutralFunc{idx}() int {{ return {idx} }}\n"
+        return "append-unused-var", f"\nvar _benchmarkDocVar{idx} = 42\n"
+    return "append-unused-func", f"\nfunc _benchmarkDocHelper{idx}() int {{ return {idx} }}\n"
 
 
 def build_neutral_changes(
@@ -210,6 +210,7 @@ def build_neutral_changes(
     pending_bins_root: Path,
     count: int,
     test_timeout: float = TEST_RUN_TIMEOUT,
+    oracle_timeout: float = 2.0,
 ) -> tuple[list[dict], list[dict]]:
     """Create `count` semantics-preserving changes; returns (accepted, discards)."""
     accepted: list[dict] = []
@@ -240,7 +241,7 @@ def build_neutral_changes(
                 continue
             pending = pending_bins_root / f"neutral-{idx}" / adapter.binary_name
             build_subject(adapter, worker_copy, str(pending))
-            witness = find_witness(original_bin, str(pending), stable_probes)
+            witness = find_witness(original_bin, str(pending), stable_probes, timeout=oracle_timeout)
             if witness is not None:
                 discards.append({
                     "source": "neutral-template",

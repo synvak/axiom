@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import random
 import shutil
 import sys
 from pathlib import Path
@@ -87,9 +88,11 @@ def generate_repo(
     )
     if not stable:
         raise RuntimeError(f"no stable oracle probes for {rid}")
+    random.Random(int(oracle_cfg["seed"])).shuffle(stable)
     write_json(sealed / "oracle" / f"{rid}_probes.json", {
         "format": "axiom-detector-bench-oracle/1",
         "repo": rid,
+        "seed": oracle_cfg["seed"],
         "all_probes": len(all_probes),
         "stable_probes": len(stable),
         "probes": stable,
@@ -119,9 +122,11 @@ def generate_repo(
         "timeout": 0,
         "other_error": 0,
         "unproven_discard": 0,
+        "duplicate_discard": 0,
         "dropped_quota": 0,
         "breaking_accepted": 0,
     }
+    accepted_diff_hashes: set[str] = set()
     idx = 0
     with cf.ThreadPoolExecutor(max_workers=nworkers) as pool:
         while len(accepted_breaking) < target and stats["tested"] < max_tested:
@@ -165,7 +170,20 @@ def generate_repo(
                     continue
                 stats["green"] += 1
                 pending_dir = Path(r["binary"]).parent
+                diff_sha = sha256_text(r["diff"])
                 if r.get("witness") is not None and len(accepted_breaking) < target and file_counts.get(c["file"], 0) < max_per_file:
+                    if diff_sha in accepted_diff_hashes:
+                        stats["duplicate_discard"] += 1
+                        discards.append({
+                            "candidate_index": c["index"],
+                            "file": c["file"],
+                            "line": c["line"],
+                            "kind": c["kind"],
+                            "status": "duplicate_diff",
+                        })
+                        shutil.rmtree(pending_dir, ignore_errors=True)
+                        continue
+                    accepted_diff_hashes.add(diff_sha)
                     file_counts[c["file"]] = file_counts.get(c["file"], 0) + 1
                     accepted_breaking.append({
                         "source": "automatic-mutation",
@@ -207,6 +225,7 @@ def generate_repo(
         workspace / "bins" / rid / "pending",
         neutral_count,
         test_timeout=test_timeout,
+        oracle_timeout=float(oracle_cfg["timeout_s"]),
     )
     discards.extend(neutral_discards)
     stats["neutral_accepted"] = len(accepted_neutral)

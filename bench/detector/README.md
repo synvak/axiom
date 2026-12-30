@@ -101,15 +101,18 @@ and refuse to run otherwise.
 | Free tool | `behave` `0.1.8`, release asset SHA-256 `98eee8b1…` |
 | Generation seed | `424242`; 20 breaking + 5 neutral per repo, max 4 accepted per file, max 5000 candidates/repo, 8 workers, 30 s test timeout |
 | Oracle seed | `7`; stability runs `3`; per-probe timeout `2 s` |
-| Evaluation budget | `max_cases=100`, `seed=42`, `per_call_timeout_s=2`, AXIOM `deadline_ms=120000`, `max_invocations=10000` |
+| Evaluation budget | `max_cases=100`, `seed=42`, `per_call_timeout_s=2` (shared effective subject timeout `1.75 s`, below AXIOM's 2 s attempt limit), AXIOM `deadline_ms=120000`, `max_invocations=10000` |
 
 `gomutate` emits deterministic AST-level candidates (operators, integer/string
-literals, booleans, `++`/`--`, assignment operators) over non-test `.go` files.
-Mutation selection order is a deterministic hash of
-`generation_seed:repo:candidate`; final change IDs/order are a deterministic
-hash of `generation_seed:repo:diff` only. Builds use `-trimpath
--buildvcs=false`, so changed binary hashes do not depend on the worker copy
-path. `setup.json` records the Go/Python toolchain versions.
+literals, booleans, `++`/`--`, assignment operators) over non-test `.go` files;
+identical `(file, span, replacement)` candidates are deduplicated, and the
+generator also rejects duplicate accepted diffs by SHA-256. Mutation selection
+order is a deterministic hash of `generation_seed:repo:candidate`; final change
+IDs/order are a deterministic hash of `generation_seed:repo:diff` only. Stable
+oracle probes are deterministically shuffled with the oracle seed. Builds use
+`-trimpath -buildvcs=false`, so changed binary hashes do not depend on the
+worker copy path. `setup.json` records the Go/Python toolchain versions and
+pinned binary hashes (`config.json` pins the AXIOM and behave binaries).
 
 Generated outputs in the workspace:
 
@@ -154,6 +157,10 @@ truth is outside the workspace.
   pre-written pass criterion).
 - Detection uses a shared budget (cases/seed/corpus); it measures observed
   behavioral differences over generated cases, not equivalence proofs.
+- `behave` probes the original binary itself with the shared `max_cases` and
+  effective per-case timeout; its CLI has no external seed-corpus input, so
+  rows record `seed_corpus_used: false` while still sharing the change
+  binaries and budget contract.
 - Adapter lines in the report are a coarse maintenance-cost indicator
   (`naive_diff.py`; `behave_runner.py`; `wrapper.py + methods.py +
   adapters/base.py + adapters/<repo>.py` for AXIOM variants).

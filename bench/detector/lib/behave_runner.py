@@ -4,9 +4,9 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
-import time
+
+from common import run_capture
 
 
 def main():
@@ -26,49 +26,39 @@ def main():
         os.link(a.changed_bin, target)
     except OSError:
         shutil.copy2(a.changed_bin, target)
-    t0 = time.monotonic()
+    rc, out_b, err_b, elapsed = run_capture(
+        [a.behave_bin, "diff", a.spec_dir, "--impl", f"./{a.binary_name}", "--json"],
+        cwd=a.run_dir,
+        timeout=a.timeout,
+    )
+    raw = out_b.decode("utf-8", "replace")
     try:
-        p = subprocess.run(
-            [a.behave_bin, "diff", a.spec_dir, "--impl", f"./{a.binary_name}", "--json"],
-            cwd=a.run_dir,
-            capture_output=True,
-            timeout=a.timeout,
-        )
-        raw = p.stdout.decode("utf-8", "replace")
-        try:
-            data = json.loads(raw)
-            fail = int(data.get("fail", 0))
-            error = int(data.get("error", 0))
-            passed = int(data.get("pass", 0))
-            skip = int(data.get("skip", 0))
-            status = "diff" if fail > 0 else ("error" if error > 0 else "same")
-            out = {
-                "method": "behave",
-                "detected": fail > 0,
-                "status": status,
-                "pass": passed,
-                "fail": fail,
-                "skip": skip,
-                "error": error,
-                "exit": p.returncode,
-                "seconds": round(time.monotonic() - t0, 4),
-            }
-        except Exception as exc:
-            out = {
-                "method": "behave",
-                "detected": None,
-                "status": "error",
-                "error_text": f"bad behave json: {exc}; raw={raw[-300:]}",
-                "exit": p.returncode,
-                "seconds": round(time.monotonic() - t0, 4),
-            }
-    except subprocess.TimeoutExpired:
+        data = json.loads(raw)
+        fail = int(data.get("fail", 0))
+        error = int(data.get("error", 0))
+        passed = int(data.get("pass", 0))
+        skip = int(data.get("skip", 0))
+        status = "diff" if fail > 0 else ("error" if error > 0 else "same")
+        detected = True if fail > 0 else (None if error > 0 else False)
+        out = {
+            "method": "behave",
+            "detected": detected,
+            "status": status,
+            "pass": passed,
+            "fail": fail,
+            "skip": skip,
+            "error": error,
+            "exit": rc,
+            "seconds": round(elapsed, 4),
+        }
+    except Exception as exc:
         out = {
             "method": "behave",
             "detected": None,
-            "status": "timeout",
-            "exit": 124,
-            "seconds": round(time.monotonic() - t0, 4),
+            "status": "error",
+            "error_text": f"bad behave json: {exc}; raw={raw[-300:]}; stderr={err_b.decode('utf-8', 'replace')[-300:]}",
+            "exit": rc,
+            "seconds": round(elapsed, 4),
         }
     sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
 
