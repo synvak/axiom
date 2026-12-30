@@ -1,9 +1,9 @@
 {
   "format": "progress/1",
-  "active": "0.2.1",
+  "active": "0.2.2",
   "status": "in_progress",
-  "last_verified": "0.2.0",
-  "revision": "feat/f03-application-services",
+  "last_verified": "0.2.1",
+  "revision": "main (c9b4384)",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -29,7 +29,8 @@
     "Round 20 (2026-12-30): 0.2.0/F02 CLOSED after PR #1 (F02), PR #2 (dogfooding, 162 tests, external review APTO) and PR #3 docs all merged with green main CI; F03 started on feat/f03-application-services with Ficha 021 (0.2.1): five shared application operations with closed DTOs in app/services.blood (compare_implementations, find_counterexample, list_unresolved_decisions, verify_behavior, explain_difference), CLI compare/resolve/verify wired to them, E041/E042 + service tests (166/166 cold), CI hardened (pinned checkout SHA, concurrency, timeouts, BLOOD_NO_VERDICT_CACHE, tracked JSON validation, dogfood CLI smoke, release checksum verify)",
     "Round 21 external review PR #4 on 29ee7fd: NO APTO 0C/0A/4M/3B (REV8-M01..M04, B01..B03) -> all fixed in working tree with regression tests: witness/primary validation + original_case_id, real resolve --out emission-failure E042 with byte-identical reloadable events.json, explain_difference Option<str> root/nested/None coverage, shared apply_expectation_table + active-rule E041 parity, CI cancellation only non-main + mktemp/trap/json validation smoke, release binary-vs-tag check, uniform pub fn + wired explain CLI; check ok, lint 0 findings, test 169/169 cold, build ok, local smoke ok",
     "Round 22 external re-review PR #4 on 8f9cbe4: NO APTO 0C/0A/1M/2B (REV9-M01 explain verification/1 false-green in recorded/store paths, REV9-B01 help/comment, REV9-B02 smoke dogfood_store cleanup) -> all fixed in working tree with regression test for both explain paths (exit 4), help_text updated, R11/M03 comment restored, dogfood_store inside smoke_dir 0700; check ok, lint 0 findings, test 170/170 cold, build ok",
-    "Round 23 external re-review PR #4 on bde2f46 (REV10, Gemini Neon Medium): APTO 0C/0A/0M/0B; REV9-M01/B01/B02 verified closed by code, tests and black-box (explain --recorded verification/1 exit 4, explain --store --run with active rule coverage exit 0 explain/1, help includes explain, dogfood_store inside trapped smoke_dir 0700); check ok, lint 0 findings, test 170/170 cold, build ok; GitHub Actions CI green on bde2f46"
+    "Round 23 external re-review PR #4 on bde2f46 (REV10, Gemini Neon Medium): APTO 0C/0A/0M/0B; REV9-M01/B01/B02 verified closed by code, tests and black-box (explain --recorded verification/1 exit 4, explain --store --run with active rule coverage exit 0 explain/1, help includes explain, dogfood_store inside trapped smoke_dir 0700); check ok, lint 0 findings, test 170/170 cold, build ok; GitHub Actions CI green on bde2f46",
+    "Round 24 (2026-12-30): PR #4 (Ficha 021, 0.2.1) merged into main as c9b4384 after Round 23 APTO and green CI; 0.2.1 CLOSED. Roadmap re-read after 30-12 update (fases/F03.md, fases/INDICE.md, ADR-037..042): Ficha 022 (0.2.2) is now the detector measurement bench (ADR-037), not MCP; MCP moves to F04 (0.3.2-0.4.0) after real human approval (0.3.1, ADR-042); F03 continues 0.2.3..0.2.9 then 0.3.0 blind exam; HANDOFF/progress/README/CHANGELOG updated to the new roadmap"
   ],
   "open_questions": [],
   "external_gates": [
@@ -38,7 +39,8 @@
     "PR #1 CI green and merged into main as 35af454",
     "PR #2 dogfooding CI green and merged into main as 46e2d10 (external re-review APTO on 908c631; REV7-B01 fixed in d8f378d)",
     "0.2.0 closed on main 23464f1 with F02 complete, dogfooding merged and CI green; REV5-B01 deferred as future non-blocking improvement",
-    "External re-review PR #4 on bde2f46: APTO 0C/0A/0M/0B; CI green"
+    "External re-review PR #4 on bde2f46: APTO 0C/0A/0M/0B; CI green",
+    "PR #4 (Ficha 021, 0.2.1) CI green and merged into main as c9b4384 after Round 23 external APTO 0C/0A/0M/0B"
   ],
-  "next_action": "Merge PR #4 (Ficha 021, 0.2.1) into main, verify main CI green, then continue F03 at Ficha 022 (0.2.2 MCP profile and stdio transport). REV5-B01 remains future non-blocking; local-only telemetry wrapper lives outside the repo and is never uploaded."
+  "next_action": "Start Ficha 022 (0.2.2 detector measurement bench, ADR-037) under the 30-12 roadmap: outside Blood, generate ~50 automatic test-green changes in two non-exam repositories with sealed truth, then compare at equal budget AXIOM current vs AXIOM with altered examples + change words as closed list vs comparison script vs comparable free tool; if ideas do not gain ~20 points, rethink before programming. Acceptance E043/E044. Then 0.2.3..0.2.9 and 0.3.0 blind exam. REV5-B01 remains future non-blocking; local-only telemetry wrapper lives outside the repo and is never uploaded."
 }
