@@ -1,0 +1,52 @@
+{
+  "format": "axiom-detector-bench-config/1",
+  "bench_version": "0.2.2",
+  "axiom": {
+    "version": "0.2.1",
+    "code_commit": "c9b43845728e393a9d42c4f56553d5f402cf4170",
+    "binary_sha256": "9b9d033d88e14e6a3ffc7b6b9e0d7721c33a4288bfc4c5ee802bc84c13278ee8"
+  },
+  "budget": {
+    "max_cases": 100,
+    "seed": 42,
+    "per_call_timeout_s": 2,
+    "axiom_deadline_ms": 120000,
+    "axiom_max_invocations": 10000
+  },
+  "generation": {
+    "seed": 424242,
+    "breaking_per_repo": 20,
+    "neutral_per_repo": 5,
+    "max_per_file": 4,
+    "max_candidates_tested": 7000,
+    "workers": 12,
+    "test_timeout_s": 30
+  },
+  "oracle": {
+    "seed": 7,
+    "stability_runs": 3,
+    "timeout_s": 2
+  },
+  "repos": [
+    {
+      "id": "gron",
+      "url": "https://github.com/tomnomnom/gron",
+      "commit": "88a6234ea2d0c487090988182ad9a7cdf6def924",
+      "binary_name": "gron",
+      "license": "MIT"
+    },
+    {
+      "id": "minify",
+      "url": "https://github.com/tdewolff/minify",
+      "commit": "326bee204d6b2ace4549db15a75d7fd68247754f",
+      "binary_name": "minify",
+      "license": "MIT"
+    }
+  ],
+  "behave": {
+    "version": "0.1.8",
+    "asset_url": "https://github.com/emirmrkaljevic/behave/releases/download/v0.1.8/behave_0.1.8_linux_amd64.tar.gz",
+    "asset_sha256": "98eee8b133640b06979c924c371f904cfcded25d25ad2781badccb0ee88aac65",
+    "binary_sha256": "ea3558f91a4e89695da96ff4e8faaf810758624e01eba251ff2b1bd27939e687"
+  }
+}

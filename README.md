@@ -150,7 +150,9 @@ Pull requests and `main` pushes run `.github/workflows/ci.yml`, including the
 release package dry-run (same packaging and out-of-tree install smoke) and,
 when `bench/detector/` exists, the Python detector-bench self-checks. The
 release helper scripts under `.github/scripts/` are covered by stubbed
-`gh`/`git`/`curl` regression tests executed right after checkout.
+`gh`/`git`/`curl` regression tests executed right after checkout. The detector
+measurement bench, its sealed-truth workflow and reproduction commands live in
+[`bench/detector/README.md`](bench/detector/README.md).
 
 ## Usage
 
