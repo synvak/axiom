@@ -26,7 +26,8 @@ axiom compare \
 AXIOM compare · scope=inventario · status=needs_decision · exit=1
 counts: planned=2 ok=1 needs_decision=1 violation=0 inconclusive=0 skipped=0 attempts=12
 coverage: tried=2 of 2 possible (exact) remaining=0 · exhausted=yes · incomplete=no
-campaign: generator=ax-gen-2 · seed=42 · schema_sha256=sha256:... · binaries=... · search_attempts=4
+campaign: generator=ax-gen-3 · seed=42 · schema_sha256=sha256:... · binaries=... · search_attempts=4
+boundaries: planned=2 · tested=2 · omitted=0 · truncated=no
 case 'case_1': needs_decision (no winner selected)
   input: {"events":[{"order_id":42,"quantity":3},{"order_id":42,"quantity":3}],"initial_stock":10}
   partition [old_inv] => {"stock":4}
@@ -60,7 +61,7 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 - **Majority is not truth:** If 2 agents return `4` and 1 returns `7`, AXIOM reports `needs_decision` (`exit 1`) and never votes a winner.
 - **Errors are never equality:** If two subjects both crash, time out, or emit malformed JSON, AXIOM reports `inconclusive` (`exit 3`), never `observed_ok`.
 - **Zero-loss strict JSON (`strict-int-v1`):** Rejects duplicate object keys even via Unicode escapes (`{"a":1,"\u0061":2}`), floats (`1.0`, `1e0`), integers outside ±(2⁵³−1), UTF-8 BOM, lone surrogates, and unbounded nesting.
-- **Reproducible & offline:** Seeded generation (`ax-gen-2` SplitMix64 stream with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion; `--generator ax-gen-1` reproduces legacy campaigns), self-identifying campaign evidence (generator, seed, schema and binary SHA-256 fingerprints) with honest tried/explored coverage, separate single-execution search and 3-attempt empirical confirmation (every candidate finding plus a deterministic control sample; an unreproduced finding stays inconclusive and search alone never yields green), canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, optional inert seed corpus from tests/docs with provenance and deterministic alteration rounds (`--corpus`), and zero network/LLM/cloud dependencies.
+- **Reproducible & offline:** Seeded generation (`ax-gen-3` default: deterministic ordered boundary corpus for free text limits, valid neighbours, weird characters, optional absence/presence pairs and disjoint alternatives, then SplitMix64 exploration with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion; `--generator ax-gen-1`/`ax-gen-2` reproduce legacy campaigns), self-identifying campaign evidence (generator, seed, schema and binary SHA-256 fingerprints) with honest tried/explored/boundary coverage, separate single-execution search and 3-attempt empirical confirmation (every candidate finding plus a deterministic control sample; an unreproduced finding stays inconclusive and search alone never yields green), `ax-domain-1` free text (`minLength`/`maxLength`), optional object properties and disjoint `oneOf`/`anyOf` alternatives, canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, optional inert seed corpus from tests/docs with provenance and deterministic alteration rounds (`--corpus`), and zero network/LLM/cloud dependencies.
 
 ## Installation & Build
 
@@ -170,7 +171,10 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 
 # Compare two registered binaries over a bounded ax-domain-1 schema.
 # Live compare requires the operator's own --scope/--domain; new campaigns use
-# ax-gen-2 by default (pass --generator ax-gen-1 only to reproduce old campaigns).
+# ax-gen-3 (boundary corpus + seeded exploration) by default; pass --generator
+# ax-gen-1 or ax-gen-2 only to reproduce old campaigns. ax-domain-1 supports
+# free text via minLength/maxLength, optional properties (required subset) and
+# pairwise-disjoint oneOf/anyOf alternatives.
 axiom compare \
   --old old_inv --new new_inv \
   --scope inventario --domain orders-1 \

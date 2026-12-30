@@ -156,8 +156,8 @@ test "r11_m04_ax_gen_1_vector_and_domain_cardinality" {
     assert domain_cardinality_saturated(arr_spec) == 7u64
     let obj_spec = DomainSpec.Object {
         props: [
-            PropSpec { name: "a", spec: DomainSpec.Bool }
-            PropSpec { name: "b", spec: DomainSpec.Bool }
+            PropSpec { name: "a", spec: DomainSpec.Bool, required: true }
+            PropSpec { name: "b", spec: DomainSpec.Bool, required: true }
         ]
     }
     assert domain_cardinality_saturated(obj_spec) == 4u64

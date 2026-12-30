@@ -4,6 +4,7 @@ namespace axiom
 pub struct PropSpec {
     pub name: str
     pub spec: DomainSpec
+    pub required: bool
 }
 
 @derive(Eq)
@@ -12,8 +13,10 @@ pub enum DomainSpec {
     Bool
     Int { min: i64, max: i64 }
     StrEnum { values: Vec<str> }
+    StrFree { min_len: u64, max_len: u64 }
     Array { item: Box<DomainSpec>, min_items: u64, max_items: u64 }
     Object { props: Vec<PropSpec> }
+    Alternative { branches: Vec<DomainSpec> }
 }
 
 @derive(Eq, Show)
@@ -22,21 +25,24 @@ pub struct DomainError {
     pub message: str
 }
 
-// Ficha 023: explicit generator identifiers. ax-gen-1 stays reproducible forever for
-// old campaigns; new campaigns use ax-gen-2 unless the operator asks for ax-gen-1.
+// Ficha 023/027: explicit generator identifiers. ax-gen-1/ax-gen-2 stay reproducible
+// forever for old campaigns; new campaigns use ax-gen-3 unless the operator selects one.
 pub const GENERATOR_AX_GEN_1: str = "ax-gen-1"
 pub const GENERATOR_AX_GEN_2: str = "ax-gen-2"
+pub const GENERATOR_AX_GEN_3: str = "ax-gen-3"
 
 @derive(Copy, Eq, Show)
 pub enum GeneratorKind {
     AxGen1
     AxGen2
+    AxGen3
 }
 
 pub fn generator_kind_tag(kind: GeneratorKind) -> str {
     match kind {
         .AxGen1 => GENERATOR_AX_GEN_1
         .AxGen2 => GENERATOR_AX_GEN_2
+        .AxGen3 => GENERATOR_AX_GEN_3
     }
 }
 
@@ -46,6 +52,9 @@ pub fn parse_generator_kind(raw: str) -> Option<GeneratorKind> {
     }
     if raw == GENERATOR_AX_GEN_2 {
         return .Some(.AxGen2)
+    }
+    if raw == GENERATOR_AX_GEN_3 {
+        return .Some(.AxGen3)
     }
     .None
 }
@@ -100,6 +109,45 @@ priv fn parse_spec_node(v: Value, path: str, is_root: bool, depth: u64) -> Domai
                     }
                 }
             }
+            let one_of = obj_field(entries, "oneOf")
+            let any_of = obj_field(entries, "anyOf")
+            if one_of is .Some(_) || any_of is .Some(_) {
+                if one_of is .Some(_) && any_of is .Some(_) {
+                    fail dom_err(path, "schema node cannot combine 'oneOf' and 'anyOf'")
+                }
+                let keyword = if one_of is .Some(_) { "oneOf" } else { "anyOf" }
+                check_domain_keys(entries, ["title", "description", keyword.clone()], is_root, path)?
+                let raw_branches = match one_of {
+                    .Some(sv_one) => sv_one
+                    .None => match any_of {
+                        .Some(sv_any) => sv_any
+                        .None => Value.Null
+                    }
+                }
+                let .Array(branch_vals) = raw_branches else {
+                    fail dom_err(path, "'$keyword' must be an array")
+                }
+                if branch_vals.len() == 0 {
+                    fail dom_err(path, "'$keyword' must be non-empty")
+                }
+                if branch_vals.len() > 16u64 {
+                    fail dom_err(path, "'$keyword' supports at most 16 alternatives")
+                }
+                let branches: Vec<DomainSpec> = []
+                for bv in branch_vals {
+                    let branch_path = "${path}{$keyword}:${branches.len()}"
+                    let bs = parse_spec_node(bv, branch_path, false, depth + 1)?
+                    branches.push(move bs)
+                }
+                for i in 0..branches.len() {
+                    for j in (i + 1u64)..branches.len() {
+                        if !specs_disjoint(branches[i], branches[j]) {
+                            fail dom_err(path, "alternative branches must be pairwise disjoint in ax-domain-1")
+                        }
+                    }
+                }
+                return DomainSpec.Alternative { branches: move branches }
+            }
             let .Some(type_v) = obj_field(entries, "type") else {
                 fail dom_err(path, "missing required keyword 'type'")
             }
@@ -126,32 +174,43 @@ priv fn parse_spec_node(v: Value, path: str, is_root: bool, depth: u64) -> Domai
                 return DomainSpec.Int { min: mn, max: mx }
             }
             if tname == "string" {
-                check_domain_keys(entries, ["title", "description", "type", "enum"], is_root, path)?
-                let .Some(ev) = obj_field(entries, "enum") else {
-                    fail dom_err(path, "string domain requires finite 'enum'")
-                }
-                let vals: Vec<str> = []
-                let seen: Set<str> = Set.new()
-                match ev {
-                    .Array(items) => {
-                        if items.len() == 0 {
-                            fail dom_err(path, "string 'enum' must be non-empty")
-                        }
-                        for it in items {
-                            match it {
-                                .Str(s) => {
-                                    if !seen.insert(s.clone()) {
-                                        fail dom_err(path, "duplicate value '$s' in string enum")
+                check_domain_keys(entries, ["title", "description", "type", "enum", "minLength", "maxLength"], is_root, path)?
+                if obj_field(entries, "enum") is .Some(ev) {
+                    if obj_field(entries, "minLength") is .Some(_) || obj_field(entries, "maxLength") is .Some(_) {
+                        fail dom_err(path, "string cannot combine 'enum' with minLength/maxLength")
+                    }
+                    let vals: Vec<str> = []
+                    let seen: Set<str> = Set.new()
+                    match ev {
+                        .Array(items) => {
+                            if items.len() == 0 {
+                                fail dom_err(path, "string 'enum' must be non-empty")
+                            }
+                            for it in items {
+                                match it {
+                                    .Str(s) => {
+                                        if !seen.insert(s.clone()) {
+                                            fail dom_err(path, "duplicate value '$s' in string enum")
+                                        }
+                                        vals.push(s.clone())
                                     }
-                                    vals.push(s.clone())
+                                    _ => fail dom_err(path, "string enum entries must be strings")
                                 }
-                                _ => fail dom_err(path, "string enum entries must be strings")
                             }
                         }
+                        _ => fail dom_err(path, "'enum' must be an array")
                     }
-                    _ => fail dom_err(path, "'enum' must be an array")
+                    return DomainSpec.StrEnum { values: move vals }
                 }
-                return DomainSpec.StrEnum { values: move vals }
+                let mn = expect_dom_int(entries, "minLength", path)?
+                let mx = expect_dom_int(entries, "maxLength", path)?
+                if mn < 0 || mx < 0 || mx > MAX_STRING_BYTES.to_i64() {
+                    fail dom_err(path, "string minLength/maxLength must be within 0..65536")
+                }
+                if mn > mx {
+                    fail dom_err(path, "string minLength ($mn) exceeds maxLength ($mx)")
+                }
+                return DomainSpec.StrFree { min_len: mn.to_u64(), max_len: mx.to_u64() }
             }
             if tname == "array" {
                 check_domain_keys(entries, ["title", "description", "type", "items", "minItems", "maxItems"], is_root, path)?
@@ -193,6 +252,7 @@ priv fn parse_spec_node(v: Value, path: str, is_root: bool, depth: u64) -> Domai
                     fail dom_err(path, "object domain requires 'required'")
                 }
                 let req_set: Set<str> = Set.new()
+                let req_names: Vec<str> = []
                 match req_v {
                     .Array(ritems) => {
                         for ri in ritems {
@@ -201,6 +261,7 @@ priv fn parse_spec_node(v: Value, path: str, is_root: bool, depth: u64) -> Domai
                                     if !req_set.insert(rs.clone()) {
                                         fail dom_err(path, "duplicate entry '$rs' in required")
                                     }
+                                    req_names.push(rs.clone())
                                 }
                                 _ => fail dom_err(path, "'required' entries must be strings")
                             }
@@ -211,17 +272,17 @@ priv fn parse_spec_node(v: Value, path: str, is_root: bool, depth: u64) -> Domai
                 let props: Vec<PropSpec> = []
                 match props_v {
                     .Object(pentries) => {
-                        let sorted = sorted_entries(pentries)
-                        if sorted.len() != req_set.len() {
-                            fail dom_err(path, "all object properties must be listed in 'required' in ax-domain-1")
-                        }
-                        for pe in sorted {
-                            if !req_set.contains(pe.key) {
-                                let k = pe.key
-                                fail dom_err(path, "property '$k' is missing from 'required'")
+                        for rn in req_names {
+                            if obj_field(pentries, rn) is .None {
+                                let k = rn
+                                fail dom_err(path, "required property '$k' is not listed in properties")
                             }
+                        }
+                        let sorted = sorted_entries(pentries)
+                        for pe in sorted {
+                            let is_req = req_set.contains(pe.key)
                             let pspec = parse_spec_node(pe.value, join_pointer(path, pe.key), false, depth + 1)?
-                            props.push(PropSpec { name: pe.key.clone(), spec: move pspec })
+                            props.push(PropSpec { name: pe.key.clone(), spec: move pspec, required: is_req })
                         }
                     }
                     _ => fail dom_err(path, "'properties' must be an object")
@@ -232,6 +293,166 @@ priv fn parse_spec_node(v: Value, path: str, is_root: bool, depth: u64) -> Domai
             fail dom_err(path, "unsupported type '$tname'")
         }
         _ => fail dom_err(path, "domain schema node must be a JSON object")
+    }
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 128u8 || b > 191u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn str_free_accepts(s: str, min_len: u64, max_len: u64) -> bool {
+    if s.len() > MAX_STRING_BYTES {
+        return false
+    }
+    let n = utf8_char_count(s)
+    n >= min_len && n <= max_len
+}
+
+priv fn prop_by_name(props: [PropSpec], name: str) -> Option<PropSpec> {
+    for p in props {
+        if p.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+// Conservative static disjointness for alternative branches: only pairs proven to
+// have no common value are accepted, keeping union cardinality exact and generation
+// deterministic without overlap ambiguity. Alternatives on either side are expanded so
+// nested alternatives cannot hide overlapping branches.
+priv fn specs_disjoint(a: DomainSpec, b: DomainSpec) -> bool {
+    match a {
+        .Alternative { branches: ab } => {
+            for ba in ab {
+                if !specs_disjoint(ba, b) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => match b {
+            .Alternative { branches: bb } => {
+                for bbranch in bb {
+                    if !specs_disjoint(a, bbranch) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => specs_disjoint_leaf(a, b)
+        }
+    }
+}
+
+priv fn specs_disjoint_leaf(a: DomainSpec, b: DomainSpec) -> bool {
+    match a {
+        .Null => match b {
+            .Null => false
+            _ => true
+        }
+        .Bool => match b {
+            .Bool => false
+            _ => true
+        }
+        .Int { min: amin, max: amax } => match b {
+            .Int { min: bmin, max: bmax } => amax < bmin || bmax < amin
+            _ => true
+        }
+        .StrEnum { values: av } => match b {
+            .StrEnum { values: bv } => {
+                for x in av {
+                    for y in bv {
+                        if x == y {
+                            return false
+                        }
+                    }
+                }
+                true
+            }
+            .StrFree { min_len, max_len } => {
+                for x in av {
+                    if str_free_accepts(x, min_len, max_len) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => true
+        }
+        .StrFree { min_len: amin, max_len: amax } => match b {
+            .StrFree { min_len: bmin, max_len: bmax } => amax < bmin || bmax < amin
+            .StrEnum { values: bv } => {
+                for y in bv {
+                    if str_free_accepts(y, amin, amax) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => true
+        }
+        .Array { item: ai, min_items: amin, max_items: amax } => match b {
+            .Array { item: bi, min_items: bmin, max_items: bmax } => {
+                let lo = if amin > bmin { amin } else { bmin }
+                let hi = if amax < bmax { amax } else { bmax }
+                if lo > hi {
+                    return true
+                }
+                if lo >= 1u64 && specs_disjoint(ai.view(), bi.view()) {
+                    return true
+                }
+                false
+            }
+            _ => true
+        }
+        .Object { props: ap } => match b {
+            .Object { props: bp } => {
+                for pa in ap {
+                    if !pa.required {
+                        continue
+                    }
+                    match prop_by_name(bp, pa.name) {
+                        .None => return true
+                        .Some(pb) => {
+                            if specs_disjoint(pa.spec, pb.spec) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                for pb in bp {
+                    if !pb.required {
+                        continue
+                    }
+                    match prop_by_name(ap, pb.name) {
+                        .None => return true
+                        .Some(pa) => {
+                            if specs_disjoint(pa.spec, pb.spec) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            _ => true
+        }
+        .Alternative { branches: ab } => {
+            for ba in ab {
+                if !specs_disjoint(ba, b) {
+                    return false
+                }
+            }
+            true
+        }
     }
 }
 
@@ -304,6 +525,10 @@ priv fn max_bytes_for_spec(spec: DomainSpec) -> u64 {
             }
             worst
         }
+        .StrFree { max_len, .. } => {
+            // Worst case is one 6-byte JSON escape per Unicode code point plus quotes.
+            sat_add_bytes(sat_mul_bytes(max_len, 6), 2)
+        }
         .Array { item, max_items, .. } => {
             let child_max = max_bytes_for_spec(item.get())
             // '[' + ']' + elements + one comma between consecutive elements
@@ -326,6 +551,16 @@ priv fn max_bytes_for_spec(spec: DomainSpec) -> u64 {
             }
             total
         }
+        .Alternative { branches } => {
+            let worst: u64 = 0
+            for b in branches {
+                let n = max_bytes_for_spec(b)
+                if n > worst {
+                    worst = n
+                }
+            }
+            worst
+        }
     }
 }
 
@@ -335,6 +570,7 @@ priv fn max_nodes_for_spec(spec: DomainSpec) -> u64 {
         .Bool => 1
         .Int { .. } => 1
         .StrEnum { .. } => 1
+        .StrFree { .. } => 1
         .Array { item, max_items, .. } => {
             let child_max = max_nodes_for_spec(item.get())
             sat_add_u64(1, sat_mul_u64(max_items, child_max))
@@ -345,6 +581,16 @@ priv fn max_nodes_for_spec(spec: DomainSpec) -> u64 {
                 total = sat_add_u64(total, max_nodes_for_spec(p.spec))
             }
             total
+        }
+        .Alternative { branches } => {
+            let worst: u64 = 0
+            for b in branches {
+                let n = max_nodes_for_spec(b)
+                if n > worst {
+                    worst = n
+                }
+            }
+            worst
         }
     }
 }
@@ -408,6 +654,20 @@ priv fn domain_cardinality_saturated(spec: DomainSpec) -> u64 {
         .StrEnum { values } => {
             if values.len() >= DOMAIN_CARDINALITY_CAP { DOMAIN_CARDINALITY_CAP } else { values.len() }
         }
+        .StrFree { min_len, max_len } => {
+            // 1,112,064 Unicode scalar values per code point. Exact up to length 1;
+            // any range reaching length 2 saturates above the cardinality cap.
+            let scalars: u64 = 1112064u64
+            if min_len > max_len {
+                0
+            } else if max_len == 0 {
+                1
+            } else if max_len == 1 {
+                if min_len == 0 { sat_add_card(1, scalars) } else { scalars }
+            } else {
+                DOMAIN_CARDINALITY_CAP
+            }
+        }
         .Array { item, min_items, max_items } => {
             let item_card = domain_cardinality_saturated(item.view())
             let total: u64 = 0
@@ -425,7 +685,19 @@ priv fn domain_cardinality_saturated(spec: DomainSpec) -> u64 {
         .Object { props } => {
             let total: u64 = 1
             for p in props {
-                total = sat_mul_card(total, domain_cardinality_saturated(p.spec))
+                let prop_card = domain_cardinality_saturated(p.spec)
+                if p.required {
+                    total = sat_mul_card(total, prop_card)
+                } else {
+                    total = sat_mul_card(total, sat_add_card(1u64, prop_card))
+                }
+            }
+            total
+        }
+        .Alternative { branches } => {
+            let total: u64 = 0
+            for b in branches {
+                total = sat_add_card(total, domain_cardinality_saturated(b))
             }
             total
         }
@@ -459,6 +731,7 @@ priv fn ax_gen_new_kind(seed: u64, kind: GeneratorKind) -> AxGen {
     match kind {
         .AxGen1 => AxGen { kind: .AxGen1, state: seed & 4294967295u64 }
         .AxGen2 => AxGen { kind: .AxGen2, state: seed }
+        .AxGen3 => AxGen { kind: .AxGen3, state: seed }
     }
 }
 
@@ -526,7 +799,7 @@ priv fn ax_gen2_below(mut g: AxGen, span: u64) -> u64 {
 // for larger spans; ax-gen-2 uses a mixed 64-bit stream. The remainder-zero case
 // accepts every word (threshold 2^32 or 2^64).
 priv fn ax_gen_below(mut g: AxGen, span: u64) -> u64 {
-    if g.kind == .AxGen2 {
+    if g.kind == .AxGen2 || g.kind == .AxGen3 {
         return ax_gen2_below(mut g, span)
     }
     if span <= 1u64 {
@@ -592,6 +865,34 @@ priv fn gen_node(spec: DomainSpec, mut rng: AxGen, bias: u64) -> Value {
             let idx = ax_gen_below(mut rng, values.len())
             Value.Str(values[idx].clone())
         }
+        .StrFree { min_len, max_len } => {
+            let len = if bias == 0 {
+                min_len
+            } else if bias == 1 {
+                max_len
+            } else {
+                let span_full = (max_len - min_len) + 1u64
+                let span = if span_full > 65u64 { 65u64 } else { span_full }
+                min_len + ax_gen_below(mut rng, span)
+            }
+            let alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-\"\\\n\t"
+            let s = ""
+            if bias == 0 {
+                for _ in 0..len {
+                    s.push("a")
+                }
+            } else if bias == 1 {
+                for _ in 0..len {
+                    s.push("z")
+                }
+            } else {
+                for _ in 0..len {
+                    let idx = ax_gen_below(mut rng, alpha.len())
+                    s.push(alpha[idx..(idx + 1u64)])
+                }
+            }
+            Value.Str(move s)
+        }
         .Array { item, min_items, max_items } => {
             let count = if bias == 0 {
                 min_items
@@ -611,10 +912,53 @@ priv fn gen_node(spec: DomainSpec, mut rng: AxGen, bias: u64) -> Value {
         .Object { props } => {
             let entries: Vec<ObjectEntry> = []
             for p in props {
-                let val = gen_node(p.spec, mut rng, bias)
-                entries.push(ObjectEntry { key: p.name.clone(), value: move val })
+                if p.required {
+                    let val = gen_node(p.spec, mut rng, bias)
+                    entries.push(ObjectEntry { key: p.name.clone(), value: move val })
+                } else if bias == 0 {
+                    // Absence is the structural minimum for optional properties.
+                } else if bias == 1 {
+                    let val = gen_node(p.spec, mut rng, 1u64)
+                    entries.push(ObjectEntry { key: p.name.clone(), value: move val })
+                } else {
+                    let card = domain_cardinality_saturated(p.spec)
+                    let include = if card < DOMAIN_CARDINALITY_CAP {
+                        ax_gen_below(mut rng, card + 1u64) != 0u64
+                    } else {
+                        ax_gen_below(mut rng, 2u64) == 1u64
+                    }
+                    if include {
+                        let val = gen_node(p.spec, mut rng, 2u64)
+                        entries.push(ObjectEntry { key: p.name.clone(), value: move val })
+                    }
+                }
             }
             Value.Object(move entries)
+        }
+        .Alternative { branches } => {
+            if bias == 0 {
+                return gen_node(branches[0], mut rng, 0u64)
+            }
+            if bias == 1 {
+                return gen_node(branches[branches.len() - 1u64], mut rng, 1u64)
+            }
+            let total: u64 = 0
+            for b in branches {
+                total = sat_add_card(total, domain_cardinality_saturated(b))
+            }
+            if total < DOMAIN_CARDINALITY_CAP {
+                let pick = ax_gen_below(mut rng, total)
+                let acc: u64 = 0
+                for b in branches {
+                    let c = domain_cardinality_saturated(b)
+                    if pick < acc + c {
+                        return gen_node(b, mut rng, 2u64)
+                    }
+                    acc += c
+                }
+            }
+            let idx = ax_gen_below(mut rng, branches.len())
+            gen_node(branches[idx], mut rng, 2u64)
         }
     }
 }
@@ -627,7 +971,47 @@ priv fn generate_candidate(spec: DomainSpec, mut gen: AxGen, ordinal: u64) -> Va
     gen_node(spec, mut gen, bias)
 }
 
+// ax-gen-3: deterministic boundary corpus first (absence, limits, neighbours, weird
+// text, pairs of options), then the seeded SplitMix64 exploration stream deduplicated
+// against the boundary corpus and previous draws. ax-gen-1/ax-gen-2 stay unchanged.
+priv fn generate_case_value_ax_gen3(spec: DomainSpec, seed: u64, index: u64) -> Value {
+    let plan = boundary_plan(spec)
+    if index < plan.candidates.len() {
+        return plan.candidates[index].value.clone()
+    }
+    let gen = ax_gen_new_kind(seed, .AxGen3)
+    let seen: Set<str> = Set.new()
+    for c in plan.candidates {
+        let _ = seen.insert(canonical_json(c.value))
+    }
+    let target_random = index - plan.candidates.len()
+    let found: u64 = 0
+    let attempts: u64 = 0
+    let limit = 20u64 * (index + 1u64) + 100u64
+    // If exploration cannot find the requested novel draw, stay inside the domain
+    // with a valid boundary exemplar (callers deduplicate and count omitted cases).
+    let fallback = if plan.candidates.len() > 0u64 { plan.candidates[0].value.clone() } else { Value.Null }
+    let running = true
+    while attempts < limit && running {
+        let cand = gen_node(spec, mut gen, 2u64)
+        attempts += 1u64
+        let canon = canonical_json(cand)
+        if canon.len() <= MAX_JSON_BYTES && seen.insert(canon) {
+            if found == target_random {
+                fallback = cand
+                running = false
+            } else {
+                found += 1u64
+            }
+        }
+    }
+    fallback
+}
+
 priv fn generate_case_value_with(spec: DomainSpec, seed: u64, generator: GeneratorKind, index: u64) -> Value {
+    if generator == .AxGen3 {
+        return generate_case_value_ax_gen3(spec, seed, index)
+    }
     let gen = ax_gen_new_kind(seed, generator)
     let v = Value.Null
     for k in 0..(index + 1) {
@@ -681,6 +1065,12 @@ priv fn validate_against_domain(spec: DomainSpec, v: Value) -> bool {
                 _ => false
             }
         }
+        .StrFree { min_len, max_len } => {
+            match v {
+                .Str(s) => str_free_accepts(s, min_len, max_len)
+                _ => false
+            }
+        }
         .Array { item, min_items, max_items } => {
             match v {
                 .Array(elems) => {
@@ -700,15 +1090,26 @@ priv fn validate_against_domain(spec: DomainSpec, v: Value) -> bool {
         .Object { props } => {
             match v {
                 .Object(entries) => {
-                    let sorted = sorted_entries(entries)
-                    if sorted.len() != props.len() {
-                        return false
-                    }
-                    for i in 0..props.len() {
-                        if sorted[i].key != props[i].name {
+                    let seen_keys: Set<str> = Set.new()
+                    for e in entries {
+                        if !seen_keys.insert(e.key.clone()) {
                             return false
                         }
-                        if !validate_against_domain(props[i].spec, sorted[i].value) {
+                        let found = false
+                        for p in props {
+                            if p.name == e.key {
+                                found = true
+                                if !validate_against_domain(p.spec, e.value) {
+                                    return false
+                                }
+                            }
+                        }
+                        if !found {
+                            return false
+                        }
+                    }
+                    for p in props {
+                        if p.required && !seen_keys.contains(p.name) {
                             return false
                         }
                     }
@@ -716,6 +1117,15 @@ priv fn validate_against_domain(spec: DomainSpec, v: Value) -> bool {
                 }
                 _ => false
             }
+        }
+        .Alternative { branches } => {
+            let matched: u64 = 0
+            for b in branches {
+                if validate_against_domain(b, v) {
+                    matched += 1u64
+                }
+            }
+            matched == 1u64
         }
     }
 }

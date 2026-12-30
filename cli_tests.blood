@@ -1433,7 +1433,7 @@ test "f03_023_ax_gen_2_text_report_coverage_and_generator_selection" {
         assert out.stdout.contains("coverage: tried=4 of 4 possible (exact) remaining=0")
         assert out.stdout.contains("exhausted=yes")
         assert out.stdout.contains("incomplete=no")
-        assert out.stdout.contains("campaign: generator=ax-gen-2")
+        assert out.stdout.contains("campaign: generator=ax-gen-3")
         assert out.stdout.contains("seed=42")
         assert out.stdout.contains("schema_sha256=sha256:")
         assert out.stdout.contains("binaries=c1=")
@@ -1646,7 +1646,7 @@ test "f03_023_store_campaign_evidence_inspect_replay_and_verify" {
             assert false
             return
         }
-        assert obj_field(camp, "generator") == .Some(Value.Str("ax-gen-2"))
+        assert obj_field(camp, "generator") == .Some(Value.Str("ax-gen-3"))
         assert obj_field(camp, "seed") == .Some(Value.Int(42))
         let schema_sha = match obj_field(camp, "schema_sha256") {
             .Some(.Str(s)) => s
@@ -1683,7 +1683,7 @@ test "f03_023_store_campaign_evidence_inspect_replay_and_verify" {
         ])
         assert ins_text.exit_code == EXIT_OK
         assert ins_text.stdout.contains("coverage: tried=4 of 4 possible (exact) remaining=0")
-        assert ins_text.stdout.contains("campaign: generator=ax-gen-2")
+        assert ins_text.stdout.contains("campaign: generator=ax-gen-3")
         assert ins_text.stdout.contains("seed=42")
         assert ins_text.stdout.contains("schema_sha256=sha256:")
         assert ins_text.stdout.contains("binaries=c1=")
@@ -1697,7 +1697,7 @@ test "f03_023_store_campaign_evidence_inspect_replay_and_verify" {
         assert rep_text.exit_code == EXIT_OK
         assert rep_text.stdout.contains("processes_spawned=0")
         assert rep_text.stdout.contains("coverage: tried=4 of 4 possible (exact) remaining=0")
-        assert rep_text.stdout.contains("campaign: generator=ax-gen-2")
+        assert rep_text.stdout.contains("campaign: generator=ax-gen-3")
         assert rep_text.stdout.contains("seed=42")
 
         // Verification evidence carries the verified binary fingerprint and coverage.

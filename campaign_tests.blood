@@ -668,7 +668,7 @@ test "e045_ax_gen_2_two_bools_yield_all_four_combinations" {
             assert false
             return
         }
-        assert cov.generator == .Some("ax-gen-2")
+        assert cov.generator == .Some("ax-gen-3")
         assert cov.seed == .Some(42u64)
         assert cov.requested == 10u64
         assert cov.target == 4u64

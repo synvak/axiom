@@ -120,6 +120,8 @@ pub struct CampaignEvidence {
     // tests/docs inputs alongside the approved cases.
     pub corpus_sha256: Option<str> = .None
     pub corpus_cases: Option<u64> = .None
+    // Ficha 027 / ADR-008: ax-gen-3 boundary corpus accounting (planned/tested/omitted).
+    pub boundaries: Option<BoundaryCoverage> = .None
 }
 
 // Ficha 025: the stable confirmation profile (ADR-013) is the only source of verdicts.
