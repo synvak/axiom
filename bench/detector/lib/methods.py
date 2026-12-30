@@ -217,7 +217,7 @@ def run_naive(*, change: dict, manifest: dict, workspace: Path) -> dict:
     script = Path(__file__).with_name("naive_diff.py").resolve()
     seed_path = workspace / manifest["repos"][change["repo"]]["seed_file"]
     cmd = [
-        "python3", str(script),
+        sys.executable, str(script),
         "--original", str((workspace / change["original_bin"]).resolve()),
         "--changed", str((workspace / change["changed_bin"]).resolve()),
         "--seed-file", str(seed_path.resolve()),
@@ -249,22 +249,24 @@ def run_naive(*, change: dict, manifest: dict, workspace: Path) -> dict:
 
 
 def run_behave(*, change: dict, manifest: dict, workspace: Path, eval_root: Path) -> dict:
+    budget = manifest["budget"]
     comp_key = verified_comparison_key(workspace, manifest, change)
     behave_bin = str((workspace / manifest["behave"]["binary"]).resolve())
     repo = manifest["repos"][change["repo"]]
     spec_dir = behave_spec_dir(workspace, change["repo"], repo["binary_name"])
     runner = Path(__file__).with_name("behave_runner.py").resolve()
     run_dir = eval_root / "behave" / change["id"]
+    behave_timeout = budget["axiom_deadline_ms"] / 1000.0
     cmd = [
-        "python3", str(runner),
+        sys.executable, str(runner),
         "--behave-bin", behave_bin,
         "--spec-dir", str(spec_dir.resolve()),
         "--changed-bin", str((workspace / change["changed_bin"]).resolve()),
         "--binary-name", repo["binary_name"],
         "--run-dir", str(run_dir.resolve()),
-        "--timeout", "120",
+        "--timeout", str(behave_timeout),
     ]
-    rc, out, err, elapsed = run_capture(cmd, cwd=workspace, timeout=180, env=offline_env())
+    rc, out, err, elapsed = run_capture(cmd, cwd=workspace, timeout=behave_timeout + 60.0, env=offline_env())
     result: dict[str, Any] = {
         "method": "behave",
         "change_id": change["id"],

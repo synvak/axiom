@@ -76,7 +76,10 @@ def build_report(
     methods = results_obj["methods"]
     rows_by_change: dict[str, dict[str, dict]] = {}
     for r in results_obj["results"]:
-        rows_by_change.setdefault(r["change_id"], {})[r["method"]] = r
+        by_method = rows_by_change.setdefault(r["change_id"], {})
+        if r["method"] in by_method:
+            raise RuntimeError(f"duplicate result row for {r['change_id']} {r['method']}")
+        by_method[r["method"]] = r
     truth_by_id = {t["id"]: t for t in truth_obj["changes"]}
 
     per_change: list[dict] = []
