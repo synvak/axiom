@@ -322,7 +322,6 @@ priv fn run_live_campaign_with_evidence_full(
     // with fewer values than requested adjusts the target and proves exhaustion.
     let target_info = effective_generation_target(spec, num_cases)
     let target = target_info.0
-    let proven_exhausted = target_info.1
     let per_case = subject_ids.len() * 3
     let essential_cap = target * per_case
     if max_invocations > MAX_CONFIGURABLE_INVOCATIONS {
@@ -512,7 +511,9 @@ priv fn run_live_campaign_with_evidence_full(
         generation_requested: num_cases
         generation_target: target
         generation_attempts: generation_attempts
-        generation_exhausted: proven_exhausted
+        // Only announce proven exhaustion after every planned unique input was
+        // actually generated: an incomplete or shortened campaign never proves it.
+        generation_exhausted: target_info.1 && !generation_incomplete && skipped == 0
         generation_incomplete: generation_incomplete
     }
 }
