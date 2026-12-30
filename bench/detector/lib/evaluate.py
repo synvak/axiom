@@ -33,6 +33,7 @@ from .setup_env import (
     DEFAULT_WORKSPACE,
     PRODUCT_DIR,
     adapter_for,
+    build_subjectwrap,
     load_config,
 )
 
@@ -104,16 +105,18 @@ def prepare_behave_specs(workspace: Path, manifest: dict) -> None:
             )
 
 
-def evaluate_task(task: tuple[dict, str], *, workspace: Path, manifest: dict, seeds: dict, eval_root: Path) -> dict:
-    change, method = task
+def evaluate_task(task: tuple[dict, str, int], *, workspace: Path, manifest: dict, seeds: dict, eval_root: Path) -> dict:
+    change, method, seed = task
     try:
-        comp_key = verified_comparison_key(workspace, manifest, change)
+        comp_key = verified_comparison_key(workspace, manifest, change, seed=seed)
     except Exception as exc:
         return {
             "method": method,
             "change_id": change["id"],
+            "seed": seed,
             "comparison_key": "inputs_unverified",
             "detected": None,
+            "confirmed": None,
             "status": "error",
             "error_text": f"{type(exc).__name__}: {exc}",
         }
@@ -130,6 +133,7 @@ def evaluate_task(task: tuple[dict, str], *, workspace: Path, manifest: dict, se
                 seed=seeds[change["repo"]],
                 adapter=adapter,
                 eval_root=eval_root,
+                seed_value=seed,
             )
         elif method == "naive_script":
             res = run_naive(change=change, manifest=manifest, workspace=workspace)
@@ -141,13 +145,16 @@ def evaluate_task(task: tuple[dict, str], *, workspace: Path, manifest: dict, se
         res = {
             "method": method,
             "change_id": change["id"],
+            "seed": seed,
             "comparison_key": comp_key,
             "detected": None,
+            "confirmed": None,
             "status": "error",
             "error_text": f"{type(exc).__name__}: {exc}",
         }
     res.setdefault("method", method)
     res.setdefault("change_id", change["id"])
+    res.setdefault("seed", seed)
     res.setdefault("comparison_key", comp_key)
     return res
 
@@ -157,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace", default=os.environ.get("AXIOM_BENCH_WORKDIR", str(DEFAULT_WORKSPACE)))
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--methods", default=",".join(METHOD_ORDER))
+    ap.add_argument("--seeds", default="", help="comma-separated AXIOM evaluation seeds; default=official manifest seed")
     args = ap.parse_args(argv)
     workspace = Path(args.workspace).expanduser().resolve()
     if workspace == PRODUCT_DIR or PRODUCT_DIR in workspace.parents:
@@ -185,33 +193,51 @@ def main(argv: list[str] | None = None) -> int:
     if "behave" in methods:
         prepare_behave_specs(workspace, manifest)
 
-    tasks = [(change, method) for change in manifest["changes"] for method in methods]
+    official_seed = int(manifest["budget"]["seed"])
+    if args.seeds.strip():
+        eval_seeds = sorted(dict.fromkeys(int(x.strip()) for x in args.seeds.split(",") if x.strip()))
+    else:
+        cfg = load_config()
+        eval_cfg = cfg.get("evaluation_seeds", [])
+        eval_seeds = sorted(dict.fromkeys([official_seed, *[int(x) for x in eval_cfg]]))
+    if official_seed not in eval_seeds:
+        eval_seeds = sorted([official_seed, *eval_seeds])
+    build_subjectwrap(workspace)
+
+    tasks = []
+    for change in manifest["changes"]:
+        for method in methods:
+            seeds_for_method = eval_seeds if method in ("axiom_current", "axiom_ideas") else [official_seed]
+            for seed in seeds_for_method:
+                tasks.append((change, method, seed))
     results: list[dict] = []
     with cf.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futs = [pool.submit(evaluate_task, t, workspace=workspace, manifest=manifest, seeds=seeds, eval_root=eval_root) for t in tasks]
         for fut in futs:
             results.append(fut.result())
     method_pos = {m: i for i, m in enumerate(METHOD_ORDER)}
-    results.sort(key=lambda r: (r["change_id"], method_pos.get(r["method"], 99)))
+    results.sort(key=lambda r: (r["change_id"], method_pos.get(r["method"], 99), r.get("seed", official_seed)))
 
     frozen = {
         "format": "axiom-detector-bench-results/1",
         "bench_version": manifest["bench_version"],
         "manifest_sha256": sha256_file(manifest_path),
         "methods": methods,
+        "evaluation_seeds": eval_seeds,
         "results": results,
     }
     results_path = workspace / "results.json"
     write_json(results_path, frozen)
     results_sha = sha256_file(results_path)
     write_text(workspace / "results.sha256", f"{results_sha}  results.json\n")
-    print(f"frozen {len(results)} results; results sha256={results_sha}")
+    print(f"frozen {len(results)} results; seeds={eval_seeds}; results sha256={results_sha}")
     for m in methods:
-        rows = [r for r in results if r["method"] == m]
-        det = sum(1 for r in rows if r.get("detected") is True)
-        err = sum(1 for r in rows if r.get("detected") is None)
+        rows = [r for r in results if r["method"] == m and r.get("seed", official_seed) == official_seed]
+        det = sum(1 for r in rows if r.get("confirmed", r.get("detected")) is True)
+        official = sum(1 for r in rows if r.get("detected") is True)
+        err = sum(1 for r in rows if r.get("confirmed", r.get("detected")) is None)
         secs = sum(float(r.get("seconds", 0) or 0) for r in rows)
-        print(f"  {m}: detected={det}/{len(rows)} no_verdict={err} total_seconds={secs:.1f}")
+        print(f"  {m}: confirmed={det}/{len(rows)} official_detected={official} no_verdict={err} total_seconds={secs:.1f} (seed {official_seed})")
     return 0
 
 
