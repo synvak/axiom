@@ -1998,6 +1998,7 @@ test "f03_024_e048_temp_dir_message_normalized_no_false_alarm" {
         let body = "#!/bin/sh\n/bin/cat >/dev/null\npwd\npwd >&2\nexit 0\n"
         std.sys.write_text("target/f03_024_pwd_a.sh", body)?
         std.sys.write_text("target/f03_024_pwd_b.sh", body)?
+        std.sys.write_text("target/f03_024_e048_schema.json", "{\"type\":\"boolean\"}")?
         for p in ["target/f03_024_pwd_a.sh", "target/f03_024_pwd_b.sh"] {
             let ch = std.sys.command("chmod")
             std.sys.arg(mut ch, "+x")
@@ -2012,7 +2013,7 @@ test "f03_024_e048_temp_dir_message_normalized_no_false_alarm" {
             "compare", "--old", "a", "--new", "b",
             "--scope", "tests", "--domain", "f03-024",
             "--profile", "full-program-v1",
-            "--schema", "target/f03_024_bool_schema.json",
+            "--schema", "target/f03_024_e048_schema.json",
             "--catalog", "target/f03_024_e048_catalog.json",
             "--cases", "1", "--seed", "42", "--format", "json",
         ])
