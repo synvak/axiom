@@ -12,6 +12,7 @@ Until `1.0.0`, version numbers represent internal verified milestones; external 
 - **Round 23 external re-review (PR #4, `bde2f46`):** **APTO** 0C/0A/0M/0B (`REV9-M01`, `REV9-B01`, `REV9-B02` verified closed by code, tests and black-box); GitHub Actions CI green.
 - **Round 21 external review fixes (PR #4):** `REV8-M01..M04` and `REV8-B01..B03` closed with regression tests: validated counterexample witnesses/primary cases and `original_case_id`, real emission-failure E042, `first_diff_path: Option<str>` distinguishing root/nested/absent diffs, shared `apply_expectation_table` projection with active-rule E041 parity, uniform `pub fn` boundary with wired `explain`, CI cancellation isolation and release tag/version guard.
 - **0.2.0 closed:** F02 verified and merged (PR #1/#2/#3, main `23464f1`, 162 tests at closure), dogfooding external review APTO; `REV5-B01` remains a future non-blocking improvement.
+- **0.2.1 closed:** PR #4 merged into `main` (`c9b4384`) after Round 23 external APTO and green CI. Roadmap updated 2026-12-30 (`fases/F03.md`, `ADR-037..042`): next is Ficha 022 (0.2.2 detector measurement bench), MCP moves to F04.
 
 ## [0.2.0] - 2026-12-29
 ### Added (Dogfooding harness, 0.2.x experiment)
