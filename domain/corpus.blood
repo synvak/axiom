@@ -12,6 +12,7 @@ pub const MAX_CORPUS_FILE_BYTES: u64 = 1048576
 pub const MAX_CORPUS_TOTAL_BYTES: u64 = 16777216
 pub const MAX_CORPUS_DEPTH: u64 = 16
 pub const MAX_CORPUS_VALUES: u64 = 4096
+pub const MAX_CORPUS_EXTRACTION_ATTEMPTS: u64 = 4096
 pub const MAX_CORPUS_REFERENCES: u64 = 16
 pub const MAX_CORPUS_REFERENCE_BYTES: u64 = 512
 pub const MAX_MUTATIONS_PER_PARENT: u64 = 8
@@ -42,11 +43,13 @@ pub struct CorpusConfig {
 }
 
 // Ficha 026: deterministic upper bound of corpus-derived cases that a config can add
-// (seeds + alteration candidates within max_cases and rounds).
+// (seeds + alteration candidates within max_cases and rounds). With rounds > 0 the
+// approved base cases can also be altered when extraction finds no seeds, so the
+// full max_cases bound applies even for an empty corpus.
 pub fn corpus_max_added_cases(c: CorpusConfig) -> u64 {
     let seeds = c.extraction.seeds.len()
     let capped_seeds = if seeds < c.max_cases { seeds } else { c.max_cases }
-    if c.rounds == 0 || seeds == 0 {
+    if c.rounds == 0 {
         return capped_seeds
     }
     c.max_cases
@@ -96,6 +99,16 @@ priv fn ascii_lower(s: str) -> str {
         out.push_byte(ascii_lower_byte(s.byte(i)))
     }
     out.to_str() ?? ""
+}
+
+priv fn corpus_path_has_control(rel: str) -> bool {
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn basename_of(path: str) -> str {
@@ -342,7 +355,7 @@ priv fn value_ok_for_corpus(spec: DomainSpec, v: Value) -> bool {
     validate_against_domain(spec, v)
 }
 
-priv fn collect_text_values(spec: DomainSpec, content: str) -> Vec<(Value, u64)> {
+priv fn collect_text_values(spec: DomainSpec, content: str) -> (Vec<(Value, u64)>, bool) {
     let out: Vec<(Value, u64)> = []
     let composite = spec_is_composite(spec)
     let trimmed = content.trim()
@@ -360,14 +373,16 @@ priv fn collect_text_values(spec: DomainSpec, content: str) -> Vec<(Value, u64)>
         }
     }
     if whole_consumed {
-        return out
+        return (out, false)
     }
     let i: u64 = 0
     let attempts: u64 = 0
-    while i < content.len() && out.len() < MAX_CORPUS_VALUES {
+    let exhausted = false
+    while i < content.len() && out.len() < MAX_CORPUS_VALUES && attempts < MAX_CORPUS_EXTRACTION_ATTEMPTS {
         let b = content.byte(i)
         let advance: u64 = 1u64
         if b == 123u8 || b == 91u8 {
+            attempts += 1u64
             match find_matching_json_span(content, i) {
                 .Some(end) => {
                     if end - i <= MAX_JSON_BYTES {
@@ -385,7 +400,8 @@ priv fn collect_text_values(spec: DomainSpec, content: str) -> Vec<(Value, u64)>
                 }
                 .None => {}
             }
-        } else if b == 34u8 && attempts < 4096u64 {
+        } else if b == 34u8 {
+            attempts += 1u64
             match find_string_span(content, i) {
                 .Some(end) => {
                     if end - i <= MAX_STRING_BYTES + 2u64 {
@@ -416,6 +432,7 @@ priv fn collect_text_values(spec: DomainSpec, content: str) -> Vec<(Value, u64)>
                     && p != 95u8 && p != 46u8
             }
             if prev_ok {
+                attempts += 1u64
                 let j = i + 1u64
                 let token_end = i
                 let stop = false
@@ -447,7 +464,10 @@ priv fn collect_text_values(spec: DomainSpec, content: str) -> Vec<(Value, u64)>
         }
         i += advance
     }
-    out
+    if attempts >= MAX_CORPUS_EXTRACTION_ATTEMPTS && i < content.len() && out.len() < MAX_CORPUS_VALUES {
+        exhausted = true
+    }
+    (out, exhausted)
 }
 
 priv fn with_reference(references: Vec<str>, r: str) -> Vec<str> {
@@ -514,8 +534,10 @@ pub fn extract_corpus(raw_root: str, spec: DomainSpec) -> CorpusExtraction needs
             skipped = skipped + 1
             continue
         }
-        if fe.rel.len() > 200u64 {
+        if fe.rel.len() > 200u64 || corpus_path_has_control(fe.rel) {
             skipped = skipped + 1
+            hasher.update(fe.rel)
+            hasher.update("\u{0}skipped")
             continue
         }
         let st_f = try { std.sys.Fs.lstat(fe.abs)? } catch {
@@ -546,7 +568,10 @@ pub fn extract_corpus(raw_root: str, spec: DomainSpec) -> CorpusExtraction needs
         hasher.update(content)
         hasher.update("\u{0}")
 
-        let found = collect_text_values(spec, content)
+        let (found, attempts_exhausted) = collect_text_values(spec, content)
+        if attempts_exhausted {
+            truncated = true
+        }
         for pair in found {
             if extracted >= MAX_REPORT_COUNT {
                 truncated = true
@@ -562,9 +587,11 @@ pub fn extract_corpus(raw_root: str, spec: DomainSpec) -> CorpusExtraction needs
                 extracted = extracted + 1u64
             } else if seeds.len() < MAX_CORPUS_VALUES {
                 let refs = with_reference([], ref)
-                canonical_index.insert(canon, seeds.len())
-                seeds.push(CorpusSeed { value: move v, references: move refs })
-                extracted = extracted + 1u64
+                if refs.len() > 0 {
+                    canonical_index.insert(canon, seeds.len())
+                    seeds.push(CorpusSeed { value: move v, references: move refs })
+                    extracted = extracted + 1u64
+                }
             } else {
                 truncated = true
             }

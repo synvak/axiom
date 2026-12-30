@@ -821,6 +821,23 @@ priv fn tried_with_skipped_overflows(tried: u64, skipped: u64) -> bool {
     tried > u64.MAX - skipped
 }
 
+// Ficha 026 / I07: imported corpus provenance must reference cases that actually
+// exist in the recording before it is persisted or presented as trusted coverage.
+pub fn corpus_matches_recording(c: CorpusEvidence, rec: Recording) -> bool {
+    if c.case_origins.len() > rec.cases.len() {
+        return false
+    }
+    for origin in c.case_origins {
+        let found = for rc in rec.cases {
+            if rc.id == origin.case_id { break true }
+        } else { false }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
 priv fn parse_corpus_evidence_value(v: Value) -> Option<CorpusEvidence> {
     let .Object(entries) = v else {
         return .None
@@ -886,6 +903,14 @@ priv fn parse_corpus_evidence_value(v: Value) -> Option<CorpusEvidence> {
         || mutated > cases
     {
         return .None
+    }
+    if rounds == 0u64 && mutated > 0u64 {
+        return .None
+    }
+    if cases > unique {
+        if cases - unique > mutated {
+            return .None
+        }
     }
     let truncated = match obj_field(entries, "truncated") {
         .Some(.Bool(b)) => b

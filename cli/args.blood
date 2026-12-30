@@ -453,6 +453,18 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             .None => []
         }
         let stored_skipped = if is_verification { 0 } else { rec.skipped }
+        // Ficha 026 / I07: imported corpus provenance is untrusted until every origin
+        // case id is proven to exist in the actual recording.
+        let meta_corpus_valid = match loaded.meta {
+            .Some(m) => match m.corpus.clone() {
+                .Some(c) => corpus_matches_recording(c, rec)
+                .None => true
+            }
+            .None => true
+        }
+        if !meta_corpus_valid {
+            return rejected("invalid recording metadata: corpus case origin not found in recording")
+        }
         let imported_campaign: Option<CampaignEvidence> = match loaded.meta {
             .Some(m) => match m.campaign.clone() {
                 .Some(c) => {
@@ -600,7 +612,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     let .Some(old_id) = old_subj else {
-        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> [--profile strict-int-v1|full-program-v1] --schema <path> --catalog <path>'")
+        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> [--profile strict-int-v1|full-program-v1] --schema <path> --catalog <path> [--corpus <path> [--corpus-rounds 0..8] [--corpus-cases 1..100000]]'")
     }
     let .Some(new_id) = new_subj else {
         return rejected("live compare requires '--new <id>'")
@@ -2188,6 +2200,13 @@ priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     }
     let .Some(rec) = parse_any_evidence_recording(raw) else {
         return rejected("stored evidence payload is invalid")
+    }
+    let meta_corpus_valid = match meta.corpus.clone() {
+        .Some(c) => corpus_matches_recording(c, rec)
+        .None => true
+    }
+    if !meta_corpus_valid {
+        return rejected("stored evidence metadata: corpus case origin not found in recording")
     }
     let is_verification = parse_verification_recording(raw).is_some()
     let mode = if is_verification { "verify" } else { "compare" }

@@ -103,6 +103,10 @@ def adapter_lines(method: str, repo_id: str) -> int:
         total += len(inspect.getsourcelines(methods_mod.run_axiom_variant)[0])
         if wrapper_go.is_file():
             total += count_lines(wrapper_go)
+        if method == "axiom_corpus":
+            corpus_fixture = DETECTOR_DIR / "lib" / "corpus_fixture.py"
+            if corpus_fixture.is_file():
+                total += count_lines(corpus_fixture)
     return total
 
 

@@ -18,13 +18,14 @@ from pathlib import Path
 
 from lib.adapters.base import RepoAdapter, build_ideas_probes, extract_change_words
 from lib.common import (
+    count_lines,
     ensure_sealed_outside_workspace,
     run_capture,
     sha256_file,
     sha256_tree,
 )
 from lib.corpus_fixture import materialize
-from lib.join import build_report, markdown_report, validate_comparison
+from lib.join import adapter_lines, build_report, markdown_report, validate_comparison
 from lib.methods import (
     behave_spec_dir,
     comparison_key,
@@ -578,6 +579,17 @@ class CorpusFixtureTest(unittest.TestCase):
 
 
 class BenchContractTest(unittest.TestCase):
+    def test_axiom_corpus_adapter_lines_include_corpus_fixture(self) -> None:
+        fixture_lines = count_lines(DETECTOR_DIR / "lib" / "corpus_fixture.py")
+        self.assertEqual(
+            adapter_lines("axiom_corpus", "gron"),
+            adapter_lines("axiom_current", "gron") + fixture_lines,
+        )
+        self.assertEqual(
+            adapter_lines("axiom_corpus", "minify"),
+            adapter_lines("axiom_current", "minify") + fixture_lines,
+        )
+
     def test_detected_from_status_keeps_no_verdict_none(self) -> None:
         self.assertTrue(detected_from_status("needs_decision"))
         self.assertTrue(detected_from_status("violation"))

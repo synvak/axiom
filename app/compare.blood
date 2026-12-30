@@ -714,6 +714,11 @@ priv fn run_live_campaign_with_evidence_core(
         .None => 0u64
     }
     let max_planned_target = base_target + max_corpus_cases
+    // Ficha 025 / ADR-038: the control-sample decision uses the fixed upper-bound
+    // target reserved by preflight (base_target when there is no corpus), so runtime
+    // confirmation attempts can never exceed the reserved essential budget when the
+    // actual corpus plan grows after the base cases start.
+    let control_sample_target = max_planned_target
     // Ficha 025 / ADR-038: preflight minimum covers one exploration attempt per
     // subject for every planned input plus the deterministic control sample confirmed
     // with the three-attempt stable profile (ADR-013). Candidate confirmations may use
@@ -926,7 +931,7 @@ priv fn run_live_campaign_with_evidence_core(
             skipped = total_planned_now - idx
             break
         }
-        let is_sample = is_control_sample_index(idx, total_planned_now)
+        let is_sample = is_control_sample_index(idx, control_sample_target)
         let is_rule = rules_cover_input(config.active_rules, rule_scope, input)
         if collect_evidence && (is_sample || is_rule) && evidence_bytes + input_bytes + 256u64 > MAX_RECORDING_BYTES {
             skipped = total_planned_now - idx
