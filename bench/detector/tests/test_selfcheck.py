@@ -1,0 +1,407 @@
+"""Self-checks for the AXIOM detector measurement bench (outside Blood).
+
+Run from `producto/`:
+
+    PYTHONPATH=bench/detector python3 -m unittest discover -s bench/detector/tests -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from lib.adapters.base import RepoAdapter, build_ideas_probes, extract_change_words
+from lib.common import (
+    ensure_sealed_outside_workspace,
+    run_capture,
+    sha256_file,
+)
+from lib.join import build_report, markdown_report, validate_comparison
+from lib.methods import comparison_key
+from lib.mutations import (
+    classify_test_output,
+    evaluate_candidate_in_worker,
+    load_candidates,
+    record_candidate_outcome,
+)
+from lib.oracle import find_witness, stable_probes
+from lib.setup_env import DETECTOR_DIR
+
+
+def process_is_alive(pid: int, proc_root: Path = Path("/proc")) -> bool:
+    """Return False for absent or zombie/dead processes.
+
+    In sandboxes where PID 1 does not reap orphans, a SIGKILLed child remains as a
+    zombie under /proc/<pid>; existence alone is not proof of a surviving process.
+    """
+    try:
+        stat = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return False
+    rparen = stat.rfind(")")
+    if rparen < 0:
+        return False
+    fields = stat[rparen + 1 :].strip().split()
+    return bool(fields) and fields[0] not in {"Z", "X", "x"}
+
+
+FIXTURE_GO = """package main
+
+func Add(a, b int) int { return a + b }
+
+func Untested() int { return 100 }
+
+func main() {}
+"""
+
+FIXTURE_TEST = """package main
+
+import "testing"
+
+func TestAdd(t *testing.T) {
+	if Add(2, 3) != 5 {
+		t.Fatal("bad sum")
+	}
+}
+"""
+
+
+class FixtureAdapter(RepoAdapter):
+    id = "fixture"
+    binary_name = "fixturebin"
+    build_cmd = ["go", "build", "-o", "{out}", "."]
+    test_cmd = ["go", "test", "./..."]
+
+
+def _build_gomutate(out: Path) -> Path:
+    src = DETECTOR_DIR / "tools" / "gomutate"
+    subprocess.run(
+        ["go", "build", "-o", str(out), "."],
+        cwd=str(src),
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GOPROXY": "off", "GOSUMDB": "off", "GOFLAGS": ""},
+    )
+    return out
+
+
+def _make_go_fixture(root: Path) -> Path:
+    root.mkdir(parents=True)
+    (root / "go.mod").write_text("module example.com/benchfixture\n\ngo 1.21\n", encoding="utf-8")
+    (root / "calc.go").write_text(FIXTURE_GO, encoding="utf-8")
+    (root / "calc_test.go").write_text(FIXTURE_TEST, encoding="utf-8")
+    return root
+
+
+class E043TestRedDiscardTest(unittest.TestCase):
+    def test_red_test_candidate_is_discarded_and_counted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = _make_go_fixture(base / "repo")
+            gomutate = _build_gomutate(base / "gomutate")
+            candidates = load_candidates(str(gomutate), str(repo))
+            red = next(c for c in candidates if c["kind"] == "binop:+->-" and c["old"] == "+")
+            green = next(c for c in candidates if c["kind"] == "int" and c["old"] == "100")
+
+            worker = base / "worker"
+            worker.mkdir()
+            for name in ("go.mod", "calc.go", "calc_test.go"):
+                (worker / name).write_bytes((repo / name).read_bytes())
+            original = (worker / "calc.go").read_bytes()
+            adapter = FixtureAdapter(str(worker))
+
+            red_result = evaluate_candidate_in_worker(
+                worker, adapter, red, base / "bins" / "red" / "fixturebin", test_timeout=20.0
+            )
+            self.assertFalse(red_result["green"])
+            self.assertEqual(red_result["status"], "test_red")
+            self.assertEqual((worker / "calc.go").read_bytes(), original)
+
+            stats = {"test_red": 0, "compile_error": 0, "timeout": 0, "other_error": 0}
+            discards: list[dict] = []
+            self.assertTrue(record_candidate_outcome(stats, discards, red_result))
+            self.assertEqual(stats["test_red"], 1)
+            self.assertEqual(discards[-1]["status"], "test_red")
+            self.assertEqual(discards[-1]["candidate_index"], red["index"])
+
+            green_result = evaluate_candidate_in_worker(
+                worker, adapter, green, base / "bins" / "green" / "fixturebin", test_timeout=20.0
+            )
+            self.assertTrue(green_result["green"])
+            self.assertTrue((base / "bins" / "green" / "fixturebin").is_file())
+            self.assertFalse(record_candidate_outcome(stats, discards, green_result))
+            self.assertEqual(stats["test_red"], 1)
+            self.assertFalse((base / "bins" / "red" / "fixturebin").exists())
+
+    def test_compile_error_and_timeout_are_not_test_red(self) -> None:
+        setup_failed = (
+            "FAIL\texample.com/x [setup failed]\n"
+            "# example.com/x\n./identifier.go:7:2: no required module provides package fmtx\n"
+        )
+        self.assertEqual(classify_test_output(1, setup_failed), "compile_error")
+        self.assertEqual(classify_test_output(2, "# example.com/x\n./x.go:1:1: syntax error"), "compile_error")
+        self.assertEqual(classify_test_output(1, "--- FAIL: TestAdd (0.00s)\n"), "test_red")
+        self.assertEqual(classify_test_output(124, "[bench timeout]\n"), "timeout")
+        self.assertEqual(classify_test_output(0, "ok\texample.com/x\t0.01s\n"), "green")
+
+
+class E044ComparisonKeyTest(unittest.TestCase):
+    def _manifest(self) -> dict:
+        return {
+            "bench_version": "0.2.2",
+            "budget": {"max_cases": 10, "seed": 42},
+            "axiom": {"version": "0.2.1", "sha256": "a"},
+            "behave": {"version": "0.1.8", "sha256": "b"},
+            "repos": {"gron": {"seed_sha256": "seed-hash"}},
+            "changes": [
+                {
+                    "id": "gron-01",
+                    "repo": "gron",
+                    "original_sha256": "orig-hash",
+                    "changed_sha256": "changed-hash",
+                }
+            ],
+        }
+
+    def _truth(self) -> dict:
+        return {
+            "changes": [
+                {
+                    "id": "gron-01",
+                    "repo": "gron",
+                    "truth": "breaking",
+                    "mutation": {"kind": "binop:+->-", "file": "main.go", "line": 12},
+                }
+            ]
+        }
+
+    def test_methods_with_different_inputs_are_annulled(self) -> None:
+        manifest = self._manifest()
+        change = manifest["changes"][0]
+        expected = comparison_key(change, manifest["repos"]["gron"], manifest["budget"])
+        rows = [
+            {
+                "method": "axiom_current",
+                "change_id": "gron-01",
+                "comparison_key": expected,
+                "detected": True,
+                "status": "needs_decision",
+                "seconds": 1.0,
+            },
+            {
+                "method": "naive_script",
+                "change_id": "gron-01",
+                "comparison_key": "some-other-inputs",
+                "detected": False,
+                "status": "same",
+                "seconds": 0.5,
+            },
+        ]
+        rows_by_method = {r["method"]: r for r in rows}
+        info = validate_comparison(change, rows_by_method, manifest)
+        self.assertFalse(info["valid"])
+        self.assertEqual(info["reason"], "inputs_mismatch")
+
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td)
+            (workspace / "generation").mkdir()
+            (workspace / "generation" / "discards_gron.json").write_text(
+                json.dumps(
+                    {
+                        "stats": {"test_red": 2, "compile_error": 1, "unproven_discard": 3},
+                        "discards": [{"status": "test_red", "candidate_index": 4, "file": "main.go", "line": 2, "kind": "binop"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = build_report(
+                manifest,
+                {"format": "axiom-detector-bench-results/1", "methods": ["axiom_current", "naive_script"], "results": rows},
+                self._truth(),
+                workspace,
+                {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+            )
+        self.assertEqual(report["e044"]["annulled_count"], 1)
+        cell = report["changes"][0]
+        self.assertFalse(cell["comparison_valid"])
+        self.assertEqual(cell["methods"]["axiom_current"]["class"], "anulada")
+        self.assertEqual(cell["methods"]["naive_script"]["class"], "anulada")
+        self.assertEqual(report["metrics"]["axiom_current"]["changes_compared"], 0)
+        self.assertEqual(report["metrics"]["axiom_current"]["breaking_detected"], 0)
+        self.assertEqual(report["e043"]["test_red_discarded_total"], 2)
+        self.assertEqual(report["e043"]["examples"][0]["repo"], "gron")
+        md = markdown_report(report)
+        self.assertIn("annulled comparisons = **1**", md)
+
+    def test_matching_inputs_are_scored(self) -> None:
+        manifest = self._manifest()
+        change = manifest["changes"][0]
+        expected = comparison_key(change, manifest["repos"]["gron"], manifest["budget"])
+        rows = [
+            {"method": "axiom_current", "change_id": "gron-01", "comparison_key": expected, "detected": True, "status": "needs_decision", "seconds": 1.0},
+            {"method": "naive_script", "change_id": "gron-01", "comparison_key": expected, "detected": False, "status": "same", "seconds": 0.5},
+        ]
+        rows_by_method = {r["method"]: r for r in rows}
+        info = validate_comparison(change, rows_by_method, manifest)
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["reason"], "same_inputs")
+        with tempfile.TemporaryDirectory() as td:
+            report = build_report(
+                manifest,
+                {"format": "axiom-detector-bench-results/1", "methods": ["axiom_current", "naive_script"], "results": rows},
+                self._truth(),
+                Path(td),
+                {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+            )
+        self.assertEqual(report["e044"]["annulled_count"], 0)
+        self.assertEqual(report["changes"][0]["methods"]["axiom_current"]["class"], "acierto")
+        self.assertEqual(report["changes"][0]["methods"]["naive_script"]["class"], "fallo")
+        self.assertEqual(report["metrics"]["axiom_current"]["breaking_detected"], 1)
+
+    def test_missing_method_is_no_verdict_not_annulled(self) -> None:
+        manifest = self._manifest()
+        change = manifest["changes"][0]
+        expected = comparison_key(change, manifest["repos"]["gron"], manifest["budget"])
+        row = {"method": "axiom_current", "change_id": "gron-01", "comparison_key": expected, "detected": True, "status": "needs_decision", "seconds": 1.0}
+        info = validate_comparison(change, {"axiom_current": row}, manifest)
+        self.assertTrue(info["valid"])
+        rows = [row, {"method": "naive_script", "change_id": "gron-01", "comparison_key": expected, "detected": None, "status": "error", "seconds": 0.0}]
+        with tempfile.TemporaryDirectory() as td:
+            report = build_report(
+                manifest,
+                {"format": "axiom-detector-bench-results/1", "methods": ["axiom_current", "naive_script"], "results": rows},
+                self._truth(),
+                Path(td),
+                {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+            )
+        self.assertEqual(report["metrics"]["naive_script"]["no_verdict"], 1)
+
+
+class IdeasProbeTest(unittest.TestCase):
+    def test_closed_list_order_and_determinism(self) -> None:
+        seed = {
+            "examples": [
+                {"args": "--json", "stdin": '{"a":1}'},
+                {"args": "", "stdin": "plain text\n"},
+                {"args": "--ungron", "stdin": 'json.a = 1;\n'},
+            ],
+            "args_variants": ["", "--json", "--stream"],
+        }
+        words = extract_change_words(
+            "--- a/x\n+++ b/x\n@@\n-oldhelp\n+newhelp \"lit\" 7\n",
+            "common oldhelp",
+            "common newhelp",
+        )
+        self.assertLess(words.index("lit"), words.index("7"))
+        self.assertLess(words.index("7"), words.index("newhelp"))
+        self.assertLess(words.index("newhelp"), words.index("oldhelp"))
+        first = build_ideas_probes(seed, words, max_cases=12)
+        second = build_ideas_probes(seed, words, max_cases=12)
+        self.assertEqual(first, second)
+        self.assertLessEqual(len(first), 12)
+        origins = [p["origin"] for p in first]
+        change_word_positions = [i for i, o in enumerate(origins) if o.startswith("change-word-")]
+        other_positions = [i for i, o in enumerate(origins) if not o.startswith("change-word-")]
+        if change_word_positions and other_positions:
+            self.assertLess(max(change_word_positions), min(other_positions))
+        # closed list schema carries complete inputs as enum strings
+        from lib.adapters.base import build_payload_schema
+
+        schema = build_payload_schema(first)
+        enum = schema["properties"]["payload"]["enum"]
+        self.assertEqual(len(enum), len(first))
+        self.assertIn('{"args":', enum[0])
+
+
+class OracleAndCaptureTest(unittest.TestCase):
+    def test_run_capture_timeout_kills_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pidfile = Path(td) / "child.pid"
+            script = f"sleep 30 & echo $! > {pidfile}; wait"
+            rc, out, err, elapsed = run_capture(["sh", "-c", script], timeout=0.3)
+            self.assertEqual(rc, 124)
+            self.assertIn(b"[bench timeout]", err)
+            self.assertLess(elapsed, 5.0)
+            self.assertTrue(pidfile.is_file())
+            pid = int(pidfile.read_text(encoding="utf-8").strip())
+            time.sleep(0.2)
+            alive = process_is_alive(pid)
+            if alive:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    alive = False
+            self.assertFalse(alive, "timed-out child process survived the group kill")
+
+    def test_process_is_alive_treats_zombie_as_dead(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+            (proc / "101").mkdir()
+            (proc / "101" / "stat").write_text(
+                "101 (sleep 30) Z 1 101 101 0 -1 0\n", encoding="utf-8"
+            )
+            self.assertFalse(process_is_alive(101, proc))
+            (proc / "102").mkdir()
+            (proc / "102" / "stat").write_text(
+                "102 (weird ) name) R 1 102 102 0 -1 0\n", encoding="utf-8"
+            )
+            self.assertTrue(process_is_alive(102, proc))
+            self.assertFalse(process_is_alive(999, proc))
+
+    def test_run_capture_stdin_and_stdout_are_separate(self) -> None:
+        rc, out, err, _ = run_capture(["sh", "-c", "cat; printf e >&2; exit 3"], stdin=b"hello")
+        self.assertEqual(rc, 3)
+        self.assertEqual(out, b"hello")
+        self.assertEqual(err, b"e")
+
+    def test_oracle_witness_and_stability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            original = root / "original.sh"
+            changed = root / "changed.sh"
+            unstable = root / "unstable.sh"
+            original.write_text("#!/bin/sh\ncat >/dev/null\necho original\n", encoding="utf-8")
+            changed.write_text("#!/bin/sh\ncat >/dev/null\necho changed\n", encoding="utf-8")
+            unstable.write_text("#!/bin/sh\ndate +%s%N\n", encoding="utf-8")
+            for p in (original, changed, unstable):
+                p.chmod(0o755)
+            probes = [{"name": "p1", "args": [], "stdin": "input"}]
+            self.assertIsNone(find_witness(str(original), str(original), probes))
+            witness = find_witness(str(original), str(changed), probes)
+            self.assertIsNotNone(witness)
+            self.assertEqual(witness["probe"], "p1")
+            self.assertEqual(witness["original"]["exit"], 0)
+            self.assertNotEqual(witness["original"]["stdout_sha256"], witness["changed"]["stdout_sha256"])
+            self.assertEqual(len(stable_probes(probes, str(original), 3, 2.0)), 1)
+            self.assertEqual(len(stable_probes(probes, str(unstable), 3, 2.0)), 0)
+
+    def test_sealed_dir_must_be_outside_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspace"
+            ws.mkdir()
+            with self.assertRaises(ValueError):
+                ensure_sealed_outside_workspace(ws, ws / "sealed")
+            with self.assertRaises(ValueError):
+                ensure_sealed_outside_workspace(ws, ws)
+            ok = Path(td) / "sealed"
+            ensure_sealed_outside_workspace(ws, ok)
+            ensure_sealed_outside_workspace(ws, Path(td) / "sibling" / "sealed")
+
+
+class HashHelperTest(unittest.TestCase):
+    def test_sha256_file_matches_known_vector(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "x"
+            p.write_bytes(b"abc")
+            self.assertEqual(
+                sha256_file(p),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
