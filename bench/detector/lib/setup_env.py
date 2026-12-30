@@ -126,6 +126,23 @@ def build_gomutate(workspace: Path) -> Path:
     return out
 
 
+def build_subjectwrap(workspace: Path) -> Path:
+    """Build the Go subject wrapper once per workspace (offline)."""
+    src = DETECTOR_DIR / "tools" / "gomutate"
+    out = workspace / "bin" / "subjectwrap"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update({"GOPROXY": "off", "GOSUMDB": "off", "GOFLAGS": ""})
+    tmp = out.with_name(out.name + ".tmp")
+    try:
+        _run(["go", "build", "-o", str(tmp), "./cmd/subjectwrap"], cwd=src, env=env)
+        os.replace(tmp, out)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return out
+
+
 def build_axiom(workspace: Path, cfg: dict) -> Path:
     out = workspace / "bins" / "axiom-0.2.1" / "axiom"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -169,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     (workspace / "eval").mkdir(exist_ok=True)
 
     gomutate = build_gomutate(workspace)
+    subjectwrap = build_subjectwrap(workspace)
     behave_bin = download_behave(cfg, workspace, not args.offline)
 
     go_version = _run(["go", "version"]).stdout.decode("utf-8", "replace").strip()
@@ -182,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             "python": sys.version.split()[0],
         },
         "gomutate": str(gomutate.relative_to(workspace)),
+        "subjectwrap": str(subjectwrap.relative_to(workspace)),
         "behave": {
             "version": cfg["behave"]["version"],
             "binary": str(behave_bin.relative_to(workspace)),
