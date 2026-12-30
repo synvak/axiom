@@ -17,6 +17,7 @@ pub const MAX_CORPUS_REFERENCES: u64 = 16
 pub const MAX_CORPUS_REFERENCE_BYTES: u64 = 512
 pub const MAX_MUTATIONS_PER_PARENT: u64 = 8
 pub const MAX_CHANGE_MUTATIONS_PER_PARENT_WORD: u64 = 2
+pub const MAX_CHANGE_MUTATIONS_PER_WORD: u64 = 2
 
 @derive(Eq)
 pub struct CorpusSeed {
@@ -1300,17 +1301,9 @@ priv fn collect_change_word_values(
             match v {
                 .Str(actual_raw) => {
                     let actual = actual_raw.clone()
-                    if out.len() < cap {
-                        out.push(Value.Str(word.clone()))
-                    }
-                    if actual.len() + word.len() <= MAX_STRING_BYTES {
-                        if out.len() < cap {
-                            out.push(Value.Str("${actual}${word}"))
-                        }
-                        if out.len() < cap {
-                            out.push(Value.Str("${word}${actual}"))
-                        }
-                    }
+                    // Shape-preserving substitutions come first: with a small
+                    // per-parent cap they survive the truncation and keep JSON/CSS/HTML
+                    // structure intact while injecting the changed token.
                     match first_change_ident_span(actual) {
                         .Some(span) => {
                             if out.len() < cap {
@@ -1332,6 +1325,17 @@ priv fn collect_change_word_values(
                             }
                         }
                         .None => {}
+                    }
+                    if actual.len() + word.len() <= MAX_STRING_BYTES {
+                        if out.len() < cap {
+                            out.push(Value.Str("${actual}${word}"))
+                        }
+                        if out.len() < cap {
+                            out.push(Value.Str("${word}${actual}"))
+                        }
+                    }
+                    if out.len() < cap {
+                        out.push(Value.Str(word.clone()))
                     }
                 }
                 _ => {}

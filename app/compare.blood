@@ -936,16 +936,22 @@ priv fn run_live_campaign_with_evidence_core(
                                     if used_round >= round_budget || corpus_planned >= max_cases {
                                         break
                                     }
+                                    // Per-word fairness: one word cannot exhaust the whole
+                                    // round budget across parents before later words are tried.
+                                    let word_used: u64 = 0
                                     for i in seed_start..seed_end {
-                                        if used_round >= round_budget || corpus_planned >= max_cases {
+                                        if used_round >= round_budget || corpus_planned >= max_cases || word_used >= MAX_CHANGE_MUTATIONS_PER_WORD {
                                             break
                                         }
                                         let parent = plan[i].clone()
                                         let budget_left = round_budget - used_round
+                                        let word_left = MAX_CHANGE_MUTATIONS_PER_WORD - word_used
                                         let cap = if budget_left < MAX_CHANGE_MUTATIONS_PER_PARENT_WORD {
-                                            budget_left
-                                        } else {
+                                            if budget_left < word_left { budget_left } else { word_left }
+                                        } else if MAX_CHANGE_MUTATIONS_PER_PARENT_WORD < word_left {
                                             MAX_CHANGE_MUTATIONS_PER_PARENT_WORD
+                                        } else {
+                                            word_left
                                         }
                                         let before = plan.len()
                                         let _ = append_change_word_mutations(
@@ -953,21 +959,25 @@ priv fn run_live_campaign_with_evidence_core(
                                             wi, i, parent, cap, mut plan, mut seen_inputs,
                                         )
                                         let added = plan.len() - before
+                                        word_used += added
                                         used_round += added
                                         corpus_planned += added
                                         mutated_planned += added
                                         change_planned += added
                                     }
                                     for i in 0..seed_start {
-                                        if used_round >= round_budget || corpus_planned >= max_cases {
+                                        if used_round >= round_budget || corpus_planned >= max_cases || word_used >= MAX_CHANGE_MUTATIONS_PER_WORD {
                                             break
                                         }
                                         let parent = plan[i].clone()
                                         let budget_left = round_budget - used_round
+                                        let word_left = MAX_CHANGE_MUTATIONS_PER_WORD - word_used
                                         let cap = if budget_left < MAX_CHANGE_MUTATIONS_PER_PARENT_WORD {
-                                            budget_left
-                                        } else {
+                                            if budget_left < word_left { budget_left } else { word_left }
+                                        } else if MAX_CHANGE_MUTATIONS_PER_PARENT_WORD < word_left {
                                             MAX_CHANGE_MUTATIONS_PER_PARENT_WORD
+                                        } else {
+                                            word_left
                                         }
                                         let before = plan.len()
                                         let _ = append_change_word_mutations(
@@ -975,6 +985,7 @@ priv fn run_live_campaign_with_evidence_core(
                                             wi, i, parent, cap, mut plan, mut seen_inputs,
                                         )
                                         let added = plan.len() - before
+                                        word_used += added
                                         used_round += added
                                         corpus_planned += added
                                         mutated_planned += added

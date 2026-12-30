@@ -756,15 +756,21 @@ test "f03_028_mutation_candidates_strfree_enum_int_object_alternative" {
     let parent = Value.Str("x 7")
     let cands = change_word_candidates(str_spec, parent, "beta", 32u64)
     assert cands.len() == 5u64
-    assert cands[0] == Value.Str("beta")
-    assert cands[1] == Value.Str("x 7beta")
-    assert cands[2] == Value.Str("betax 7")
-    assert cands[3] == Value.Str("beta 7")
-    assert cands[4] == Value.Str("x beta")
+    assert cands[0] == Value.Str("beta 7")
+    assert cands[1] == Value.Str("x beta")
+    assert cands[2] == Value.Str("x 7beta")
+    assert cands[3] == Value.Str("betax 7")
+    assert cands[4] == Value.Str("beta")
     for c in cands.clone() {
         assert validate_against_domain(str_spec, c)
         assert c != parent
     }
+    // The per-parent cap keeps shape-preserving substitutions first, so a
+    // structured stdin keeps valid JSON/HTML/CSS while replacing a token.
+    let first_two = change_word_candidates(str_spec, parent, "beta", 2u64)
+    assert first_two.len() == 2u64
+    assert first_two[0] == Value.Str("beta 7")
+    assert first_two[1] == Value.Str("x beta")
     // Same inputs are deterministic.
     assert change_word_candidates(str_spec, parent, "beta", 32u64) == cands
     // Out-of-limits token yields only valid candidates (none here).
@@ -941,6 +947,94 @@ test "f03_028_change_metadata_survives_recorded_store_and_replay" {
         ])
         assert rep_store.exit_code == EXIT_OK
         assert rep_store.stdout.contains("change: diff=available")
+        change_test_cleanup(root)
+    }
+}
+
+test "f03_028_change_word_structured_stdin_detects_and_fair_word_budget" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_028_e2e_detect"
+        change_test_cleanup(root)
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        change_test_write("${root}/corpus/tests/seed.json", "{\"args\":\"\",\"stdin\":\"{\\\"sha\\\":1}\"}\n")?
+        change_test_write("${root}/schema.json", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"args\":{\"type\":\"string\",\"enum\":[\"\"]},\"stdin\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":32}},\"required\":[\"args\",\"stdin\"]}")?
+        change_test_write("${root}/old.sh", "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *debugger*) printf '{\"v\":\"old\"}\\n' ;;\n  *) printf '{\"v\":\"same\"}\\n' ;;\nesac\n")?
+        change_test_write("${root}/new.sh", "#!/bin/sh\nin=$$(cat)\ncase \"$$in\" in\n  *debugger*) printf '{\"v\":\"new\"}\\n' ;;\n  *) printf '{\"v\":\"same\"}\\n' ;;\nesac\n")?
+        for p in ["${root}/old.sh", "${root}/new.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        change_test_write("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"${root}/old.sh\"},{\"id\":\"new\",\"path\":\"${root}/new.sh\"}]}")?
+        change_test_write("${root}/diff.txt", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n- \"debugger\": true\n+ \"debugger\": false\n")?
+
+        // Control without change inputs: nothing in the corpus/base cases contains
+        // the changed key, so the campaign stays observed_ok.
+        let control = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1", "--corpus-cases", "4",
+            "--format", "json",
+        ])
+        assert control.exit_code == EXIT_OK
+
+        // With the change, the first new_only word must not starve the common
+        // identifier: both words get planned and the structured stdin substitution
+        // triggers the observable difference.
+        let store = "${root}/store"
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-028",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "1", "--seed", "42",
+            "--corpus", "${root}/corpus",
+            "--corpus-rounds", "1", "--corpus-cases", "4",
+            "--change-diff", "${root}/diff.txt",
+            "--store", store.clone(),
+            "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let out_entries = match parse_strict_json(out.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = change_test_str(out_entries, "run_id")
+        let ins = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert ins.exit_code == EXIT_OK
+        let ientries = match parse_strict_json(ins.stdout)? {
+            .Object(e) => e
+            _ => []
+        }
+        let change = change_test_obj(change_test_obj(ientries, "campaign"), "change")
+        assert change_test_u64(change, "cases") >= 2u64
+        let corpus = change_test_obj(ientries, "corpus")
+        let saw_new = false
+        let saw_common = false
+        for ov in change_test_arr(corpus, "case_origins") {
+            let oe = match ov {
+                .Object(o) => o
+                _ => []
+            }
+            for rv in change_test_arr(oe, "references") {
+                match rv {
+                    .Str(r) => {
+                        if r.contains(":rank=new:word=0:") { saw_new = true }
+                        if r.contains(":rank=common:word=1:") { saw_common = true }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert saw_new
+        assert saw_common
         change_test_cleanup(root)
     }
 }
