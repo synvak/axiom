@@ -99,7 +99,7 @@ def adapter_lines(method: str, repo_id: str) -> int:
     wrapper_go = DETECTOR_DIR / "tools" / "gomutate" / "cmd" / "subjectwrap" / "main.go"
     files = ["lib/adapters/base.py", f"lib/adapters/{repo_id}.py"]
     total = sum(count_lines(DETECTOR_DIR / f) for f in files if (DETECTOR_DIR / f).is_file())
-    if method in ("axiom_current", "axiom_ideas"):
+    if method in ("axiom_current", "axiom_ideas", "axiom_corpus"):
         total += len(inspect.getsourcelines(methods_mod.run_axiom_variant)[0])
         if wrapper_go.is_file():
             total += count_lines(wrapper_go)
@@ -180,6 +180,9 @@ def build_report(
                 "seconds": None if row is None else row.get("seconds"),
                 "cases_run": None if row is None else row.get("cases_run"),
                 "inputs_sha256": None if row is None else row.get("inputs_sha256"),
+                "corpus_sha256": None if row is None else row.get("corpus_sha256"),
+                "corpus_rounds": None if row is None else row.get("corpus_rounds"),
+                "corpus_cases_requested": None if row is None else row.get("corpus_cases_requested"),
             }
         criterion = (
             f"{t['mutation']['kind']} @ {t['mutation']['file']}:{t['mutation']['line']}"
@@ -393,6 +396,7 @@ def markdown_report(report: dict) -> str:
     labels = [
         ("axiom_current", "AXIOM current"),
         ("axiom_ideas", "AXIOM ideas closed-list"),
+        ("axiom_corpus", "AXIOM corpus altered"),
         ("naive_script", "Naive comparison script"),
         ("behave", "behave (free tool)"),
     ]

@@ -38,6 +38,8 @@ from .setup_env import (
 )
 
 METHOD_ORDER = ["axiom_current", "axiom_ideas", "naive_script", "behave"]
+EXTRA_METHODS = ["axiom_corpus"]
+ALL_METHODS = METHOD_ORDER + EXTRA_METHODS
 
 
 def resolve_in_workspace(workspace: Path, rel: str) -> Path:
@@ -105,7 +107,17 @@ def prepare_behave_specs(workspace: Path, manifest: dict) -> None:
             )
 
 
-def evaluate_task(task: tuple[dict, str, int], *, workspace: Path, manifest: dict, seeds: dict, eval_root: Path) -> dict:
+def evaluate_task(
+    task: tuple[dict, str, int],
+    *,
+    workspace: Path,
+    manifest: dict,
+    seeds: dict,
+    eval_root: Path,
+    corpus_root: Path,
+    corpus_rounds: int,
+    corpus_cases: int,
+) -> dict:
     change, method, seed = task
     try:
         comp_key = verified_comparison_key(workspace, manifest, change, seed=seed)
@@ -121,8 +133,8 @@ def evaluate_task(task: tuple[dict, str, int], *, workspace: Path, manifest: dic
             "error_text": f"{type(exc).__name__}: {exc}",
         }
     try:
-        if method in ("axiom_current", "axiom_ideas"):
-            variant = "current" if method == "axiom_current" else "ideas"
+        if method in ("axiom_current", "axiom_ideas", "axiom_corpus"):
+            variant = {"axiom_current": "current", "axiom_ideas": "ideas", "axiom_corpus": "corpus"}[method]
             repo_dir = workspace / "repos" / change["repo"]
             adapter = adapter_for(change["repo"], str(repo_dir))
             res = run_axiom_variant(
@@ -134,6 +146,9 @@ def evaluate_task(task: tuple[dict, str, int], *, workspace: Path, manifest: dic
                 adapter=adapter,
                 eval_root=eval_root,
                 seed_value=seed,
+                corpus_root=corpus_root,
+                corpus_rounds=corpus_rounds,
+                corpus_cases=corpus_cases,
             )
         elif method == "naive_script":
             res = run_naive(change=change, manifest=manifest, workspace=workspace)
@@ -165,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--methods", default=",".join(METHOD_ORDER))
     ap.add_argument("--seeds", default="", help="comma-separated AXIOM evaluation seeds; default=official manifest seed")
+    ap.add_argument("--corpus-root", default="", help="root with <repo>/ materialized corpus trees for axiom_corpus (default <workspace>/corpus)")
+    ap.add_argument("--corpus-rounds", type=int, default=2, help="AXIOM --corpus-rounds for axiom_corpus")
+    ap.add_argument("--corpus-cases", type=int, default=64, help="AXIOM --corpus-cases for axiom_corpus")
     args = ap.parse_args(argv)
     workspace = Path(args.workspace).expanduser().resolve()
     if workspace == PRODUCT_DIR or PRODUCT_DIR in workspace.parents:
@@ -175,8 +193,11 @@ def main(argv: list[str] | None = None) -> int:
     manifest = load_json(manifest_path)
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
     for m in methods:
-        if m not in METHOD_ORDER:
+        if m not in ALL_METHODS:
             raise ValueError(f"unknown method: {m}")
+    corpus_root = Path(args.corpus_root).expanduser().resolve() if args.corpus_root else (workspace / "corpus")
+    if "axiom_corpus" in methods and not corpus_root.is_dir():
+        raise RuntimeError(f"missing corpus root for axiom_corpus: {corpus_root}")
 
     eval_root = workspace / "eval"
     if eval_root.exists():
@@ -207,15 +228,28 @@ def main(argv: list[str] | None = None) -> int:
     tasks = []
     for change in manifest["changes"]:
         for method in methods:
-            seeds_for_method = eval_seeds if method in ("axiom_current", "axiom_ideas") else [official_seed]
+            seeds_for_method = eval_seeds if method in ("axiom_current", "axiom_ideas", "axiom_corpus") else [official_seed]
             for seed in seeds_for_method:
                 tasks.append((change, method, seed))
     results: list[dict] = []
     with cf.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        futs = [pool.submit(evaluate_task, t, workspace=workspace, manifest=manifest, seeds=seeds, eval_root=eval_root) for t in tasks]
+        futs = [
+            pool.submit(
+                evaluate_task,
+                t,
+                workspace=workspace,
+                manifest=manifest,
+                seeds=seeds,
+                eval_root=eval_root,
+                corpus_root=corpus_root,
+                corpus_rounds=args.corpus_rounds,
+                corpus_cases=args.corpus_cases,
+            )
+            for t in tasks
+        ]
         for fut in futs:
             results.append(fut.result())
-    method_pos = {m: i for i, m in enumerate(METHOD_ORDER)}
+    method_pos = {m: i for i, m in enumerate(ALL_METHODS)}
     results.sort(key=lambda r: (r["change_id"], method_pos.get(r["method"], 99), r.get("seed", official_seed)))
 
     frozen = {

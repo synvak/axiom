@@ -149,6 +149,9 @@ def run_axiom_variant(
     adapter: Any,
     eval_root: Path,
     seed_value: int | None = None,
+    corpus_root: Path | None = None,
+    corpus_rounds: int = 2,
+    corpus_cases: int = 64,
 ) -> dict:
     budget = manifest["budget"]
     effective_seed = budget["seed"] if seed_value is None else seed_value
@@ -178,9 +181,22 @@ def run_axiom_variant(
     write_json(catalog_path, catalog)
 
     meta: dict[str, Any] = {"variant": variant}
-    if variant == "current":
+    corpus_dir: Path | None = None
+    if variant in ("current", "corpus"):
         schema = build_fields_schema(seed["args_variants"], seed["stdin_samples"])
         meta.update({"schema_kind": "documented-fields", "args_enum": len(seed["args_variants"]), "stdin_enum": len(seed["stdin_samples"])})
+        if variant == "corpus":
+            if corpus_root is None:
+                raise ValueError("corpus variant requires a corpus root")
+            corpus_dir = (Path(corpus_root) / change["repo"]).resolve()
+            if not corpus_dir.is_dir():
+                raise RuntimeError(f"missing materialized corpus directory: {corpus_dir}")
+            meta.update({
+                "corpus_path": str(corpus_dir),
+                "corpus_sha256": sha256_tree([corpus_dir]),
+                "corpus_rounds": corpus_rounds,
+                "corpus_cases_requested": corpus_cases,
+            })
     elif variant == "ideas":
         diff_text = (workspace / change["diff_file"]).read_text(encoding="utf-8", errors="replace")
         help_o = capture_help(str(orig_bin))
@@ -195,7 +211,14 @@ def run_axiom_variant(
     schema_path = ev_dir / "schema.json"
     write_json(schema_path, schema)
     meta["schema_sha256"] = sha256_file(schema_path)
-    meta["inputs_sha256"] = sha256_json({"schema_sha256": meta["schema_sha256"], "seed": effective_seed})
+    inputs_plan: dict[str, Any] = {"schema_sha256": meta["schema_sha256"], "seed": effective_seed}
+    if corpus_dir is not None:
+        inputs_plan.update({
+            "corpus_sha256": meta["corpus_sha256"],
+            "corpus_rounds": corpus_rounds,
+            "corpus_cases": corpus_cases,
+        })
+    meta["inputs_sha256"] = sha256_json(inputs_plan)
 
     env = offline_env({
         "AXIOM_BENCH_SANDBOX": str((ev_dir / "sandbox").resolve()),
@@ -213,6 +236,12 @@ def run_axiom_variant(
         "--deadline-ms", str(budget["axiom_deadline_ms"]),
         "--format", "json",
     ]
+    if corpus_dir is not None:
+        cmd.extend([
+            "--corpus", str(corpus_dir),
+            "--corpus-rounds", str(corpus_rounds),
+            "--corpus-cases", str(corpus_cases),
+        ])
     rc, out, err, elapsed = run_capture(
         cmd, cwd=workspace, timeout=budget["axiom_deadline_ms"] / 1000.0 + 30.0, env=env,
     )

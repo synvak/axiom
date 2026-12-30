@@ -94,6 +94,34 @@ The workspace and sealed directory must be outside the product repository and
 the sealed directory must be outside the workspace; both modules enforce this
 and refuse to run otherwise.
 
+### Optional `axiom_corpus` measurement (AXIOM 0.2.6, Ficha 026)
+
+The default method list above stays the frozen four-method `0.2.2` bench. To
+measure the optional `--corpus` alteration feature on an existing workspace
+(using its same manifest/changes/truth without regenerating truth), pass a
+materialized tests/docs corpus and select `axiom_current,axiom_corpus`:
+
+```sh
+PYTHONPATH=bench/detector python3 -m lib.corpus_fixture \
+  --workspace "$AXIOM_BENCH_WORKDIR_026" --out "$AXIOM_BENCH_WORKDIR_026/corpus"
+PYTHONPATH=bench/detector python3 -u -m lib.evaluate \
+  --workspace "$AXIOM_BENCH_WORKDIR_026" --methods axiom_current,axiom_corpus \
+  --corpus-root "$AXIOM_BENCH_WORKDIR_026/corpus" --corpus-rounds 2 --corpus-cases 64
+PYTHONPATH=bench/detector python3 -u -m lib.join \
+  --workspace "$AXIOM_BENCH_WORKDIR_026" \
+  --sealed-dir "$HOME/Documentos/Projects/axiom-bench-sealed/0.2.2"
+```
+
+`lib.corpus_fixture` wraps each exact real example from the pinned repositories'
+testdata/test-corpus files in the adapter's `{args,stdin}` schema under `tests/`
+(or `docs/` when an exact documented value exists), rejecting synthetic adapter
+samples. The workspace manifest must point at the AXIOM 0.2.6 binary (update
+only its `axiom` entry; truth and changes stay unchanged). The corpus method
+records `corpus_sha256`, `corpus_rounds` and `corpus_cases_requested` per row;
+`join` still applies E044 to the shared change/binary/diff/seed/budget inputs.
+Ficha 026 evidence lives in `docs/progress/0.2.6-bench.md` and
+`docs/progress/0.2.6-bench-report.md`.
+
 ## Pinned configuration (`config.json`)
 
 | Area | Values |
