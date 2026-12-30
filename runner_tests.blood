@@ -516,3 +516,105 @@ test "r11_a02_inherited_fd_is_not_visible_to_subject" {
         assert raw >= 3
     }
 }
+
+test "f03_024_runner_nonzero_value_and_infrastructure_failures_separated" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text("target/f03_024_r_nonzero.sh", "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'error-out\\n'\nprintf 'error-err\\n' >&2\nexit 3\n")?
+        std.sys.write_text("target/f03_024_r_signal.sh", "#!/bin/sh\nkill -TERM $$$$\n")?
+        std.sys.write_text("target/f03_024_r_noisy.sh", "#!/bin/sh\n/usr/bin/head -c 70000 /dev/zero >&2\nexit 0\n")?
+        std.sys.write_text("target/f03_024_r_hang.sh", "#!/bin/sh\n/bin/sleep 2\nexit 0\n")?
+        for p in [
+            "target/f03_024_r_nonzero.sh",
+            "target/f03_024_r_signal.sh",
+            "target/f03_024_r_noisy.sh",
+            "target/f03_024_r_hang.sh",
+        ] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        let cat = TrustedCatalog {
+            subjects: [
+                TrustedSubject { id: "nonzero", binary_path: "target/f03_024_r_nonzero.sh" }
+                TrustedSubject { id: "signal", binary_path: "target/f03_024_r_signal.sh" }
+                TrustedSubject { id: "noisy", binary_path: "target/f03_024_r_noisy.sh" }
+                TrustedSubject { id: "hang", binary_path: "target/f03_024_r_hang.sh" }
+                TrustedSubject { id: "missing", binary_path: "target/f03_024_missing_bin" }
+            ]
+        }
+        let inp = parse_strict_json("{\"x\":1}")?
+        let budget = budget_new(20, 150)
+        match observe_subject_program(cat, "nonzero", inp, mut budget) {
+            .Val(v) => {
+                let c = canonical_json(v)
+                assert c.contains("\"exit_code\":3")
+                assert c.contains("error-out")
+                assert c.contains("error-err")
+            }
+            .Err(_) => assert false
+        }
+        assert observe_subject_program(cat, "signal", inp, mut budget) == Attempt.Err(.Signal)
+        assert observe_subject_program(cat, "noisy", inp, mut budget) == Attempt.Err(.OutputLimit)
+        assert observe_subject_program(cat, "hang", inp, mut budget) == Attempt.Err(.Timeout)
+        assert observe_subject_program(cat, "missing", inp, mut budget) == Attempt.Err(.SpawnError)
+    }
+}
+
+test "f03_024_runner_normalizes_workdir_and_encodes_invalid_utf8_as_hex_bytes" {
+    provide { std.os.Libc, std.sys.Host } {
+        let body = "#!/bin/sh\n/bin/cat >/dev/null\npwd\nprintf '\\377'\npwd >&2\nexit 0\n"
+        std.sys.write_text("target/f03_024_r_bytes.sh", body)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x")
+        std.sys.arg(mut ch, "target/f03_024_r_bytes.sh")
+        let _ = std.sys.Process.run_status(ch)?
+        let cat = TrustedCatalog {
+            subjects: [TrustedSubject { id: "bytes", binary_path: "target/f03_024_r_bytes.sh" }]
+        }
+        let inp = parse_strict_json("{}")?
+        let one = observe_subject_program(cat, "bytes", inp, mut budget_new(5, 2000))
+        let two = observe_subject_program(cat, "bytes", inp, mut budget_new(5, 2000))
+        let c1 = match one {
+            .Val(v) => canonical_json(v)
+            .Err(_) => "ERR"
+        }
+        let c2 = match two {
+            .Val(v) => canonical_json(v)
+            .Err(_) => "ERR"
+        }
+        // Different randomized work directories normalize to the same observation.
+        assert c1 == c2
+        assert !c1.contains("/tmp/axiom_attempt_")
+        assert c1.contains("3c776f726b6469723e")
+        assert c1.contains("\"encoding\":\"bytes\"")
+        assert c1.contains("\"encoding\":\"text\"")
+        assert c1.contains("<workdir>")
+    }
+}
+
+test "f03_024_catalog_args_files_validation_and_strict_profile_guard" {
+    provide { std.os.Libc, std.sys.Host } {
+        let ok = parse_trusted_catalog("{\"subjects\":[{\"id\":\"a\",\"path\":\"/bin/cat\",\"args\":[\"--x\"],\"files\":[{\"path\":\"dir/f.txt\",\"content\":\"hola\"},{\"path\":\"dir/g.txt\",\"content\":\"mundo\"}]}]}")?
+        assert ok.subjects[0].args.len() == 1
+        assert ok.subjects[0].files.len() == 2
+        assert valid_catalog_file_path("dir/f.txt")
+        assert !valid_catalog_file_path("../escape")
+        assert !valid_catalog_file_path("/abs")
+        assert !valid_catalog_file_path("a/../b")
+        let bad_traversal_ok = try {
+            let _ = parse_trusted_catalog("{\"subjects\":[{\"id\":\"a\",\"path\":\"/bin/cat\",\"files\":[{\"path\":\"../escape\",\"content\":\"x\"}]}]}")?
+            true
+        } catch {
+            RecordingError { .. } => false
+        }
+        assert !bad_traversal_ok
+        let bad_arg_ok = try {
+            let _ = parse_trusted_catalog("{\"subjects\":[{\"id\":\"a\",\"path\":\"/bin/cat\",\"args\":[\"a\\u0000b\"]}]}")?
+            true
+        } catch {
+            RecordingError { .. } => false
+        }
+        assert !bad_arg_ok
+    }
+}

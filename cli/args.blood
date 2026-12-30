@@ -1,6 +1,6 @@
 namespace axiom
 
-pub const AXIOM_VERSION: str = "0.2.3"
+pub const AXIOM_VERSION: str = "0.2.4"
 
 pub struct CliOutcome {
     pub exit_code: u8
@@ -13,7 +13,7 @@ pub fn help_text() -> str {
 }
 
 pub fn version_text() -> str {
-    "axiom $AXIOM_VERSION (value=$PROFILE_VALUE, canon=$PROFILE_CANON, domain=$PROFILE_DOMAIN, report=$PROFILE_REPORT, recording=$PROFILE_RECORDING, recording_meta=$PROFILE_RECORDING_META, verification=$PROFILE_VERIFICATION, witnesses=reduction_witnesses/1, proposal=$PROFILE_PROPOSAL, decision=$PROFILE_DECISION, suite=$PROFILE_SUITE)\n"
+    "axiom $AXIOM_VERSION (value=$PROFILE_VALUE, program=$PROFILE_FULL_PROGRAM, canon=$PROFILE_CANON, domain=$PROFILE_DOMAIN, report=$PROFILE_REPORT, recording=$PROFILE_RECORDING, recording_meta=$PROFILE_RECORDING_META, verification=$PROFILE_VERIFICATION, witnesses=reduction_witnesses/1, proposal=$PROFILE_PROPOSAL, decision=$PROFILE_DECISION, suite=$PROFILE_SUITE)\n"
 }
 
 priv fn sanitize_diagnostic(s: str) -> str {
@@ -216,6 +216,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let scope_opt: Option<str> = .None
     let domain_opt: Option<str> = .None
     let generator_opt: Option<GeneratorKind> = .None
+    let profile_opt: Option<ProgramProfile> = .None
     let max_invocations_opt: Option<u64> = .None
     let deadline_ms_opt: Option<u64> = .None
     let format_opt: Option<str> = .None
@@ -294,6 +295,15 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 return rejected("unsupported generator '$gv' (expected 'ax-gen-1' or 'ax-gen-2')")
             }
             generator_opt = .Some(gk)
+            i += 2
+        } else if flag == "--profile" {
+            if profile_opt.is_some() { return rejected("duplicate option '--profile'") }
+            if i + 1 >= args.len() { return rejected("option '--profile' requires 'strict-int-v1' or 'full-program-v1'") }
+            let pv = args[i + 1]
+            let .Some(pk) = parse_program_profile(pv) else {
+                return rejected("unsupported profile '$pv' (expected 'strict-int-v1' or 'full-program-v1')")
+            }
+            profile_opt = .Some(pk)
             i += 2
         } else if flag == "--max-invocations" {
             if max_invocations_opt.is_some() { return rejected("duplicate option '--max-invocations'") }
@@ -375,7 +385,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     if recorded_path is .Some(path) {
-        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || scope_opt.is_some() || domain_opt.is_some() || generator_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() {
+        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || scope_opt.is_some() || domain_opt.is_some() || generator_opt.is_some() || profile_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() {
             return rejected("generation or live-subject flags cannot be combined with '--recorded'")
         }
         let loaded = try { load_recorded_evidence_file(path)? } catch {
@@ -518,7 +528,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     let .Some(old_id) = old_subj else {
-        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> --schema <path> --catalog <path>'")
+        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> [--profile strict-int-v1|full-program-v1] --schema <path> --catalog <path>'")
     }
     let .Some(new_id) = new_subj else {
         return rejected("live compare requires '--new <id>'")
@@ -591,6 +601,25 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     if !is_valid_id(domain) {
         return rejected("'--domain' must be a valid domain id (1..64 alphanumeric, '_' or '-')")
     }
+    let profile = match profile_opt {
+        .Some(p) => p
+        .None => ProgramProfile.StrictIntV1
+    }
+    if profile == .FullProgramV1 && store_opt.is_some() {
+        return rejected("'--profile full-program-v1' does not support '--store': recording/1 contract is strict-int-v1")
+    }
+    if profile == .StrictIntV1 {
+        for sid in [old_id.clone(), new_id.clone()] {
+            match catalog_lookup_subject(cat, sid) {
+                .Some(s) => {
+                    if !s.args.is_empty() || !s.files.is_empty() {
+                        return rejected("catalog subject '$sid' uses args/files; select '--profile full-program-v1'")
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
     let generator = match generator_opt {
         .Some(g) => g
         .None => GeneratorKind.AxGen2
@@ -603,6 +632,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         scope: scope.clone()
         domain: domain.clone()
         schema: .Some(schema_value.clone())
+        profile: profile
     }
 
     // M-03: validate the decision store and its authority BEFORE observing any subject.
@@ -1103,6 +1133,14 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
     }
     let cat = try { parse_trusted_catalog(cat_raw)? } catch {
         RecordingError { message } => return rejected("invalid catalog: $message")
+    }
+    match catalog_lookup_subject(cat, sid) {
+        .Some(s) => {
+            if !s.args.is_empty() || !s.files.is_empty() {
+                return rejected("catalog subject '$sid' uses args/files; verify supports only strict-int-v1 subjects")
+            }
+        }
+        .None => {}
     }
 
     let needed_invocations = suite.cases.len() * 3

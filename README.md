@@ -178,6 +178,20 @@ axiom compare \
   --catalog catalog.json \
   --cases 100 --seed 42 --max-invocations 10000 --deadline-ms 120000 --format json
 
+# Compare real standalone programs without a JSON wrapper (full-program-v1)
+# Fixed args and initial files come from the trusted catalog; stdin receives the
+# generated strict JSON input. Stable nonzero exit codes are comparable behavior,
+# stdout/stderr are observed as UTF-8 text or raw bytes (hex chunks), and each
+# attempt's randomized workdir is normalized to <workdir>. Infrastructure failures
+# (timeout/spawn/signal/output limit) remain inconclusive. Evidence persistence
+# (--store) is not yet part of full-program-v1 (recording/1 stays strict-int-v1).
+axiom compare \
+  --old cat --new wc \
+  --profile full-program-v1 --scope tests --domain foreign-1 \
+  --schema tests/fixtures/input.json \
+  --catalog catalog-with-args-files.json \
+  --cases 10 --seed 42 --format json
+
 # Replay, inspect, explain or resolve stored evidence by the report's local run id
 axiom replay --store prod_store --run <report.run_id> --format json
 axiom inspect --store prod_store --run <report.run_id> --format json
@@ -233,7 +247,7 @@ flowchart TD
 ├── cli/                       # Flag parsing, exit codes, text & report/1 JSON formatters
 ├── domain/                    # Pure core: strict-int-v1, ax-json-1, ax-domain-1, partitions, shrinking
 ├── app/                       # Live campaign orchestration & budgets
-├── adapters/                  # Linear PipeChild process runner & atomic private evidence store
+├── adapters/                  # Linear PipeChild process runner (strict-int-v1 & full-program-v1) & atomic private evidence store
 ├── subjects/                  # Standalone synthetic Blood binaries for runner & E2E tests
 ├── dogfood/                   # Self-audit harness (golden corpus + differential ax-json-1 check)
 ├── tests/fixtures/            # Self-contained JSON fixtures (inventario, descuentos, errores, input)
@@ -254,7 +268,7 @@ flowchart TD
 |---|---|---|---|
 | **F01** | `0.0.1` – `0.1.0` | Viability, strict JSON, canonical diff, supervised runner, shrinking & live CLI | Verified (`v0.1.0`) |
 | **F02** | `0.1.1` – `0.2.0` | Intent Memory: private evidence store, data replay, proposals, human authority & `verify` | Verified (`0.2.0`) |
-| **F03** | `0.2.1` – `0.3.0` | Real detector: finds behavior changes without being told where to look, proven blind | In progress (`0.2.3`) |
+| **F03** | `0.2.1` – `0.3.0` | Real detector: finds behavior changes without being told where to look, proven blind | In progress (`0.2.4`) |
 | **F04** | `0.3.1` – `0.4.0` | Real human approval and bounded agent interface (local MCP server reusing the same engine) | Planned |
 | **F05** | `0.4.1` – `0.5.0` | CI and provenance: actionable reports without running incoming changes in a privileged context | Planned |
 | **F06–F08** | `0.5.1` – `0.8.0` | Remaining exploration/counterexamples, multi-agent revisions, crash-safe memory | Planned |

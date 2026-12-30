@@ -12,11 +12,69 @@ pub const MAX_BINARY_BYTES: u64 = 33554432
 pub const MAX_CATALOG_SUBJECTS: u64 = 256
 pub const MAX_CAMPAIGN_DEADLINE_MS: u64 = 120000
 
+// Ficha 024 / ADR-039: trusted catalog entries for the complete-program profile carry
+// fixed arguments and initial files (never derived from generated JSON, guide 05).
+pub const MAX_SUBJECT_ARGS: u64 = 64
+pub const MAX_ARG_BYTES: u64 = 4096
+pub const MAX_SUBJECT_FILES: u64 = 32
+pub const MAX_FILE_BYTES: u64 = 1048576
+pub const MAX_FILES_TOTAL_BYTES: u64 = 1048576
+pub const WORKDIR_PLACEHOLDER: str = "<workdir>"
+
+@derive(Eq)
+pub struct TrustedFile {
+    pub path: str
+    pub content: str
+}
+
 @derive(Eq)
 pub struct TrustedSubject {
     pub id: str
     pub binary_path: str
     pub expected_digest: Option<str> = .None
+    pub args: Vec<str> = []
+    pub files: Vec<TrustedFile> = []
+}
+
+pub fn valid_catalog_file_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 256 || path.starts_with("/") || path.ends_with("/") {
+        return false
+    }
+    let segments = path.split("/")
+    if segments.len() == 0 {
+        return false
+    }
+    for seg in segments {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            let ok = (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 90u8)
+                || (b >= 97u8 && b <= 122u8)
+                || b == 95u8
+                || b == 45u8
+                || b == 46u8
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn catalog_arg_valid(arg: str) -> bool {
+    if arg.len() > MAX_ARG_BYTES {
+        return false
+    }
+    for i in 0..arg.len() {
+        if arg.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
 }
 
 @derive(Eq)
@@ -344,6 +402,190 @@ priv fn observe_subject_process_until(
     mut budget: Budget,
     deadline_ns: u64,
 ) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    observe_subject_profile_until(cat, subject_id, input, mut budget, deadline_ns, .StrictIntV1)
+}
+
+priv fn observe_subject_program(
+    cat: TrustedCatalog,
+    subject_id: str,
+    input: Value,
+    mut budget: Budget,
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    observe_subject_profile_until(cat, subject_id, input, mut budget, u64.MAX, .FullProgramV1)
+}
+
+priv fn observe_subject_program_until(
+    cat: TrustedCatalog,
+    subject_id: str,
+    input: Value,
+    mut budget: Budget,
+    deadline_ns: u64,
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    observe_subject_profile_until(cat, subject_id, input, mut budget, deadline_ns, .FullProgramV1)
+}
+
+// Ficha 024: replace every occurrence of the per-attempt randomized workdir with a
+// declared placeholder so messages citing the temporary folder never raise false alarms.
+priv fn normalize_attempt_bytes(data: [u8], work_dir: str) -> Vec<u8> {
+    let needle = std.bytes.of_str(work_dir)
+    let repl = std.bytes.of_str(WORKDIR_PLACEHOLDER)
+    let out = std.bytes.Bytes.new()
+    let n = data.len()
+    let m = needle.len()
+    let i: u64 = 0
+    while i < n {
+        let matched = false
+        if m > 0 && i + m <= n {
+            let same = for k in 0..m {
+                if data[i + k] != needle[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if same {
+                out.push_bytes(repl)
+                i += m
+                matched = true
+            }
+        }
+        if !matched {
+            out.push_byte(data[i])
+            i += 1
+        }
+    }
+    out.into_vec()
+}
+
+priv fn text_chunks_value(raw: [u8]) -> Option<Value> {
+    let s = try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let chunks: Vec<Value> = []
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = if n - pos > 65536 { pos + 65536 } else { n }
+        while end > pos && !s.is_char_boundary(end) {
+            end -= 1
+        }
+        if end == pos {
+            // A valid UTF-8 character is at most 4 bytes; 65536-byte chunk room always fits.
+            end = if n - pos > 4 { pos + 4 } else { n }
+        }
+        chunks.push(Value.Str(s[pos..end].clone()))
+        pos = end
+    }
+    .Some(Value.Object([
+        ObjectEntry { key: "encoding", value: Value.Str("text") }
+        ObjectEntry { key: "data", value: Value.Array(move chunks) }
+    ]))
+}
+
+priv fn bytes_hex_chunks_value(raw: [u8]) -> Value {
+    let chunks: Vec<Value> = []
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = if n - pos > 32768 { pos + 32768 } else { n }
+        chunks.push(Value.Str(std.enc.hex_str(raw[pos..end])))
+        pos = end
+    }
+    Value.Object([
+        ObjectEntry { key: "encoding", value: Value.Str("bytes") }
+        ObjectEntry { key: "data", value: Value.Array(move chunks) }
+    ])
+}
+
+priv fn stream_observed_value(raw: [u8]) -> Option<Value> {
+    let valid_utf8 = try {
+        std.bytes.validate_utf8(raw)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if valid_utf8 {
+        text_chunks_value(raw)
+    } else {
+        .Some(bytes_hex_chunks_value(raw))
+    }
+}
+
+priv fn program_attempt_value(exit_code: i64, out_raw: [u8], err_raw: [u8], work_dir: str) -> Attempt {
+    let out_norm = normalize_attempt_bytes(out_raw, work_dir)
+    let err_norm = normalize_attempt_bytes(err_raw, work_dir)
+    let .Some(stdout_val) = stream_observed_value(out_norm) else {
+        return Attempt.Err(.OutputLimit)
+    }
+    let .Some(stderr_val) = stream_observed_value(err_norm) else {
+        return Attempt.Err(.OutputLimit)
+    }
+    let v = Value.Object([
+        ObjectEntry { key: "exit_code", value: Value.Int(exit_code) }
+        ObjectEntry { key: "stdout", value: stdout_val }
+        ObjectEntry { key: "stderr", value: stderr_val }
+    ])
+    // The observed behavior must stay embeddable in recording/1 (strict-int-v1 value
+    // limits), otherwise the observation is capped just like an oversized stream.
+    if canonical_json(v).len() > MAX_JSON_BYTES {
+        return Attempt.Err(.OutputLimit)
+    }
+    Attempt.Val(move v)
+}
+
+priv fn materialize_subject_files(work_dir: str, files: [TrustedFile]) -> bool needs { std.sys.Fs } {
+    for f in files {
+        if !valid_catalog_file_path(f.path) {
+            return false
+        }
+        let segments = f.path.split("/")
+        let prefix = work_dir
+        if segments.len() > 1 {
+            for idx in 0..segments.len() - 1 {
+                prefix = "${prefix}/${segments[idx]}"
+                let dir_exists = try {
+                    std.sys.Fs.exists(prefix)?
+                } catch {
+                    std.sys.IoError { .. } => return false
+                }
+                if !dir_exists {
+                    let made = try {
+                        std.sys.Fs.create_dir_mode(prefix, 448u32)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !made {
+                        return false
+                    }
+                }
+            }
+        }
+        let dest = "${work_dir}/${f.path}"
+        let wrote = try {
+            std.sys.Fs.write(dest, std.bytes.of_str(f.content))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            return false
+        }
+    }
+    true
+}
+
+priv fn observe_subject_profile_until(
+    cat: TrustedCatalog,
+    subject_id: str,
+    input: Value,
+    mut budget: Budget,
+    deadline_ns: u64,
+    profile: ProgramProfile,
+) -> Attempt needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let is_full = profile == .FullProgramV1
     // R6-L2: reject already-expired work before reserving budget, hashing binaries or
     // creating a temporary directory.
     if deadline_ns != u64.MAX && std.perf.now_ns() >= deadline_ns {
@@ -443,6 +685,14 @@ priv fn observe_subject_process_until(
         let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
         return Attempt.Err(.Cancelled)
     }
+    if is_full {
+        let files_ok = materialize_subject_files(work_dir, subj.files)
+        if !files_ok {
+            std.sys.Fs.close_quiet(move bin_fd)
+            let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+            return Attempt.Err(.SpawnError)
+        }
+    }
     let is_elf = fd_has_elf_magic(bin_fd, pre_stat.len)
     let script_copy = "${work_dir}/subject_script"
     let program_path = if is_elf {
@@ -488,6 +738,11 @@ priv fn observe_subject_process_until(
         script_copy
     }
     let cmd = std.sys.command(program_path)
+    if is_full {
+        for a in subj.args {
+            std.sys.arg(mut cmd, a)
+        }
+    }
     cmd.env = .Some([])
     cmd.cwd = work_dir.clone()
     let attempt_ns = budget.attempt_timeout_ms * 1000000
@@ -704,18 +959,29 @@ priv fn observe_subject_process_until(
     let .Some(exit_status_val) = exit_status else {
         return Attempt.Err(.SpawnError)
     }
+    let final_exit: i64 = 0
     match exit_status_val {
         .Code { code } => {
-            if code != 0u8 {
+            if !is_full && code != 0u8 {
                 return Attempt.Err(.Nonzero)
             }
+            final_exit = code.to_i64()
         }
         .Signal { .. } => return Attempt.Err(.Signal)
-        .Unknown => return Attempt.Err(.Nonzero)
+        .Unknown => {
+            if is_full {
+                return Attempt.Err(.SpawnError)
+            }
+            return Attempt.Err(.Nonzero)
+        }
     }
 
     if out_buf.len() > MAX_JSON_BYTES || err_buf.len() > MAX_STDERR_BYTES {
         return Attempt.Err(.OutputLimit)
+    }
+
+    if is_full {
+        return program_attempt_value(final_exit, out_buf.view_of(), err_buf.view_of(), work_dir)
     }
 
     let stdout_str = match try out_buf.to_str() {

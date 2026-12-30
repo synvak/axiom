@@ -1951,3 +1951,156 @@ test "f03_023_requested_equals_possible_is_exhausted_and_saturated_domain_marks_
         let _ = try std.sys.Fs.remove_tree(store)
     }
 }
+
+test "f03_024_e047_full_program_nonzero_and_success_are_comparable_difference" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text("target/f03_024_fail.sh", "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'boom\\n'\nprintf 'bad\\n' >&2\nexit 3\n")?
+        std.sys.write_text("target/f03_024_ok.sh", "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'ok\\n'\nexit 0\n")?
+        for p in ["target/f03_024_fail.sh", "target/f03_024_ok.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        std.sys.write_text("target/f03_024_bool_schema.json", "{\"type\":\"boolean\"}")?
+        std.sys.write_text(
+            "target/f03_024_e047_catalog.json",
+            "{\"subjects\":[{\"id\":\"before\",\"path\":\"target/f03_024_fail.sh\"},{\"id\":\"after\",\"path\":\"target/f03_024_ok.sh\"}]}",
+        )?
+        let out = dispatch_cli([
+            "compare", "--old", "before", "--new", "after",
+            "--scope", "tests", "--domain", "f03-024",
+            "--profile", "full-program-v1",
+            "--schema", "target/f03_024_bool_schema.json",
+            "--catalog", "target/f03_024_e047_catalog.json",
+            "--cases", "1", "--seed", "42", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        let parsed = parse_strict_json(out.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(entries, "policy") == .Some(Value.Str("full-program-v1"))
+        assert obj_field(entries, "status") == .Some(Value.Str("needs_decision"))
+        assert obj_field(entries, "attempts") == .Some(Value.Int(6))
+        let .Some(Value.Object(counts)) = obj_field(entries, "counts") else {
+            assert false
+            return ()
+        }
+        assert obj_field(counts, "planned") == .Some(Value.Int(1))
+        assert obj_field(counts, "needs_decision") == .Some(Value.Int(1))
+    }
+}
+
+test "f03_024_e048_temp_dir_message_normalized_no_false_alarm" {
+    provide { std.os.Libc, std.sys.Host } {
+        let body = "#!/bin/sh\n/bin/cat >/dev/null\npwd\npwd >&2\nexit 0\n"
+        std.sys.write_text("target/f03_024_pwd_a.sh", body)?
+        std.sys.write_text("target/f03_024_pwd_b.sh", body)?
+        for p in ["target/f03_024_pwd_a.sh", "target/f03_024_pwd_b.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        std.sys.write_text(
+            "target/f03_024_e048_catalog.json",
+            "{\"subjects\":[{\"id\":\"a\",\"path\":\"target/f03_024_pwd_a.sh\"},{\"id\":\"b\",\"path\":\"target/f03_024_pwd_b.sh\"}]}",
+        )?
+        let out = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--scope", "tests", "--domain", "f03-024",
+            "--profile", "full-program-v1",
+            "--schema", "target/f03_024_bool_schema.json",
+            "--catalog", "target/f03_024_e048_catalog.json",
+            "--cases", "1", "--seed", "42", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let parsed = parse_strict_json(out.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(entries, "status") == .Some(Value.Str("observed_ok"))
+        assert obj_field(entries, "policy") == .Some(Value.Str("full-program-v1"))
+        assert obj_field(entries, "attempts") == .Some(Value.Int(6))
+        let .Some(Value.Object(counts)) = obj_field(entries, "counts") else {
+            assert false
+            return ()
+        }
+        assert obj_field(counts, "ok") == .Some(Value.Int(1))
+        assert obj_field(counts, "inconclusive") == .Some(Value.Int(0))
+    }
+}
+
+test "f03_024_full_program_args_files_stdin_bytes_and_profile_rejections" {
+    provide { std.os.Libc, std.sys.Host } {
+        let body = "#!/bin/sh\nread line\nvalue=$$(cat data/input.txt)\nprintf '%s|%s|%s|%s\\n' \"$$1\" \"$$2\" \"$$value\" \"$$line\"\nprintf '\\377' >&2\nexit 7\n"
+        std.sys.write_text("target/f03_024_args_a.sh", body)?
+        std.sys.write_text("target/f03_024_args_b.sh", body)?
+        for p in ["target/f03_024_args_a.sh", "target/f03_024_args_b.sh"] {
+            let ch = std.sys.command("chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, p)
+            let _ = std.sys.Process.run_status(ch)?
+        }
+        std.sys.write_text("target/f03_024_enum_schema.json", "{\"type\":\"string\",\"enum\":[\"alpha\"]}")?
+        std.sys.write_text(
+            "target/f03_024_args_catalog.json",
+            "{\"subjects\":[{\"id\":\"a\",\"path\":\"target/f03_024_args_a.sh\",\"args\":[\"--flag\",\"value\"],\"files\":[{\"path\":\"data/input.txt\",\"content\":\"hola\"}]},{\"id\":\"b\",\"path\":\"target/f03_024_args_b.sh\",\"args\":[\"--flag\",\"value\"],\"files\":[{\"path\":\"data/input.txt\",\"content\":\"hola\"}]}]}",
+        )?
+        let out = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--scope", "tests", "--domain", "f03-024",
+            "--profile", "full-program-v1",
+            "--schema", "target/f03_024_enum_schema.json",
+            "--catalog", "target/f03_024_args_catalog.json",
+            "--cases", "1", "--seed", "42", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let parsed = parse_strict_json(out.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(entries, "status") == .Some(Value.Str("observed_ok"))
+        assert obj_field(entries, "policy") == .Some(Value.Str("full-program-v1"))
+        assert obj_field(entries, "attempts") == .Some(Value.Int(6))
+
+        // --store persistence is refused until a non-strict recording contract exists.
+        let store_rejected = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--scope", "tests", "--domain", "f03-024",
+            "--profile", "full-program-v1",
+            "--schema", "target/f03_024_enum_schema.json",
+            "--catalog", "target/f03_024_args_catalog.json",
+            "--cases", "1", "--seed", "42", "--store", "target/f03_024_store",
+            "--format", "json",
+        ])
+        assert store_rejected.exit_code == EXIT_REJECTED
+        assert store_rejected.stderr.contains("recording/1")
+
+        // --profile is live-only and unknown profiles are rejected before work.
+        let rec = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--profile", "full-program-v1",
+        ])
+        assert rec.exit_code == EXIT_REJECTED
+        let bad = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--profile", "unknown-profile",
+        ])
+        assert bad.exit_code == EXIT_REJECTED
+        assert bad.stderr.contains("profile")
+        let strict_args = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--scope", "tests", "--domain", "f03-024",
+            "--schema", "target/f03_024_enum_schema.json",
+            "--catalog", "target/f03_024_args_catalog.json",
+            "--cases", "1", "--seed", "42", "--format", "json",
+        ])
+        assert strict_args.exit_code == EXIT_REJECTED
+        assert strict_args.stderr.contains("full-program-v1")
+    }
+}
