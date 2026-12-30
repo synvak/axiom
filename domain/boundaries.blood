@@ -1,0 +1,514 @@
+namespace axiom
+
+// Ficha 027 · 0.2.7: deterministic ordered boundary corpus for ax-domain-3 generation.
+// Every candidate is a valid domain value; one-step-outside neighbours are only used
+// as negative controls by tests and are never scheduled as inputs.
+
+@derive(Eq)
+pub struct BoundaryCandidate {
+    pub label: str
+    pub value: Value
+}
+
+@derive(Eq)
+pub struct BoundaryPlan {
+    pub candidates: Vec<BoundaryCandidate>
+    pub truncated: bool
+}
+
+@derive(Eq)
+pub struct BoundaryCoverage {
+    pub planned: u64
+    pub tested: u64
+    pub omitted: u64
+    pub omitted_labels: Vec<str>
+    pub truncated: bool
+}
+
+pub const MAX_BOUNDARY_CANDIDATES: u64 = 64u64
+priv const MAX_BOUNDARY_LABEL_BYTES: u64 = 512u64
+
+priv fn cap_boundary_label(label: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if label.len() <= MAX_BOUNDARY_LABEL_BYTES {
+        out.push_str(label)
+    } else {
+        out.push_str(label[0..MAX_BOUNDARY_LABEL_BYTES])
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Eq)
+priv struct BoundaryOption {
+    pub present: bool
+    pub value: Value
+    pub label: str
+}
+
+priv fn bc_push(
+    mut out: Vec<BoundaryCandidate>,
+    mut seen: Set<str>,
+    mut truncated: bool,
+    label: str,
+    value: Value,
+    cap: u64,
+) {
+    let canon = canonical_json(value)
+    if seen.contains(canon.clone()) {
+        return ()
+    }
+    if out.len() >= cap {
+        truncated = true
+        return ()
+    }
+    let _ = seen.insert(canon)
+    out.push(BoundaryCandidate { label: cap_boundary_label(label), value: value.clone() })
+}
+
+priv fn repeat_pattern(units: [str], len: u64) -> str {
+    let s = ""
+    if units.len() == 0u64 {
+        return s
+    }
+    for i in 0..len {
+        let idx = i % units.len()
+        s.push(units[idx].clone())
+    }
+    s
+}
+
+priv fn unicode_weird_value(len: u64) -> Option<str> {
+    let units: [str] = ["ñ", "λ", "😀", "é", "\u{0085}"]
+    let s = ""
+    for i in 0..len {
+        let idx = i % units.len()
+        let u = units[idx].clone()
+        if s.len() + u.len() > MAX_STRING_BYTES {
+            return .None
+        }
+        s.push(u)
+    }
+    .Some(move s)
+}
+
+priv fn array_fill(value: Value, count: u64) -> Value {
+    let elems: Vec<Value> = []
+    for _ in 0..count {
+        elems.push(value.clone())
+    }
+    Value.Array(move elems)
+}
+
+priv fn array_pair_pattern(first: Value, second: Value, count: u64) -> Value {
+    let elems: Vec<Value> = []
+    for i in 0..count {
+        if i % 2u64 == 0u64 {
+            elems.push(first.clone())
+        } else {
+            elems.push(second.clone())
+        }
+    }
+    Value.Array(move elems)
+}
+
+priv fn build_extreme_object(props: [PropSpec], bias: u64) -> Value {
+    let entries: Vec<ObjectEntry> = []
+    for p in props {
+        if p.required || bias == 1u64 {
+            let rng = ax_gen_new_kind(0u64, .AxGen3)
+            let val = gen_node(p.spec, mut rng, bias)
+            entries.push(ObjectEntry { key: p.name.clone(), value: move val })
+        }
+    }
+    Value.Object(move sorted_entries(entries))
+}
+
+priv fn build_boundary_object(
+    props: [PropSpec],
+    options: [Vec<BoundaryOption>],
+    indices: [u64],
+) -> Value {
+    let entries: Vec<ObjectEntry> = []
+    for pi in 0..props.len() {
+        let chosen = indices[pi]
+        if chosen < options[pi].len() {
+            let opt = options[pi][chosen].clone()
+            if opt.present {
+                entries.push(ObjectEntry { key: props[pi].name.clone(), value: opt.value.clone() })
+            }
+        }
+    }
+    Value.Object(move sorted_entries(entries))
+}
+
+priv fn boundary_object_labels(
+    props: [PropSpec],
+    options: [Vec<BoundaryOption>],
+    indices: [u64],
+    path: str,
+) -> str {
+    let out = "${path}/obj["
+    for pi in 0..props.len() {
+        if out.len() >= MAX_BOUNDARY_LABEL_BYTES {
+            break
+        }
+        if pi > 0u64 {
+            out.push(",")
+        }
+        let chosen = indices[pi]
+        if chosen < options[pi].len() {
+            out.push(options[pi][chosen].label.clone())
+        }
+    }
+    out.push("]")
+    cap_boundary_label(out)
+}
+
+priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<BoundaryCandidate>, bool) {
+    let path = cap_boundary_label(path_arg)
+    let out: Vec<BoundaryCandidate> = []
+    let seen: Set<str> = Set.new()
+    let truncated = false
+    match spec {
+        .Null => {
+            bc_push(mut out, mut seen, mut truncated, "${path}:null", Value.Null, cap)
+        }
+        .Bool => {
+            bc_push(mut out, mut seen, mut truncated, "${path}:bool/false", Value.Bool(false), cap)
+            bc_push(mut out, mut seen, mut truncated, "${path}:bool/true", Value.Bool(true), cap)
+        }
+        .Int { min, max } => {
+            bc_push(mut out, mut seen, mut truncated, "${path}:int/min", Value.Int(min), cap)
+            if max != min {
+                bc_push(mut out, mut seen, mut truncated, "${path}:int/max", Value.Int(max), cap)
+            }
+            if min < max && min + 1i64 <= max {
+                bc_push(mut out, mut seen, mut truncated, "${path}:int/min+1", Value.Int(min + 1i64), cap)
+            }
+            if min < max && max - 1i64 >= min {
+                bc_push(mut out, mut seen, mut truncated, "${path}:int/max-1", Value.Int(max - 1i64), cap)
+            }
+            if min <= 0i64 && 0i64 <= max {
+                bc_push(mut out, mut seen, mut truncated, "${path}:int/zero", Value.Int(0i64), cap)
+            }
+            if min <= -1i64 && -1i64 <= max {
+                bc_push(mut out, mut seen, mut truncated, "${path}:int/neg1", Value.Int(-1i64), cap)
+            }
+            if min <= 1i64 && 1i64 <= max {
+                bc_push(mut out, mut seen, mut truncated, "${path}:int/pos1", Value.Int(1i64), cap)
+            }
+        }
+        .StrEnum { values } => {
+            for i in 0..values.len() {
+                let v = values[i].clone()
+                bc_push(mut out, mut seen, mut truncated, "${path}:enum/${i}", Value.Str(move v), cap)
+            }
+        }
+        .StrFree { min_len, max_len } => {
+            let a_units: [str] = ["a"]
+            let min_text = repeat_pattern(a_units, min_len)
+            bc_push(mut out, mut seen, mut truncated, "${path}:str/min", Value.Str(move min_text), cap)
+            if max_len != min_len {
+                let max_text = repeat_pattern(a_units, max_len)
+                bc_push(mut out, mut seen, mut truncated, "${path}:str/max", Value.Str(move max_text), cap)
+            }
+            if min_len < max_len {
+                let min_next = repeat_pattern(a_units, min_len + 1u64)
+                bc_push(mut out, mut seen, mut truncated, "${path}:str/min+1", Value.Str(move min_next), cap)
+                let max_prev = repeat_pattern(a_units, max_len - 1u64)
+                bc_push(mut out, mut seen, mut truncated, "${path}:str/max-1", Value.Str(move max_prev), cap)
+            }
+            // REV-027-M02: sample enough characters to cover every rare ASCII/control
+            // and multibyte Unicode class whenever the allowed length permits it.
+            let sample_len = if min_len > 8u64 {
+                min_len
+            } else if max_len < 8u64 {
+                max_len
+            } else {
+                8u64
+            }
+            let ascii_weird: [str] = ["\"", "\\", "\n", "\t", "\u{0001}", "\u{001f}", "\u{007f}", "a"]
+            let weird_text = repeat_pattern(ascii_weird, sample_len)
+            bc_push(mut out, mut seen, mut truncated, "${path}:str/weird", Value.Str(move weird_text), cap)
+            let quote_units: [str] = ["\""]
+            let quoted_text = repeat_pattern(quote_units, sample_len)
+            bc_push(mut out, mut seen, mut truncated, "${path}:str/weird-quotes", Value.Str(move quoted_text), cap)
+            match unicode_weird_value(sample_len) {
+                .Some(u) => {
+                    bc_push(mut out, mut seen, mut truncated, "${path}:str/weird-unicode", Value.Str(move u), cap)
+                }
+                .None => {}
+            }
+            if max_len > sample_len && max_len <= 16u64 {
+                let weird_max = repeat_pattern(ascii_weird, max_len)
+                bc_push(mut out, mut seen, mut truncated, "${path}:str/weird-max", Value.Str(move weird_max), cap)
+            }
+        }
+        .Array { item, min_items, max_items } => {
+            let item_path = "${path}[]"
+            let (item_plan, item_trunc) = boundary_values(item.view(), item_path, cap)
+            truncated = truncated || item_trunc
+            if item_plan.len() > 0u64 {
+                let lengths: Vec<u64> = []
+                lengths.push(min_items)
+                if max_items != min_items {
+                    lengths.push(max_items)
+                }
+                if min_items < max_items {
+                    let mid_low = min_items + 1u64
+                    let mid_high = max_items - 1u64
+                    let seen_low = false
+                    for existing in lengths {
+                        if existing == mid_low {
+                            seen_low = true
+                        }
+                    }
+                    if !seen_low {
+                        lengths.push(mid_low)
+                    }
+                    let seen_high = false
+                    for existing in lengths {
+                        if existing == mid_high {
+                            seen_high = true
+                        }
+                    }
+                    if !seen_high {
+                        lengths.push(mid_high)
+                    }
+                }
+                let first_val = item_plan[0].value.clone()
+                let has_second = item_plan.len() > 1u64
+                let second_val = if has_second { item_plan[1].value.clone() } else { Value.Null }
+                let has_last = item_plan.len() > 2u64
+                let last_val = if has_last { item_plan[item_plan.len() - 1u64].value.clone() } else { Value.Null }
+                let overflow = false
+                for len in lengths {
+                    if !overflow {
+                        let base = array_fill(first_val, len)
+                        let b1 = false
+                        bc_push(mut out, mut seen, mut b1, "${path}:array[len=${len}]/base", base, cap)
+                        if b1 {
+                            overflow = true
+                        }
+                        if has_second && !overflow {
+                            let mixed = array_pair_pattern(first_val, second_val, len)
+                            let b2 = false
+                            bc_push(mut out, mut seen, mut b2, "${path}:array[len=${len}]/pair", mixed, cap)
+                            if b2 {
+                                overflow = true
+                            }
+                        }
+                        if has_last && len >= 2u64 && !overflow {
+                            let maxed = array_fill(last_val, len)
+                            let b3 = false
+                            bc_push(mut out, mut seen, mut b3, "${path}:array[len=${len}]/last", maxed, cap)
+                            if b3 {
+                                overflow = true
+                            }
+                        }
+                    }
+                }
+                if overflow {
+                    truncated = true
+                }
+            } else {
+                truncated = true
+            }
+        }
+        .Object { props } => {
+            let options: Vec<Vec<BoundaryOption>> = []
+            for pi in 0..props.len() {
+                let p = props[pi]
+                let prop_options: Vec<BoundaryOption> = []
+                if !p.required {
+                    prop_options.push(BoundaryOption {
+                        present: false
+                        value: Value.Null
+                        label: "absent"
+                    })
+                }
+                let prop_path = "${path}.p${pi}"
+                let (sub, sub_trunc) = boundary_values(p.spec, prop_path, cap)
+                truncated = truncated || sub_trunc
+                for c in sub {
+                    prop_options.push(BoundaryOption {
+                        present: true
+                        value: c.value.clone()
+                        label: c.label.clone()
+                    })
+                }
+                options.push(move prop_options)
+            }
+            if props.len() == 0u64 {
+                bc_push(mut out, mut seen, mut truncated, "${path}/obj:empty", Value.Object([]), cap)
+            } else {
+                let min_obj = build_extreme_object(props, 0u64)
+                bc_push(mut out, mut seen, mut truncated, "${path}/obj:min", min_obj, cap)
+                let max_obj = build_extreme_object(props, 1u64)
+                bc_push(mut out, mut seen, mut truncated, "${path}/obj:max", max_obj, cap)
+                let overflow = false
+                // REV-027-B01: univariate sweep first so every property's own boundaries
+                // are represented before the candidate cap can be filled.
+                for pi in 0..props.len() {
+                    if overflow {
+                        break
+                    }
+                    for oi in 0..options[pi].len() {
+                        if overflow {
+                            break
+                        }
+                        let indices: Vec<u64> = []
+                        for k in 0..props.len() {
+                            if k == pi {
+                                indices.push(oi)
+                            } else {
+                                indices.push(0u64)
+                            }
+                        }
+                        let label = boundary_object_labels(props, options, indices, path)
+                        let obj = build_boundary_object(props, options, indices)
+                        let bucket = false
+                        bc_push(mut out, mut seen, mut bucket, label, obj, cap)
+                        if bucket {
+                            overflow = true
+                        }
+                    }
+                }
+                // REV-027-B01: deterministic pairwise combinations second.
+                for i in 0..props.len() {
+                    if overflow {
+                        break
+                    }
+                    let j = i + 1u64
+                    while j < props.len() && !overflow {
+                        for oi in 0..options[i].len() {
+                            if overflow {
+                                break
+                            }
+                            for oj in 0..options[j].len() {
+                                if overflow {
+                                    break
+                                }
+                                let indices: Vec<u64> = []
+                                for k in 0..props.len() {
+                                    if k == i {
+                                        indices.push(oi)
+                                    } else if k == j {
+                                        indices.push(oj)
+                                    } else {
+                                        indices.push(0u64)
+                                    }
+                                }
+                                let label = boundary_object_labels(props, options, indices, path)
+                                let obj = build_boundary_object(props, options, indices)
+                                let bucket = false
+                                bc_push(mut out, mut seen, mut bucket, label, obj, cap)
+                                if bucket {
+                                    overflow = true
+                                }
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+                if overflow {
+                    truncated = true
+                }
+                // Remaining mixed-radix product fills any capacity left, bounded and
+                // marking truncation only when a new unique candidate overflows the cap.
+                let indices: Vec<u64> = []
+                for _ in 0..props.len() {
+                    indices.push(0u64)
+                }
+                let iterations: u64 = 0
+                let iteration_limit = cap * 8u64 + 32u64
+                while !overflow {
+                    if iterations >= iteration_limit {
+                        truncated = true
+                        break
+                    }
+                    iterations += 1u64
+                    let label = boundary_object_labels(props, options, indices, path)
+                    let obj = build_boundary_object(props, options, indices)
+                    let bucket = false
+                    bc_push(mut out, mut seen, mut bucket, label, obj, cap)
+                    if bucket {
+                        truncated = true
+                        overflow = true
+                        break
+                    }
+                    let carry = true
+                    let pos: u64 = props.len()
+                    while carry && pos > 0u64 {
+                        let i = pos - 1u64
+                        let cur = indices[i]
+                        let next = cur + 1u64
+                        if next < options[i].len() {
+                            indices[i] = next
+                            carry = false
+                        } else {
+                            indices[i] = 0u64
+                            carry = true
+                            pos -= 1u64
+                        }
+                    }
+                    if carry {
+                        break
+                    }
+                }
+            }
+        }
+        .Alternative { branches } => {
+            for bi in 0..branches.len() {
+                let branch_path = "${path}|alt${bi}"
+                let (sub, sub_trunc) = boundary_values(branches[bi], branch_path, cap)
+                truncated = truncated || sub_trunc
+                for c in sub {
+                    bc_push(mut out, mut seen, mut truncated, c.label, c.value, cap)
+                }
+            }
+        }
+    }
+    (out, truncated)
+}
+
+pub fn boundary_plan(spec: DomainSpec) -> BoundaryPlan {
+    let (raw, raw_trunc) = boundary_values(spec, "$", MAX_BOUNDARY_CANDIDATES)
+    let out: Vec<BoundaryCandidate> = []
+    let seen: Set<str> = Set.new()
+    let filtered_trunc = false
+    for c in raw {
+        if !validate_against_domain(spec, c.value) {
+            filtered_trunc = true
+            continue
+        }
+        let canon = canonical_json(c.value)
+        if canon.len() > MAX_JSON_BYTES {
+            filtered_trunc = true
+            continue
+        }
+        if seen.insert(canon) {
+            out.push(c.clone())
+        }
+    }
+    BoundaryPlan { candidates: move out, truncated: raw_trunc || filtered_trunc }
+}
+
+// `base_explored` is how many approved (non-corpus) inputs were actually explored.
+pub fn boundary_coverage_for(spec: DomainSpec, base_explored: u64) -> BoundaryCoverage {
+    let plan = boundary_plan(spec)
+    let planned = plan.candidates.len()
+    let tested = if base_explored < planned { base_explored } else { planned }
+    let omitted = planned - tested
+    let labels: Vec<str> = []
+    for i in tested..planned {
+        labels.push(plan.candidates[i].label.clone())
+    }
+    BoundaryCoverage {
+        planned: planned
+        tested: tested
+        omitted: omitted
+        omitted_labels: move labels
+        truncated: plan.truncated
+    }
+}

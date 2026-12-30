@@ -131,6 +131,17 @@ priv fn render_coverage_lines(cov: CampaignEvidence) -> str {
         }
         .None => {}
     }
+    match cov.boundaries {
+        .Some(b) => {
+            out.push_str("boundaries: planned=${b.planned} · tested=${b.tested} · omitted=${b.omitted} · truncated=${coverage_bool_tag(b.truncated)}\n")
+            if b.omitted_labels.len() > 0u64 {
+                let parts: Vec<str> = [escape_terminal_text(s) for s in b.omitted_labels]
+                let joined = std.text.join(parts, ",")
+                out.push_str("boundaries_omitted: ${joined}\n")
+            }
+        }
+        .None => {}
+    }
     out.to_str() ?? ""
 }
 

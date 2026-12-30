@@ -1,6 +1,6 @@
 namespace axiom
 
-pub const AXIOM_VERSION: str = "0.2.6"
+pub const AXIOM_VERSION: str = "0.2.7"
 
 pub struct CliOutcome {
     pub exit_code: u8
@@ -305,10 +305,10 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             i += 2
         } else if flag == "--generator" {
             if generator_opt.is_some() { return rejected("duplicate option '--generator'") }
-            if i + 1 >= args.len() { return rejected("option '--generator' requires 'ax-gen-1' or 'ax-gen-2'") }
+            if i + 1 >= args.len() { return rejected("option '--generator' requires 'ax-gen-1', 'ax-gen-2' or 'ax-gen-3'") }
             let gv = args[i + 1]
             let .Some(gk) = parse_generator_kind(gv) else {
-                return rejected("unsupported generator '$gv' (expected 'ax-gen-1' or 'ax-gen-2')")
+                return rejected("unsupported generator '$gv' (expected 'ax-gen-1', 'ax-gen-2' or 'ax-gen-3')")
             }
             generator_opt = .Some(gk)
             i += 2
@@ -730,7 +730,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
     let generator = match generator_opt {
         .Some(g) => g
-        .None => GeneratorKind.AxGen2
+        .None => GeneratorKind.AxGen3
     }
     let possible = domain_cardinality_saturated(spec)
     let possible_exact = possible < DOMAIN_CARDINALITY_CAP
@@ -799,6 +799,12 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         incomplete: true
         corpus_sha256: preflight_corpus_sha
         corpus_cases: preflight_corpus_cases
+        boundaries: if generator == .AxGen3 {
+            // Placeholder has tried=0/explored=0: no boundary candidate is tested yet.
+            .Some(boundary_coverage_for(spec, 0u64))
+        } else {
+            .None
+        }
     }
     let preflight_corpus_evidence: Option<CorpusEvidence> = match corpus_config {
         .Some(cc) => .Some(CorpusEvidence {

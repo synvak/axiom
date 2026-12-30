@@ -655,7 +655,7 @@ priv fn run_live_campaign_with_evidence_full(
         spec, cat, subject_ids, num_cases, seed, collect_evidence, deadline_ns,
         max_invocations, retained_budget,
         LiveCampaignConfig {
-            generator: .AxGen2
+            generator: .AxGen3
             scope: LIVE_CAMPAIGN_SCOPE
             domain: LIVE_CAMPAIGN_DOMAIN
         },
@@ -744,9 +744,14 @@ priv fn run_live_campaign_with_evidence_core(
     let evidence_bytes: u64 = 1024
     // R11/M04 / Ficha 023: one sequential generator stream produces unique inputs by
     // canonical bytes; 20 * target + 100 sampling attempts is the default limit (guide 04).
-    // New campaigns use ax-gen-2; ax-gen-1 stays selectable for old campaigns.
+    // New campaigns use ax-gen-3 (Ficha 027); ax-gen-1/ax-gen-2 stay selectable for old campaigns.
     let gen = ax_gen_new_kind(seed, config.generator)
     let seen_inputs: Set<str> = Set.new()
+    let boundary_plan_v3: BoundaryPlan = if config.generator == .AxGen3 {
+        boundary_plan(spec)
+    } else {
+        BoundaryPlan { candidates: [], truncated: false }
+    }
     let generation_attempts: u64 = 0
     let generation_incomplete = false
     let attempt_limit = 20u64 * base_target + 100u64
@@ -790,15 +795,30 @@ priv fn run_live_campaign_with_evidence_core(
             // incomplete.
             let input = Value.Null
             let got_input = false
-            while generation_attempts < attempt_limit && !got_input {
-                let ordinal = if generation_attempts == 0 {
-                    0u64
-                } else if generation_attempts == 1 {
-                    1u64
-                } else {
-                    2u64
+            if config.generator == .AxGen3 && idx < boundary_plan_v3.candidates.len() {
+                let bc = boundary_plan_v3.candidates[idx].clone()
+                generation_attempts += 1u64
+                let key = canonical_json(bc.value)
+                if key.len() > MAX_JSON_BYTES {
+                    generation_incomplete = true
+                } else if seen_inputs.insert(key) {
+                    input = bc.value.clone()
+                    got_input = true
                 }
-                let raw_cand = generate_candidate(spec, mut gen, ordinal)
+            }
+            while got_input == false && generation_attempts < attempt_limit && !generation_incomplete {
+                let raw_cand = if config.generator == .AxGen3 {
+                    gen_node(spec, mut gen, 2u64)
+                } else {
+                    let ordinal = if generation_attempts == 0 {
+                        0u64
+                    } else if generation_attempts == 1 {
+                        1u64
+                    } else {
+                        2u64
+                    }
+                    generate_candidate(spec, mut gen, ordinal)
+                }
                 generation_attempts += 1
                 let cand = if canonical_json(raw_cand).len() <= MAX_JSON_BYTES {
                     raw_cand
@@ -1119,6 +1139,13 @@ priv fn run_live_campaign_with_evidence_core(
         search_attempts: .Some(search_attempts)
         corpus_sha256: corpus_sha256
         corpus_cases: campaign_corpus_cases
+        boundaries: if config.generator == .AxGen3 {
+            // Coverage reports only boundary candidates actually explored; a partial
+            // campaign (deadline/budget/evidence cap) omits the rest with labels.
+            .Some(boundary_coverage_for(spec, base_explored))
+        } else {
+            .None
+        }
     }
     let comparison = finalize_comparison(config.scope, config.domain, policy_tag, move outcomes, skipped)
     comparison.coverage = .Some(move campaign)

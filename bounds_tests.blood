@@ -1,0 +1,871 @@
+namespace axiom
+
+// Ficha 027 · 0.2.7 · Textos libres, bordes y opcionales
+//
+// Behaviour list under TDD (red first):
+// 1. E053: an optional property of type null has two distinct states: absent and null.
+// 2. E054: a single-value integer interval yields one valid input; its adjacent values
+//    are rejected by the domain.
+// 3. Free strings (no enum) require bounded minLength/maxLength, generate ordered
+//    boundary values (empty, very long, weird characters, limit neighbours) and reject
+//    one-step-outside lengths.
+// 4. Object properties may be optional (required subset); alternatives (oneOf/anyOf)
+//    are accepted when branches are disjoint, and absence stays distinct from null.
+// 5. ax-gen-3 is the default reproducible generator: boundary corpus first, then
+//    seeded exploration; ax-gen-1/ax-gen-2 stay reproducible for old campaigns.
+// 6. Campaign/inspect coverage counts boundary candidates tested and omitted (with
+//    labels); recording_meta/1 round-trips and rejects forged boundary evidence.
+
+test "f03_027_e053_optional_null_property_has_two_states" {
+    let raw = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"opt\":{\"type\":\"null\"}},\"required\":[]}"
+    let res = try parse_domain_spec(raw)
+    let .Ok(spec) = res else {
+        assert false
+        return ()
+    }
+    assert validate_against_domain(spec, parse_strict_json("{}")?)
+    assert validate_against_domain(spec, parse_strict_json("{\"opt\":null}")?)
+    assert !validate_against_domain(spec, parse_strict_json("{\"opt\":false}")?)
+    let v0 = generate_case_value(spec, 42, 0)
+    let v1 = generate_case_value(spec, 42, 1)
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(canonical_json(v0))
+    let _ = seen.insert(canonical_json(v1))
+    assert seen.contains("{}")
+    assert seen.contains("{\"opt\":null}")
+    assert canonical_json(v0) != canonical_json(v1)
+}
+
+test "f03_027_free_text_bounds_boundaries_and_weird_characters" {
+    let raw = "{\"type\":\"string\",\"minLength\":0,\"maxLength\":5}"
+    let res = try parse_domain_spec(raw)
+    let .Ok(spec) = res else {
+        assert false
+        return ()
+    }
+    assert validate_against_domain(spec, Value.Str(""))
+    assert validate_against_domain(spec, Value.Str("abcde"))
+    assert validate_against_domain(spec, Value.Str("a\"\\\n\u{0001}"))
+    assert validate_against_domain(spec, Value.Str("ñ😀"))
+    assert !validate_against_domain(spec, Value.Str("abcdef"))
+    let target = effective_generation_target(spec, 10)
+    assert target.0 == 10u64
+    assert !target.1
+}
+
+test "f03_027_optional_and_alternatives_are_accepted_and_generated" {
+    let raw = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"maybe\":{\"oneOf\":[{\"type\":\"null\"},{\"type\":\"integer\",\"minimum\":1,\"maximum\":2}]},\"label\":{\"type\":\"string\",\"enum\":[\"a\",\"b\",\"c\"]}},\"required\":[\"label\"]}"
+    let res = try parse_domain_spec(raw)
+    let .Ok(spec) = res else {
+        assert false
+        return ()
+    }
+    assert validate_against_domain(spec, parse_strict_json("{\"label\":\"a\"}")?)
+    assert validate_against_domain(spec, parse_strict_json("{\"label\":\"a\",\"maybe\":null}")?)
+    assert validate_against_domain(spec, parse_strict_json("{\"label\":\"a\",\"maybe\":1}")?)
+    assert validate_against_domain(spec, parse_strict_json("{\"label\":\"a\",\"maybe\":2}")?)
+    assert !validate_against_domain(spec, parse_strict_json("{\"label\":\"a\",\"maybe\":3}")?)
+    assert !validate_against_domain(spec, parse_strict_json("{\"maybe\":null}")?)
+    // cardinality: label 3 lengths * (1 + integer range 2 + null 1) = 3 * 4 = 12
+    assert domain_cardinality_saturated(spec) == 12u64
+    let target = effective_generation_target(spec, 12)
+    assert target.0 == 12u64
+    assert target.1
+}
+
+test "f03_027_invalid_free_text_and_overlapping_alternatives_rejected" {
+    assert (try parse_domain_spec("{\"type\":\"string\"}")).is_err()
+    assert (try parse_domain_spec("{\"type\":\"string\",\"minLength\":3,\"maxLength\":2}")).is_err()
+    assert (try parse_domain_spec("{\"type\":\"string\",\"minLength\":0,\"maxLength\":70000}")).is_err()
+    assert (try parse_domain_spec("{\"oneOf\":[{\"type\":\"boolean\"},{\"type\":\"boolean\"}]}")).is_err()
+    assert (try parse_domain_spec("{\"oneOf\":[{\"type\":\"integer\",\"minimum\":0,\"maximum\":5},{\"type\":\"integer\",\"minimum\":3,\"maximum\":8}]}")).is_err()
+    assert (try parse_domain_spec("{\"oneOf\":[]}")).is_err()
+}
+
+test "f03_027_ax_gen_3_is_available_and_keeps_legacy_generators" {
+    assert parse_generator_kind("ax-gen-3").is_some()
+    assert generator_kind_tag(GeneratorKind.AxGen3) == "ax-gen-3"
+}
+
+test "f03_027_boundary_campaign_omissions_are_counted" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_027_omissions"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("${root}/schema.json", "{\"type\":\"string\",\"minLength\":0,\"maxLength\":5}")?
+        std.sys.write_text("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-027",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "2", "--seed", "42", "--format", "text",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stdout.contains("campaign: generator=ax-gen-3")
+        assert out.stdout.contains("boundaries: planned=")
+        assert out.stdout.contains("omitted=")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_027_e054_single_value_interval_and_rejected_neighbors" {
+    let spec = parse_domain_spec("{\"type\":\"integer\",\"minimum\":7,\"maximum\":7}")?
+    let target = effective_generation_target(spec, 5)
+    assert target.0 == 1u64
+    assert target.1
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == 1u64
+    assert canonical_json(plan.candidates[0].value) == "7"
+    assert canonical_json(generate_case_value_with(spec, 42, .AxGen3, 0)) == "7"
+    assert validate_against_domain(spec, Value.Int(7))
+    assert !validate_against_domain(spec, Value.Int(6))
+    assert !validate_against_domain(spec, Value.Int(8))
+}
+
+test "f03_027_free_text_boundary_plan_order_weird_chars_and_outside_neighbors" {
+    let spec = parse_domain_spec("{\"type\":\"string\",\"minLength\":0,\"maxLength\":5}")?
+    let plan = boundary_plan(spec)
+    assert !plan.truncated
+    assert plan.candidates.len() >= 6u64
+    assert plan.candidates[0].value == Value.Str("")
+    assert plan.candidates[1].value == Value.Str("aaaaa")
+    let seen: Set<str> = Set.new()
+    let saw_weird = false
+    let saw_quotes = false
+    let saw_unicode = false
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        assert seen.insert(canonical_json(c.value))
+        if c.label.ends_with("str/weird") {
+            saw_weird = true
+            match c.value {
+                .Str(s) => {
+                    assert s.contains("\"")
+                    saw_quotes = true
+                }
+                _ => assert false
+            }
+        }
+        if c.label.ends_with("str/weird-max") {
+            match c.value {
+                .Str(s) => assert s.contains("\\")
+                _ => assert false
+            }
+        }
+        if c.label.ends_with("str/weird-unicode") {
+            saw_unicode = true
+        }
+    }
+    assert saw_weird
+    assert saw_quotes
+    assert saw_unicode
+
+    let bounded = parse_domain_spec("{\"type\":\"string\",\"minLength\":2,\"maxLength\":4}")?
+    assert validate_against_domain(bounded, Value.Str("ab"))
+    assert validate_against_domain(bounded, Value.Str("abcd"))
+    assert validate_against_domain(bounded, Value.Str("ñ😀"))
+    assert !validate_against_domain(bounded, Value.Str("a"))
+    assert !validate_against_domain(bounded, Value.Str("abcde"))
+    assert !validate_against_domain(bounded, Value.Int(1))
+    let plan2 = boundary_plan(bounded)
+    assert !plan2.truncated
+    assert plan2.candidates.len() >= 6u64
+}
+
+test "f03_027_optional_pairs_and_alternatives_boundary_values" {
+    let opt_spec = parse_domain_spec("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"required\":[]}")?
+    assert domain_cardinality_saturated(opt_spec) == 9u64
+    let opt_plan = boundary_plan(opt_spec)
+    assert opt_plan.candidates.len() == 9u64
+    let seen: Set<str> = Set.new()
+    for c in opt_plan.candidates {
+        assert validate_against_domain(opt_spec, c.value)
+        assert seen.insert(canonical_json(c.value))
+    }
+    assert seen.contains("{}")
+    assert seen.contains("{\"a\":true,\"b\":true}")
+    assert seen.contains("{\"a\":false}")
+    assert seen.contains("{\"b\":true}")
+    assert !seen.contains("{\"a\":null}")
+
+    let alt_spec = parse_domain_spec("{\"oneOf\":[{\"type\":\"null\"},{\"type\":\"string\",\"enum\":[\"x\"]},{\"type\":\"integer\",\"minimum\":0,\"maximum\":1}]}")?
+    assert domain_cardinality_saturated(alt_spec) == 4u64
+    let alt_plan = boundary_plan(alt_spec)
+    assert alt_plan.candidates.len() == 4u64
+    let alt_seen: Set<str> = Set.new()
+    for c in alt_plan.candidates {
+        assert validate_against_domain(alt_spec, c.value)
+        assert alt_seen.insert(canonical_json(c.value))
+    }
+    assert alt_seen.contains("null")
+    assert alt_seen.contains("\"x\"")
+    assert alt_seen.contains("0")
+    assert alt_seen.contains("1")
+    assert !validate_against_domain(alt_spec, Value.Bool(false))
+    assert !validate_against_domain(alt_spec, Value.Str("y"))
+
+    let mixed_alt = parse_domain_spec("{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\",\"minLength\":1,\"maxLength\":2}]}")?
+    assert validate_against_domain(mixed_alt, Value.Null)
+    assert validate_against_domain(mixed_alt, Value.Str("ab"))
+    assert !validate_against_domain(mixed_alt, Value.Str(""))
+    assert !validate_against_domain(mixed_alt, Value.Bool(true))
+    let mixed_plan = boundary_plan(mixed_alt)
+    assert mixed_plan.candidates.len() >= 4u64
+}
+
+test "f03_027_boundary_plan_truncates_above_cap_and_campaign_metadata_roundtrips" {
+    provide { std.os.Libc, std.sys.Host } {
+        let many_vals = ""
+        for i in 0..100 {
+            if i > 0 {
+                many_vals = "${many_vals},"
+            }
+            many_vals = "${many_vals}\"v${i}\""
+        }
+        let enum_schema = "{\"type\":\"string\",\"enum\":[${many_vals}]}"
+        let enum_spec = parse_domain_spec(enum_schema)?
+        let enum_plan = boundary_plan(enum_spec)
+        assert enum_plan.candidates.len() == MAX_BOUNDARY_CANDIDATES
+        assert enum_plan.truncated
+
+        let root = "target/f03_027_meta"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(root)?
+        let schema_text = "{\"type\":\"string\",\"minLength\":0,\"maxLength\":5}"
+        std.sys.write_text("${root}/schema.json", schema_text)?
+        std.sys.write_text("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let store = "${root}/store"
+        let spec = parse_domain_spec(schema_text)?
+        let expected_plan = boundary_plan(spec)
+        assert expected_plan.candidates.len() > 2u64
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-027",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "2", "--seed", "42",
+            "--store", store.clone(), "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        let parsed = parse_strict_json(out.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = match obj_field(entries, "run_id") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        let ev_id = match obj_field(entries, "evidence_id") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        assert ev_id.starts_with("ev_")
+        let ins_json = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "json",
+        ])
+        assert ins_json.exit_code == EXIT_OK
+        let ip = parse_strict_json(ins_json.stdout)?
+        let ie = match ip {
+            .Object(e) => e
+            _ => []
+        }
+        let campaign = match obj_field(ie, "campaign") {
+            .Some(.Object(c)) => c
+            _ => []
+        }
+        let boundaries = match obj_field(campaign, "boundaries") {
+            .Some(.Object(b)) => b
+            _ => []
+        }
+        let planned = match obj_field(boundaries, "planned") {
+            .Some(.Int(n)) => n.to_u64()
+            _ => 0u64
+        }
+        let tested = match obj_field(boundaries, "tested") {
+            .Some(.Int(n)) => n.to_u64()
+            _ => 0u64
+        }
+        let omitted = match obj_field(boundaries, "omitted") {
+            .Some(.Int(n)) => n.to_u64()
+            _ => 0u64
+        }
+        let truncated = match obj_field(boundaries, "truncated") {
+            .Some(.Bool(b)) => b
+            _ => true
+        }
+        assert planned == expected_plan.candidates.len()
+        assert tested == 2u64
+        assert omitted == planned - 2u64
+        assert !truncated
+        let labels = match obj_field(boundaries, "omitted_labels") {
+            .Some(.Array(a)) => a.clone()
+            _ => []
+        }
+        assert labels.len() == omitted
+
+        let ins_text = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "text",
+        ])
+        assert ins_text.exit_code == EXIT_OK
+        assert ins_text.stdout.contains("boundaries: planned=")
+        assert ins_text.stdout.contains("tested=2")
+        assert ins_text.stdout.contains("boundaries_omitted:")
+
+        let raw_meta = std.sys.Fs.read_text("${store}/evidence/${ev_id}.meta.json")?
+        assert parse_recording_meta(raw_meta).is_some()
+        let tampered_sum = raw_meta.replace("\"tested\":2", "\"tested\":1")
+        assert parse_recording_meta(tampered_sum).is_none()
+        let tampered_trunc = raw_meta.replace("\"truncated\":false", "\"truncated\":true")
+        assert parse_recording_meta(tampered_trunc).is_none()
+        let tampered_gen = raw_meta.replace("\"generator\":\"ax-gen-3\"", "\"generator\":\"ax-gen-2\"")
+        assert parse_recording_meta(tampered_gen).is_none()
+
+        let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+        let bool_schema = parse_strict_json("{\"type\":\"boolean\"}")?
+        let bool_sha = "sha256:${sha256_hex_str(canonical_json(bool_schema))}"
+        let missing_boundaries = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 0
+            campaign: .Some(CampaignEvidence {
+                generator: .Some("ax-gen-3")
+                seed: .Some(42)
+                schema_sha256: .Some(bool_sha)
+                schema: .Some(bool_schema)
+                binaries: [
+                    SubjectFingerprint { subject: "a", sha256: zero.clone() }
+                    SubjectFingerprint { subject: "b", sha256: zero.clone() }
+                ]
+                requested: 2
+                target: 2
+                tried: 0
+                possible: 2
+                possible_exact: true
+                exhausted: false
+                incomplete: true
+                explored: .Some(0u64)
+                search_attempts: .Some(0u64)
+            })
+        })
+        assert parse_recording_meta(missing_boundaries).is_none()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_027_nested_alternative_overlap_rejected_and_disjoint_accepted" {
+    // Nested alternative as the second branch must still be checked for overlap.
+    let overlap = "{\"oneOf\":[{\"type\":\"integer\",\"minimum\":0,\"maximum\":2},{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},{\"type\":\"boolean\"}]}]}"
+    assert (try parse_domain_spec(overlap)).is_err()
+    let overlap_rev = "{\"oneOf\":[{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},{\"type\":\"boolean\"}]},{\"type\":\"integer\",\"minimum\":0,\"maximum\":2}]}"
+    assert (try parse_domain_spec(overlap_rev)).is_err()
+    let nested_ok = "{\"oneOf\":[{\"type\":\"null\"},{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"integer\",\"minimum\":0,\"maximum\":2}]}]}"
+    let .Ok(spec) = try parse_domain_spec(nested_ok) else {
+        assert false
+        return ()
+    }
+    assert domain_cardinality_saturated(spec) == 6u64
+    assert validate_against_domain(spec, Value.Null)
+    assert validate_against_domain(spec, Value.Bool(true))
+    assert validate_against_domain(spec, Value.Int(2))
+    assert !validate_against_domain(spec, Value.Int(3))
+    assert !validate_against_domain(spec, Value.Str("x"))
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == 6u64
+    // Keyword/syntax boundaries: type arrays and combining oneOf+anyOf stay unsupported.
+    assert (try parse_domain_spec("{\"type\":[\"null\",\"integer\"]}")).is_err()
+    assert (try parse_domain_spec("{\"oneOf\":[{\"type\":\"null\"}],\"anyOf\":[{\"type\":\"boolean\"}]}")).is_err()
+}
+
+test "f03_027_long_free_text_and_one_step_outside_neighbors" {
+    let long_raw = "{\"type\":\"string\",\"minLength\":65536,\"maxLength\":65536}"
+    let .Ok(long_spec) = try parse_domain_spec(long_raw) else {
+        assert false
+        return ()
+    }
+    let long_plan = boundary_plan(long_spec)
+    assert !long_plan.truncated
+    assert long_plan.candidates.len() >= 1u64
+    match long_plan.candidates[0].value {
+        .Str(s) => {
+            assert s.len() == 65536u64
+            assert validate_against_domain(long_spec, Value.Str(s.clone()))
+        }
+        _ => assert false
+    }
+    let too_long = repeat_pattern(["a"], 65537) // test-local via manual build below
+    assert !validate_against_domain(long_spec, Value.Str(too_long))
+    let small = parse_domain_spec("{\"type\":\"string\",\"minLength\":3,\"maxLength\":5}")?
+    assert validate_against_domain(small, Value.Str("abc"))
+    assert validate_against_domain(small, Value.Str("abcde"))
+    assert !validate_against_domain(small, Value.Str("ab"))
+    assert !validate_against_domain(small, Value.Str("abcdef"))
+    assert !validate_against_domain(small, Value.Str("ññ"))
+    assert validate_against_domain(small, Value.Str("ñññ"))
+    assert !validate_against_domain(small, Value.Str("ññññññ"))
+}
+
+test "f03_027_partial_boundary_coverage_counts_only_explored_inputs" {
+    provide { std.os.Libc, std.sys.Host } {
+        let schema_text = "{\"type\":\"string\",\"minLength\":0,\"maxLength\":5}"
+        let schema_v = parse_strict_json(schema_text)?
+        let spec = parse_domain_spec(schema_text)?
+        let plan = boundary_plan(spec)
+        assert plan.candidates.len() > 2u64
+        let schema_sha = "sha256:${sha256_hex_str(canonical_json(schema_v))}"
+        let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+        let covered = boundary_coverage_for(spec, 2u64)
+        assert covered.planned == plan.candidates.len()
+        assert covered.tested == 2u64
+        assert covered.omitted == plan.candidates.len() - 2u64
+        assert covered.omitted_labels.len() == covered.omitted
+        let meta = RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 8
+            campaign: .Some(CampaignEvidence {
+                generator: .Some("ax-gen-3")
+                seed: .Some(42)
+                schema_sha256: .Some(schema_sha.clone())
+                schema: .Some(schema_v.clone())
+                binaries: [
+                    SubjectFingerprint { subject: "a", sha256: zero.clone() }
+                ]
+                requested: 10
+                target: 10
+                tried: 0
+                possible: DOMAIN_CARDINALITY_CAP
+                possible_exact: false
+                exhausted: false
+                incomplete: true
+                explored: .Some(2u64)
+                search_attempts: .Some(2u64)
+                boundaries: .Some(covered.clone())
+            })
+        }
+        let raw = serialize_recording_meta(meta)
+        assert parse_recording_meta(raw).is_some()
+        // Claiming a third boundary candidate tested while only two inputs were explored
+        // must fail the closed parser.
+        let forged = RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 8
+            campaign: .Some(CampaignEvidence {
+                generator: .Some("ax-gen-3")
+                seed: .Some(42)
+                schema_sha256: .Some(schema_sha)
+                schema: .Some(schema_v)
+                binaries: [
+                    SubjectFingerprint { subject: "a", sha256: zero }
+                ]
+                requested: 10
+                target: 10
+                tried: 0
+                possible: DOMAIN_CARDINALITY_CAP
+                possible_exact: false
+                exhausted: false
+                incomplete: true
+                explored: .Some(2u64)
+                search_attempts: .Some(2u64)
+                boundaries: .Some(boundary_coverage_for(spec, 3u64))
+            })
+        }
+        assert parse_recording_meta(serialize_recording_meta(forged)).is_none()
+    }
+}
+
+test "f03_027_sparse_recorded_cases_validate_against_boundary_plan" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_027_sparse_cases"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(root)?
+        let schema_text = "{\"type\":\"string\",\"minLength\":0,\"maxLength\":5}"
+        std.sys.write_text("${root}/schema.json", schema_text)?
+        std.sys.write_text("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let store = "${root}/store"
+        let jout = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-027",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--cases", "20", "--seed", "42",
+            "--store", store.clone(), "--format", "json",
+        ])
+        assert jout.exit_code == EXIT_OK
+        let report = parse_strict_json(jout.stdout)?
+        let entries = match report {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = match obj_field(entries, "run_id") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        assert run_id.len() > 0u64
+        let ins = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "text",
+        ])
+        assert ins.exit_code == EXIT_OK
+        assert ins.stdout.contains("boundaries: planned=")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_027_optional_removal_mutation_and_free_text_corpus" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_027_corpus"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${root}/corpus/tests")?
+        std.sys.write_text("${root}/corpus/tests/sample.json", "{\"req\":\"x\",\"opt\":\"a\"}")?
+        std.sys.write_text("${root}/corpus/tests/string.txt", "\"hello\"")?
+        let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"req\":{\"type\":\"string\",\"enum\":[\"x\"]},\"opt\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"req\"]}"
+        let spec = parse_domain_spec(schema)?
+        let parent = parse_strict_json("{\"req\":\"x\",\"opt\":\"a\"}")?
+        let mutations = mutation_candidates(spec, parent, [], 42, 1, 0, 16)
+        let saw_removed_optional = false
+        for m in mutations {
+            if canonical_json(m.value) == "{\"req\":\"x\"}" {
+                saw_removed_optional = true
+            }
+        }
+        assert saw_removed_optional
+
+        let alt_spec = parse_domain_spec("{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"boolean\"},\"minItems\":1,\"maxItems\":3},{\"type\":\"null\"}]}")?
+        let alt_parent = parse_strict_json("[true]")?
+        let alt_mutations = mutation_candidates(alt_spec, alt_parent, [], 42, 1, 0, 16)
+        let saw_alt_repeat = false
+        for m in alt_mutations {
+            if canonical_json(m.value) == "[true,true]" {
+                saw_alt_repeat = true
+            }
+        }
+        assert saw_alt_repeat
+
+        let str_spec = parse_domain_spec("{\"type\":\"string\",\"minLength\":1,\"maxLength\":8}")?
+        let extraction = extract_corpus("${root}/corpus", str_spec)?
+        assert extraction.unique >= 1u64
+        let found_hello = false
+        for seed in extraction.seeds {
+            if canonical_json(seed.value) == "\"hello\"" {
+                found_hello = true
+            }
+        }
+        assert found_hello
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+// Ficha 027 · external blind review R1 regression tests (REV-027-A01/M01/M02/M03/B01/B02/B03).
+
+test "f03_027_review_a01_recorded_case_index_must_be_explored" {
+    let schema_text = "{\"type\":\"string\",\"minLength\":0,\"maxLength\":5}"
+    let schema_v = parse_strict_json(schema_text)?
+    let spec = parse_domain_spec(schema_text)?
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() >= 7u64
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    let schema_sha = "sha256:${sha256_hex_str(canonical_json(schema_v))}"
+    let forged_rec = Recording {
+        scope: "tests"
+        domain: "f03-027"
+        policy: "strict-int-v1"
+        subjects: ["a", "b"]
+        cases: [
+            RecordedCase {
+                id: "case_5"
+                input: plan.candidates[5].value.clone()
+                series: [
+                    SubjectSeries { subject: "a", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }
+                    SubjectSeries { subject: "b", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }
+                ]
+            }
+        ]
+        skipped: 0
+    }
+    let forged = CampaignEvidence {
+        generator: .Some("ax-gen-3")
+        seed: .Some(42u64)
+        schema_sha256: .Some(schema_sha.clone())
+        schema: .Some(schema_v.clone())
+        binaries: [
+            SubjectFingerprint { subject: "a", sha256: zero.clone() }
+            SubjectFingerprint { subject: "b", sha256: zero.clone() }
+        ]
+        requested: 10u64
+        target: 10u64
+        tried: 1u64
+        possible: DOMAIN_CARDINALITY_CAP
+        possible_exact: false
+        exhausted: false
+        incomplete: true
+        explored: .Some(2u64)
+        search_attempts: .Some(4u64)
+        boundaries: .Some(boundary_coverage_for(spec, 2u64))
+    }
+    assert !campaign_matches_recording(forged, forged_rec, 8u64, false)
+
+    let valid_rec = Recording {
+        scope: "tests"
+        domain: "f03-027"
+        policy: "strict-int-v1"
+        subjects: ["a", "b"]
+        cases: [
+            RecordedCase {
+                id: "case_1"
+                input: plan.candidates[1].value.clone()
+                series: [
+                    SubjectSeries { subject: "a", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }
+                    SubjectSeries { subject: "b", attempts: [Attempt.Val(Value.Null), Attempt.Val(Value.Null), Attempt.Val(Value.Null)] }
+                ]
+            }
+        ]
+        skipped: 0
+    }
+    let valid = CampaignEvidence {
+        generator: .Some("ax-gen-3")
+        seed: .Some(42u64)
+        schema_sha256: .Some(schema_sha)
+        schema: .Some(schema_v)
+        binaries: [
+            SubjectFingerprint { subject: "a", sha256: zero.clone() }
+            SubjectFingerprint { subject: "b", sha256: zero }
+        ]
+        requested: 10u64
+        target: 10u64
+        tried: 1u64
+        possible: DOMAIN_CARDINALITY_CAP
+        possible_exact: false
+        exhausted: false
+        incomplete: true
+        explored: .Some(2u64)
+        search_attempts: .Some(4u64)
+        boundaries: .Some(boundary_coverage_for(spec, 2u64))
+    }
+    assert campaign_matches_recording(valid, valid_rec, 8u64, false)
+}
+
+test "f03_027_review_m01_object_exact_cap_is_not_truncated" {
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"a0\",\"a1\",\"a2\",\"a3\",\"a4\",\"a5\",\"a6\",\"a7\"]},\"b\":{\"type\":\"string\",\"enum\":[\"b0\",\"b1\",\"b2\",\"b3\",\"b4\",\"b5\",\"b6\",\"b7\"]}},\"required\":[\"a\",\"b\"]}"
+    let spec = parse_domain_spec(schema)?
+    assert domain_cardinality_saturated(spec) == 64u64
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == 64u64
+    assert !plan.truncated
+    let seen: Set<str> = Set.new()
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        assert seen.insert(canonical_json(c.value))
+    }
+}
+
+test "f03_027_review_m02_long_free_text_covers_weird_and_unicode" {
+    let spec = parse_domain_spec("{\"type\":\"string\",\"minLength\":0,\"maxLength\":64}")?
+    let plan = boundary_plan(spec)
+    assert !plan.truncated
+    let saw_backslash = false
+    let saw_newline = false
+    let saw_tab = false
+    let saw_controls = false
+    let saw_emoji = false
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        match c.value {
+            .Str(s) => {
+                if s.contains("\\") { saw_backslash = true }
+                if s.contains("\n") { saw_newline = true }
+                if s.contains("\t") { saw_tab = true }
+                if s.contains("\u{0001}") && s.contains("\u{001f}") && s.contains("\u{007f}") {
+                    saw_controls = true
+                }
+                if s.contains("😀") { saw_emoji = true }
+            }
+            _ => assert false
+        }
+    }
+    assert saw_backslash
+    assert saw_newline
+    assert saw_tab
+    assert saw_controls
+    assert saw_emoji
+}
+
+test "f03_027_review_m03_free_text_default_cases_100_is_complete" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = "target/f03_027_review_m03"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("${root}/schema.json", "{\"type\":\"string\",\"minLength\":0,\"maxLength\":1}")?
+        std.sys.write_text("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        let out = dispatch_cli([
+            "compare", "--old", "old", "--new", "new",
+            "--scope", "tests", "--domain", "f03-027",
+            "--schema", "${root}/schema.json",
+            "--catalog", "${root}/catalog.json",
+            "--seed", "42", "--format", "text",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stdout.contains("explored=100")
+        assert out.stdout.contains("incomplete=no")
+        assert !out.stderr.contains("campaign incomplete")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "f03_027_review_b01_object_sweeps_each_property_before_cap" {
+    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"a0\",\"a1\",\"a2\",\"a3\",\"a4\",\"a5\",\"a6\",\"a7\"]},\"b\":{\"type\":\"string\",\"enum\":[\"b0\",\"b1\",\"b2\",\"b3\",\"b4\",\"b5\",\"b6\",\"b7\"]},\"c\":{\"type\":\"string\",\"enum\":[\"c0\",\"c1\",\"c2\",\"c3\",\"c4\",\"c5\",\"c6\",\"c7\"]},\"d\":{\"type\":\"string\",\"enum\":[\"d0\",\"d1\",\"d2\",\"d3\",\"d4\",\"d5\",\"d6\",\"d7\"]}},\"required\":[\"a\",\"b\",\"c\",\"d\"]}"
+    let spec = parse_domain_spec(schema)?
+    let plan = boundary_plan(spec)
+    assert plan.candidates.len() == MAX_BOUNDARY_CANDIDATES
+    assert plan.truncated
+    let seen_a: Set<str> = Set.new()
+    for c in plan.candidates {
+        assert validate_against_domain(spec, c.value)
+        match c.value {
+            .Object(entries) => {
+                for e in entries {
+                    if e.key == "a" {
+                        match e.value {
+                            .Str(s) => { let _ = seen_a.insert(s.clone()) }
+                            _ => assert false
+                        }
+                    }
+                }
+            }
+            _ => assert false
+        }
+    }
+    for i in 0..8 {
+        assert seen_a.contains("a${i}")
+    }
+}
+
+test "f03_027_review_b02_alternative_mutations_only_descend_matching_branch" {
+    let alt_spec = parse_domain_spec("{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"boolean\"},\"minItems\":1,\"maxItems\":40},{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"minItems\":1,\"maxItems\":40}]}")?
+    let ints: Vec<Value> = []
+    for i in 0..32 {
+        ints.push(Value.Int(i.to_i64()))
+    }
+    let parent = Value.Array(move ints)
+    let partner_ints: Vec<Value> = []
+    for i in 0..32 {
+        partner_ints.push(Value.Int((i + 50u64).to_i64()))
+    }
+    let partner = Value.Array(move partner_ints)
+    let mutations = mutation_candidates(alt_spec, parent, [partner], 42u64, 1u64, 0u64, 8u64)
+    let saw_remove = false
+    let saw_repeat = false
+    let saw_mix = false
+    for m in mutations {
+        assert validate_against_domain(alt_spec, m.value)
+        if m.op == "remove" { saw_remove = true }
+        if m.op == "repeat" { saw_repeat = true }
+        if m.op == "mix" { saw_mix = true }
+    }
+    assert saw_remove
+    assert saw_repeat
+    assert saw_mix
+
+    // A non-matching first branch that produces >=32 globally invalid candidates
+    // must not starve the valid descending branch (cap 32).
+    let starvation_spec = parse_domain_spec("{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"p2\":{\"type\":\"array\",\"items\":{\"type\":\"boolean\"},\"minItems\":1,\"maxItems\":5}},\"required\":[\"p2\"]},\"minItems\":1,\"maxItems\":16},{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"p1\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10},\"p2\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"minItems\":1,\"maxItems\":2}},\"required\":[\"p1\",\"p2\"]},\"minItems\":1,\"maxItems\":40}]}")?
+    let elems: Vec<Value> = []
+    for _ in 0..16 {
+        let p2_inner: Vec<Value> = [Value.Int(1), Value.Int(2)]
+        elems.push(Value.Object([
+            ObjectEntry { key: "p1", value: Value.Int(5) }
+            ObjectEntry { key: "p2", value: Value.Array(move p2_inner) }
+        ]))
+    }
+    let starvation_parent = Value.Array(move elems)
+    assert validate_against_domain(starvation_spec, starvation_parent)
+    let starvation_mutations = mutation_candidates(starvation_spec, starvation_parent, [], 42u64, 1u64, 0u64, 8u64)
+    let saw_starvation_repeat = false
+    for m in starvation_mutations {
+        assert validate_against_domain(starvation_spec, m.value)
+        if m.op == "repeat" { saw_starvation_repeat = true }
+    }
+    assert saw_starvation_repeat
+
+    let nested_spec = parse_domain_spec("{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"boolean\"},\"minItems\":1,\"maxItems\":4},\"minItems\":1,\"maxItems\":40},{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"minItems\":1,\"maxItems\":4},\"minItems\":1,\"maxItems\":40}]}")?
+    let outer: Vec<Value> = []
+    for _ in 0..12 {
+        let inner: Vec<Value> = [Value.Int(1), Value.Int(2), Value.Int(3)]
+        outer.push(Value.Array(move inner))
+    }
+    let nested_parent = Value.Array(move outer)
+    let nested_mutations = mutation_candidates(nested_spec, nested_parent, [], 42u64, 1u64, 0u64, 8u64)
+    let saw_reorder = false
+    for m in nested_mutations {
+        assert validate_against_domain(nested_spec, m.value)
+        if m.op == "reorder" { saw_reorder = true }
+    }
+    assert saw_reorder
+}
+
+test "f03_027_review_b03_legacy_generators_reproducible_without_boundaries" {
+    provide { std.os.Libc, std.sys.Host } {
+        assert parse_generator_kind("ax-gen-1").is_some()
+        assert parse_generator_kind("ax-gen-2").is_some()
+        assert generator_kind_tag(GeneratorKind.AxGen1) == "ax-gen-1"
+        assert generator_kind_tag(GeneratorKind.AxGen2) == "ax-gen-2"
+        assert parse_generator_kind("ax-gen-9").is_none()
+
+        let bool_spec = DomainSpec.Bool
+        let g1a = generate_case_value_with(bool_spec, 42u64, .AxGen1, 5u64)
+        let g1b = generate_case_value_with(bool_spec, 42u64, .AxGen1, 5u64)
+        assert canonical_json(g1a) == canonical_json(g1b)
+        let g2a = generate_case_value_with(bool_spec, 42u64, .AxGen2, 5u64)
+        let g2b = generate_case_value_with(bool_spec, 42u64, .AxGen2, 5u64)
+        assert canonical_json(g2a) == canonical_json(g2b)
+
+        let root = "target/f03_027_review_b03"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("${root}/schema.json", "{\"type\":\"boolean\"}")?
+        std.sys.write_text("${root}/catalog.json", "{\"subjects\":[{\"id\":\"old\",\"path\":\"/bin/cat\"},{\"id\":\"new\",\"path\":\"/bin/cat\"}]}")?
+        for gen in ["ax-gen-1", "ax-gen-2"] {
+            let store = "${root}/store_${gen}"
+            let out = dispatch_cli([
+                "compare", "--old", "old", "--new", "new",
+                "--scope", "tests", "--domain", "f03-027",
+                "--schema", "${root}/schema.json",
+                "--catalog", "${root}/catalog.json",
+                "--generator", gen.clone(),
+                "--cases", "2", "--seed", "42",
+                "--store", store.clone(), "--format", "json",
+            ])
+            assert out.exit_code == EXIT_OK
+            let entries = match parse_strict_json(out.stdout)? {
+                .Object(e) => e
+                _ => []
+            }
+            let run_id = match obj_field(entries, "run_id") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            assert run_id.len() > 0u64
+            let text = dispatch_cli([
+                "inspect", "--store", store.clone(), "--run", run_id.clone(), "--format", "text",
+            ])
+            assert text.exit_code == EXIT_OK
+            assert text.stdout.contains("generator=${gen}")
+            assert !text.stdout.contains("boundaries:")
+            let js = dispatch_cli([
+                "inspect", "--store", store.clone(), "--run", run_id, "--format", "json",
+            ])
+            assert js.exit_code == EXIT_OK
+            let ientries = match parse_strict_json(js.stdout)? {
+                .Object(e) => e
+                _ => []
+            }
+            let campaign = match obj_field(ientries, "campaign") {
+                .Some(.Object(c)) => c
+                _ => []
+            }
+            assert obj_field(campaign, "boundaries") is .None
+        }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
