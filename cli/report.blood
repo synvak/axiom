@@ -121,6 +121,16 @@ priv fn render_coverage_lines(cov: CampaignEvidence) -> str {
         .None => ""
     }
     out.push_str("campaign: generator=$safe_gen · seed=$seed_text · schema_sha256=$safe_schema · binaries=$safe_bins$search_text\n")
+    match cov.corpus_sha256 {
+        .Some(h) => {
+            let corpus_cases_text = match cov.corpus_cases {
+                .Some(n) => "${n}"
+                .None => "0"
+            }
+            out.push_str("corpus: sha256=${escape_terminal_text(h)} · cases=$corpus_cases_text\n")
+        }
+        .None => {}
+    }
     out.to_str() ?? ""
 }
 

@@ -357,6 +357,14 @@ priv fn campaign_to_value(c: CampaignEvidence) -> Value {
         .Some(s) => entries.push(ObjectEntry { key: "search_attempts", value: Value.Int(s.to_i64()) })
         .None => {}
     }
+    match c.corpus_sha256 {
+        .Some(h) => entries.push(ObjectEntry { key: "corpus_sha256", value: Value.Str(h.clone()) })
+        .None => {}
+    }
+    match c.corpus_cases {
+        .Some(n) => entries.push(ObjectEntry { key: "corpus_cases", value: Value.Int(n.to_i64()) })
+        .None => {}
+    }
     Value.Object(move entries)
 }
 
@@ -377,6 +385,10 @@ pub fn serialize_recording_meta(meta: RecordingMeta) -> str {
     if !meta.unreproduced_cases.is_empty() {
         let unrepro_vals: Vec<Value> = [Value.Str(id.clone()) for id in meta.unreproduced_cases]
         entries.push(ObjectEntry { key: "unreproduced_cases", value: Value.Array(move unrepro_vals) })
+    }
+    match meta.corpus {
+        .Some(c) => entries.push(ObjectEntry { key: "corpus", value: corpus_evidence_to_value(c) })
+        .None => {}
     }
     canonical_json(Value.Object(move entries))
 }
@@ -434,6 +446,8 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
             && e.key != "incomplete"
             && e.key != "explored"
             && e.key != "search_attempts"
+            && e.key != "corpus_sha256"
+            && e.key != "corpus_cases"
         {
             return .None
         }
@@ -597,7 +611,39 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
         }
         _ => return .None
     }
-    if requested == 0 || requested > MAX_REPORT_COUNT || target == 0 || target > requested || target > MAX_REPORT_COUNT || tried > target {
+    let corpus_sha256: Option<str> = match obj_field(entries, "corpus_sha256") {
+        .None => .None
+        .Some(.Str(h)) => {
+            if !is_sha256_prefixed(h) {
+                return .None
+            }
+            .Some(h)
+        }
+        _ => return .None
+    }
+    let corpus_cases: Option<u64> = match obj_field(entries, "corpus_cases") {
+        .None => .None
+        .Some(.Int(n)) => {
+            if n < 0 || n.to_u64() > MAX_CORPUS_CASES {
+                return .None
+            }
+            .Some(n.to_u64())
+        }
+        _ => return .None
+    }
+    if corpus_sha256.is_some() != corpus_cases.is_some() {
+        return .None
+    }
+    let max_target = match corpus_cases {
+        .Some(cc) => {
+            if requested > MAX_REPORT_COUNT - cc {
+                return .None
+            }
+            requested + cc
+        }
+        .None => requested
+    }
+    if requested == 0 || requested > MAX_REPORT_COUNT || target == 0 || target > max_target || target > MAX_REPORT_COUNT || tried > target {
         return .None
     }
     let explored: u64 = match explored_opt {
@@ -651,7 +697,16 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
                 return .None
             }
             let target_info = effective_generation_target(spec, requested)
-            if target != target_info.0 {
+            let expected_target = match corpus_cases {
+                .Some(cc) => {
+                    if target_info.0 > MAX_REPORT_COUNT - cc {
+                        return .None
+                    }
+                    target_info.0 + cc
+                }
+                .None => target_info.0
+            }
+            if target != expected_target {
                 return .None
             }
             let expected_exhausted = target_info.1 && tried == possible && !incomplete
@@ -663,6 +718,9 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
             // Verification campaigns do not generate inputs: every suite case is one
             // possible comparison, the target equals the suite and exhaustion is never proved.
             if requested != possible || target != possible || !possible_exact || exhausted {
+                return .None
+            }
+            if corpus_sha256.is_some() || corpus_cases.is_some() {
                 return .None
             }
             // Search-stage fields only exist for generated live campaigns (Ficha 025).
@@ -686,6 +744,8 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
         incomplete: incomplete
         explored: explored_opt
         search_attempts: search_attempts
+        corpus_sha256: corpus_sha256
+        corpus_cases: corpus_cases
     })
 }
 
@@ -761,6 +821,140 @@ priv fn tried_with_skipped_overflows(tried: u64, skipped: u64) -> bool {
     tried > u64.MAX - skipped
 }
 
+priv fn parse_corpus_evidence_value(v: Value) -> Option<CorpusEvidence> {
+    let .Object(entries) = v else {
+        return .None
+    }
+    for e in entries {
+        if e.key != "format"
+            && e.key != "sha256"
+            && e.key != "rounds"
+            && e.key != "files"
+            && e.key != "skipped_files"
+            && e.key != "extracted"
+            && e.key != "unique"
+            && e.key != "mutated"
+            && e.key != "cases"
+            && e.key != "truncated"
+            && e.key != "case_origins"
+        {
+            return .None
+        }
+    }
+    let fmt = match obj_field(entries, "format") {
+        .Some(.Str(s)) => s
+        _ => return .None
+    }
+    if fmt != PROFILE_SEED_CORPUS {
+        return .None
+    }
+    let sha256 = match obj_field(entries, "sha256") {
+        .Some(.Str(s)) if is_sha256_prefixed(s) => s
+        _ => return .None
+    }
+    let .Some(rounds) = campaign_int_field(entries, "rounds") else {
+        return .None
+    }
+    if rounds > MAX_CORPUS_ROUNDS {
+        return .None
+    }
+    let .Some(files) = campaign_int_field(entries, "files") else {
+        return .None
+    }
+    let .Some(skipped_files) = campaign_int_field(entries, "skipped_files") else {
+        return .None
+    }
+    let .Some(extracted) = campaign_int_field(entries, "extracted") else {
+        return .None
+    }
+    let .Some(unique) = campaign_int_field(entries, "unique") else {
+        return .None
+    }
+    let .Some(mutated) = campaign_int_field(entries, "mutated") else {
+        return .None
+    }
+    let .Some(cases) = campaign_int_field(entries, "cases") else {
+        return .None
+    }
+    if files > MAX_CORPUS_FILES
+        || skipped_files > MAX_REPORT_COUNT
+        || extracted > MAX_REPORT_COUNT
+        || unique > MAX_REPORT_COUNT
+        || mutated > MAX_REPORT_COUNT
+        || cases > MAX_CORPUS_CASES
+        || unique > extracted
+        || mutated > cases
+    {
+        return .None
+    }
+    let truncated = match obj_field(entries, "truncated") {
+        .Some(.Bool(b)) => b
+        _ => return .None
+    }
+    let .Some(.Array(origin_vals)) = obj_field(entries, "case_origins") else {
+        return .None
+    }
+    if origin_vals.len() > MAX_REPORT_COUNT || origin_vals.len() > cases {
+        return .None
+    }
+    let case_origins: Vec<CorpusCaseOrigin> = []
+    let seen_cases: Set<str> = Set.new()
+    for ov in origin_vals {
+        match ov {
+            .Object(oe) => {
+                if oe.len() != 2 {
+                    return .None
+                }
+                for e in oe {
+                    if e.key != "case_id" && e.key != "references" {
+                        return .None
+                    }
+                }
+                let cid = match obj_field(oe, "case_id") {
+                    .Some(.Str(s)) if is_valid_id(s) => s
+                    _ => return .None
+                }
+                if !seen_cases.insert(cid.clone()) {
+                    return .None
+                }
+                let .Some(.Array(ref_vals)) = obj_field(oe, "references") else {
+                    return .None
+                }
+                if ref_vals.len() == 0 || ref_vals.len() > MAX_CORPUS_REFERENCES {
+                    return .None
+                }
+                let refs: Vec<str> = []
+                let seen_refs: Set<str> = Set.new()
+                for rv in ref_vals {
+                    match rv {
+                        .Str(r) => {
+                            if !is_valid_corpus_reference(r) || !seen_refs.insert(r.clone()) {
+                                return .None
+                            }
+                            refs.push(r.clone())
+                        }
+                        _ => return .None,
+                    }
+                }
+                case_origins.push(CorpusCaseOrigin { case_id: cid, references: move refs })
+            }
+            _ => return .None,
+        }
+    }
+    .Some(CorpusEvidence {
+        sha256: sha256
+        rounds: rounds
+        files: files
+        skipped_files: skipped_files
+        extracted: extracted
+        unique: unique
+        mutated: mutated
+        cases: cases
+        truncated: truncated
+        case_origins: move case_origins
+    })
+}
+
 pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
     let root = match try parse_strict_json_envelope(raw, MAX_RECORDING_BYTES) {
         .Ok(v) => v
@@ -770,7 +964,7 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
         .Object(entries) => {
             // B03/R3: the metadata format is closed: reject unknown keys and invalid identifiers.
             for e in entries {
-                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" && e.key != "skipped" && e.key != "campaign" && e.key != "unreproduced_cases" {
+                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" && e.key != "skipped" && e.key != "campaign" && e.key != "unreproduced_cases" && e.key != "corpus" {
                     return .None
                 }
             }
@@ -911,12 +1105,47 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
                     .Some(move c)
                 }
             }
+            let corpus: Option<CorpusEvidence> = match obj_field(entries, "corpus") {
+                .None => .None
+                .Some(cv) => {
+                    let .Some(c) = parse_corpus_evidence_value(cv) else {
+                        return .None
+                    }
+                    .Some(move c)
+                }
+            }
+            let has_campaign_corpus = match campaign {
+                .Some(c) => c.corpus_cases.is_some(),
+                .None => false
+            }
+            if has_campaign_corpus != corpus.is_some() {
+                return .None
+            }
+            match corpus {
+                .Some(ce) => {
+                    match campaign {
+                        .Some(c) => {
+                            match c.corpus_cases {
+                                .Some(cc) => if cc != ce.cases { return .None }
+                                .None => return .None
+                            }
+                            match c.corpus_sha256 {
+                                .Some(h) => if h != ce.sha256 { return .None }
+                                .None => return .None
+                            }
+                        }
+                        .None => return .None
+                    }
+                }
+                .None => {}
+            }
             .Some(RecordingMeta {
                 store_env: env
                 active_rules: move rules
                 skipped: skipped
                 campaign: move campaign
                 unreproduced_cases: move unreproduced_cases
+                corpus: move corpus
             })
         }
         _ => .None

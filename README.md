@@ -60,7 +60,7 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 - **Majority is not truth:** If 2 agents return `4` and 1 returns `7`, AXIOM reports `needs_decision` (`exit 1`) and never votes a winner.
 - **Errors are never equality:** If two subjects both crash, time out, or emit malformed JSON, AXIOM reports `inconclusive` (`exit 3`), never `observed_ok`.
 - **Zero-loss strict JSON (`strict-int-v1`):** Rejects duplicate object keys even via Unicode escapes (`{"a":1,"\u0061":2}`), floats (`1.0`, `1e0`), integers outside ±(2⁵³−1), UTF-8 BOM, lone surrogates, and unbounded nesting.
-- **Reproducible & offline:** Seeded generation (`ax-gen-2` SplitMix64 stream with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion; `--generator ax-gen-1` reproduces legacy campaigns), self-identifying campaign evidence (generator, seed, schema and binary SHA-256 fingerprints) with honest tried/explored coverage, separate single-execution search and 3-attempt empirical confirmation (every candidate finding plus a deterministic control sample; an unreproduced finding stays inconclusive and search alone never yields green), canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, and zero network/LLM/cloud dependencies.
+- **Reproducible & offline:** Seeded generation (`ax-gen-2` SplitMix64 stream with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion; `--generator ax-gen-1` reproduces legacy campaigns), self-identifying campaign evidence (generator, seed, schema and binary SHA-256 fingerprints) with honest tried/explored coverage, separate single-execution search and 3-attempt empirical confirmation (every candidate finding plus a deterministic control sample; an unreproduced finding stays inconclusive and search alone never yields green), canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, optional inert seed corpus from tests/docs with provenance and deterministic alteration rounds (`--corpus`), and zero network/LLM/cloud dependencies.
 
 ## Installation & Build
 
@@ -177,6 +177,16 @@ axiom compare \
   --schema tests/fixtures/input.json \
   --catalog catalog.json \
   --cases 100 --seed 42 --max-invocations 10000 --deadline-ms 120000 --format json
+
+# Add real input examples from tests/docs as inert seed corpus and alter them
+# deterministically (remove/repeat/reorder/mix, keeping new-shape inputs for later rounds)
+axiom compare \
+  --old old_inv --new new_inv \
+  --scope inventario --domain orders-1 \
+  --schema tests/fixtures/input.json \
+  --catalog catalog.json \
+  --cases 100 --seed 42 \
+  --corpus ./tests --corpus-rounds 2 --corpus-cases 64 --format json
 
 # Compare real standalone programs without a JSON wrapper (full-program-v1)
 # Fixed args and initial files come from the trusted catalog; stdin receives the

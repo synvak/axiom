@@ -116,6 +116,10 @@ pub struct CampaignEvidence {
     // is treated as explored = tried.
     pub explored: Option<u64> = .None
     pub search_attempts: Option<u64> = .None
+    // Ficha 026 / ADR-040: corpus provenance summary for live campaigns that loaded
+    // tests/docs inputs alongside the approved cases.
+    pub corpus_sha256: Option<str> = .None
+    pub corpus_cases: Option<u64> = .None
 }
 
 // Ficha 025: the stable confirmation profile (ADR-013) is the only source of verdicts.
@@ -193,6 +197,8 @@ pub struct RecordingMeta {
     // reproduce under the three-attempt confirmation profile. Replay keeps them
     // Inconclusive instead of upgrading equal confirmation attempts to ObservedOk.
     pub unreproduced_cases: Vec<str> = []
+    // Ficha 026 (ADR-040): corpus identity and per-case provenance references.
+    pub corpus: Option<CorpusEvidence> = .None
 }
 
 @derive(Eq)

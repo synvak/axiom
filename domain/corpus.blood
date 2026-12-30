@@ -1,0 +1,1131 @@
+namespace axiom
+
+// Ficha 026 / ADR-040: seed corpus extracted as inert text from tests and docs,
+// provenance kept, never executing anything found in them.
+pub const PROFILE_SEED_CORPUS: str = "seed_corpus/1"
+pub const DEFAULT_CORPUS_ROUNDS: u64 = 2
+pub const MAX_CORPUS_ROUNDS: u64 = 8
+pub const DEFAULT_CORPUS_CASES: u64 = 64
+pub const MAX_CORPUS_CASES: u64 = 100000
+pub const MAX_CORPUS_FILES: u64 = 2048
+pub const MAX_CORPUS_FILE_BYTES: u64 = 1048576
+pub const MAX_CORPUS_TOTAL_BYTES: u64 = 16777216
+pub const MAX_CORPUS_DEPTH: u64 = 16
+pub const MAX_CORPUS_VALUES: u64 = 4096
+pub const MAX_CORPUS_REFERENCES: u64 = 16
+pub const MAX_CORPUS_REFERENCE_BYTES: u64 = 512
+pub const MAX_MUTATIONS_PER_PARENT: u64 = 8
+
+@derive(Eq)
+pub struct CorpusSeed {
+    pub value: Value
+    pub references: Vec<str>
+}
+
+@derive(Eq)
+pub struct CorpusExtraction {
+    pub sha256: str
+    pub files: u64
+    pub skipped_files: u64
+    pub bytes_read: u64
+    pub extracted: u64
+    pub unique: u64
+    pub truncated: bool
+    pub seeds: Vec<CorpusSeed>
+}
+
+@derive(Eq)
+pub struct CorpusConfig {
+    pub extraction: CorpusExtraction
+    pub max_cases: u64
+    pub rounds: u64
+}
+
+// Ficha 026: deterministic upper bound of corpus-derived cases that a config can add
+// (seeds + alteration candidates within max_cases and rounds).
+pub fn corpus_max_added_cases(c: CorpusConfig) -> u64 {
+    let seeds = c.extraction.seeds.len()
+    let capped_seeds = if seeds < c.max_cases { seeds } else { c.max_cases }
+    if c.rounds == 0 || seeds == 0 {
+        return capped_seeds
+    }
+    c.max_cases
+}
+
+@derive(Eq)
+pub struct CorpusCaseOrigin {
+    pub case_id: str
+    pub references: Vec<str>
+}
+
+@derive(Eq)
+pub struct CorpusEvidence {
+    pub sha256: str
+    pub rounds: u64
+    pub files: u64
+    pub skipped_files: u64
+    pub extracted: u64,
+    pub unique: u64,
+    pub mutated: u64,
+    pub cases: u64,
+    pub truncated: bool,
+    pub case_origins: Vec<CorpusCaseOrigin>
+}
+
+@derive(Eq, Show)
+pub struct CorpusError {
+    pub message: str
+}
+
+priv fn corpus_err(message: str) -> CorpusError {
+    CorpusError { message: message.clone() }
+}
+
+pub struct MutationCandidate {
+    pub op: str
+    pub value: Value
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn basename_of(path: str) -> str {
+    let cut: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            cut = i + 1
+            found = true
+        }
+    }
+    if found { path[cut..path.len()].clone() } else { path.clone() }
+}
+
+pub fn is_valid_corpus_reference(ref: str) -> bool {
+    if ref.len() == 0 || ref.len() > MAX_CORPUS_REFERENCE_BYTES {
+        return false
+    }
+    if !(ref.starts_with("test:")
+        || ref.starts_with("doc:")
+        || ref.starts_with("schema:")
+        || ref.starts_with("mutation:"))
+    {
+        return false
+    }
+    for i in 0..ref.len() {
+        let b = ref.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn classify_corpus_path(rel: str) -> Option<str> {
+    let lower = ascii_lower(rel)
+    let base = basename_of(lower)
+    let is_test = base.contains("_test.")
+        || base.contains(".test.")
+        || base.starts_with("test_")
+        || base.contains("_spec.")
+        || base.contains(".spec.")
+    if is_test {
+        return .Some("test")
+    }
+    let segs = lower.split("/")
+    for seg in segs {
+        if seg == "test" || seg == "tests" || seg == "testdata" || seg == "spec" || seg == "specs" || seg == "__tests__" {
+            return .Some("test")
+        }
+    }
+    let doc_seg = false
+    for seg in segs {
+        if seg == "doc" || seg == "docs" || seg == "documentation" {
+            doc_seg = true
+        }
+    }
+    let doc_ext = base.ends_with(".md")
+        || base.ends_with(".mkd")
+        || base.ends_with(".markdown")
+        || base.ends_with(".rst")
+        || base.ends_with(".txt")
+        || base.ends_with(".adoc")
+    let doc_name = base.starts_with("readme")
+        || base.starts_with("changelog")
+        || base.starts_with("contributing")
+    if doc_seg || doc_ext || doc_name {
+        return .Some("doc")
+    }
+    .None
+}
+
+priv fn excluded_corpus_dir(lower_name: str) -> bool {
+    lower_name == "node_modules"
+        || lower_name == "target"
+        || lower_name == "vendor"
+        || lower_name == "dist"
+        || lower_name == "build"
+        || lower_name == "__pycache__"
+        || lower_name == ".git"
+        || lower_name == ".hg"
+        || lower_name == ".svn"
+}
+
+priv struct CorpusFileEntry {
+    pub rel: str
+    pub abs: str
+    pub kind: str
+}
+
+priv fn collect_corpus_files(
+    dir_abs: str,
+    rel_prefix: str,
+    depth: u64,
+    mut out: Vec<CorpusFileEntry>,
+    mut skipped: u64,
+) needs { std.sys.Fs } fails { CorpusError } {
+    if out.len() >= MAX_CORPUS_FILES {
+        return ()
+    }
+    let listed = try { std.sys.Fs.list(dir_abs)? } catch {
+        std.sys.IoError { .. } => fail corpus_err("failed to list corpus directory '$dir_abs'")
+    }
+    let entries = [e.clone() for e in listed]
+    entries.sort_by { a, b => compare_str_bytes(a.name, b.name) }
+    for e in entries {
+        if out.len() >= MAX_CORPUS_FILES {
+            return ()
+        }
+        let name = e.name
+        if name == "." || name == ".." || name.starts_with(".") {
+            continue
+        }
+        let child_abs = std.path.join(dir_abs, name)
+        let child_rel = if rel_prefix.is_empty() { name.clone() } else { "${rel_prefix}/${name}" }
+        let st = try { std.sys.Fs.lstat(child_abs)? } catch {
+            std.sys.IoError { .. } => {
+                skipped = skipped + 1
+                continue
+            }
+        }
+        match st.kind {
+            .File => {
+                out.push(CorpusFileEntry { rel: move child_rel, abs: move child_abs, kind: "pending" })
+            }
+            .Dir => {
+                if depth >= MAX_CORPUS_DEPTH || excluded_corpus_dir(ascii_lower(name)) {
+                    continue
+                }
+                let _ = collect_corpus_files(child_abs, child_rel, depth + 1u64, mut out, mut skipped)?
+            }
+            _ => {
+                // Symlinks and special files are never followed or read.
+                skipped = skipped + 1
+            }
+        }
+    }
+}
+
+priv fn first_non_ws_offset(text: str) -> u64 {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn line_at(text: str, offset: u64) -> u64 {
+    let line: u64 = 1
+    let limit = if offset > text.len() { text.len() } else { offset }
+    for i in 0..limit {
+        if text.byte(i) == 10u8 {
+            line += 1
+        }
+    }
+    line
+}
+
+priv fn find_matching_json_span(text: str, start: u64) -> Option<u64> {
+    let stack: Vec<u8> = []
+    let i = start
+    let in_str = false
+    let esc = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 {
+            if stack.len() >= MAX_JSON_DEPTH + 2u64 {
+                return .None
+            }
+            stack.push(125u8)
+        } else if b == 91u8 {
+            if stack.len() >= MAX_JSON_DEPTH + 2u64 {
+                return .None
+            }
+            stack.push(93u8)
+        } else if b == 125u8 || b == 93u8 {
+            if stack.is_empty() {
+                return .None
+            }
+            let expected = stack[stack.len() - 1u64]
+            if b != expected {
+                return .None
+            }
+            if stack.len() == 1u64 {
+                return .Some(i + 1u64)
+            }
+            stack = stack.slice(0, stack.len() - 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_string_span(text: str, start: u64) -> Option<u64> {
+    let i = start + 1u64
+    let esc = false
+    while i < text.len() {
+        if i - start > MAX_STRING_BYTES + 2u64 {
+            return .None
+        }
+        let b = text.byte(i)
+        if esc {
+            esc = false
+        } else if b == 92u8 {
+            esc = true
+        } else if b == 34u8 {
+            return .Some(i + 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spec_is_composite(spec: DomainSpec) -> bool {
+    match spec {
+        .Array { .. } => true
+        .Object { .. } => true
+        _ => false
+    }
+}
+
+priv fn value_ok_for_corpus(spec: DomainSpec, v: Value) -> bool {
+    if canonical_json(v).len() > MAX_JSON_BYTES {
+        return false
+    }
+    if !value_depth_ok(v) || !value_nodes_ok(v) {
+        return false
+    }
+    validate_against_domain(spec, v)
+}
+
+priv fn collect_text_values(spec: DomainSpec, content: str) -> Vec<(Value, u64)> {
+    let out: Vec<(Value, u64)> = []
+    let composite = spec_is_composite(spec)
+    let trimmed = content.trim()
+    let whole_consumed = false
+    if !trimmed.is_empty() && trimmed.len() <= MAX_JSON_BYTES {
+        match try parse_strict_json(trimmed) {
+            .Ok(v) => {
+                if value_ok_for_corpus(spec, v.clone()) {
+                    let off = first_non_ws_offset(content)
+                    out.push((v, line_at(content, off)))
+                    whole_consumed = true
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if whole_consumed {
+        return out
+    }
+    let i: u64 = 0
+    let attempts: u64 = 0
+    while i < content.len() && out.len() < MAX_CORPUS_VALUES {
+        let b = content.byte(i)
+        let advance: u64 = 1u64
+        if b == 123u8 || b == 91u8 {
+            match find_matching_json_span(content, i) {
+                .Some(end) => {
+                    if end - i <= MAX_JSON_BYTES {
+                        let slice = content[i..end]
+                        match try parse_strict_json(slice) {
+                            .Ok(v) => {
+                                if value_ok_for_corpus(spec, v.clone()) {
+                                    out.push((v, line_at(content, i)))
+                                    advance = end - i
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else if b == 34u8 && attempts < 4096u64 {
+            match find_string_span(content, i) {
+                .Some(end) => {
+                    if end - i <= MAX_STRING_BYTES + 2u64 {
+                        let slice = content[i..end]
+                        match try parse_strict_json(slice) {
+                            .Ok(v) => {
+                                if value_ok_for_corpus(spec, v.clone()) {
+                                    out.push((v, line_at(content, i)))
+                                }
+                                if !composite {
+                                    advance = end - i
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else if !composite && (b == 45u8 || (b >= 48u8 && b <= 57u8)) {
+            let prev_ok = if i == 0u64 {
+                true
+            } else {
+                let p = content.byte(i - 1u64)
+                !(p >= 48u8 && p <= 57u8)
+                    && !(p >= 65u8 && p <= 90u8)
+                    && !(p >= 97u8 && p <= 122u8)
+                    && p != 95u8 && p != 46u8
+            }
+            if prev_ok {
+                let j = i + 1u64
+                let token_end = i
+                let stop = false
+                while j < content.len() && !stop {
+                    let nb = content.byte(j)
+                    if (nb >= 48u8 && nb <= 57u8) || nb == 45u8 {
+                        j += 1u64
+                    } else {
+                        token_end = j
+                        stop = true
+                    }
+                }
+                if !stop {
+                    token_end = content.len()
+                }
+                if token_end > i {
+                    let slice = content[i..token_end]
+                    match try parse_strict_json(slice) {
+                        .Ok(v) => {
+                            if value_ok_for_corpus(spec, v.clone()) {
+                                out.push((v, line_at(content, i)))
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                    advance = token_end - i
+                }
+            }
+        }
+        i += advance
+    }
+    out
+}
+
+priv fn with_reference(references: Vec<str>, r: str) -> Vec<str> {
+    let out: Vec<str> = [s.clone() for s in references]
+    if out.len() < MAX_CORPUS_REFERENCES && is_valid_corpus_reference(r) {
+        let present = false
+        for e in out {
+            if e == r {
+                present = true
+            }
+        }
+        if !present {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+// Scans a bounded corpus tree (regular files only, symlinks ignored), extracts strict
+// JSON values that validate against the domain, merges equal canonical values and
+// records every source reference. Files that cannot be read/classified are counted as
+// skipped; nothing is ever executed.
+pub fn extract_corpus(raw_root: str, spec: DomainSpec) -> CorpusExtraction needs { std.sys.Fs } fails { CorpusError } {
+    let root = std.path.normalize(raw_root)
+    let st = try { std.sys.Fs.stat(root)? } catch {
+        std.sys.IoError { .. } => fail corpus_err("corpus path does not exist or cannot be read")
+    }
+    let files: Vec<CorpusFileEntry> = []
+    let skipped_dirs: u64 = 0
+    if st.kind == .Dir {
+        collect_corpus_files(root, "", 0u64, mut files, mut skipped_dirs)?
+    } else if st.kind == .File {
+        // When the corpus path is a single file, classify it using the given path
+        // (e.g. .../tests/case.json) while references keep only the basename.
+        let root_kind = match classify_corpus_path(root) {
+            .Some(k) => k
+            .None => "pending"
+        }
+        files.push(CorpusFileEntry { rel: basename_of(root), abs: root.clone(), kind: move root_kind })
+    } else {
+        fail corpus_err("corpus path is not a regular file or directory")
+    }
+
+    let hasher = std.crypto.Sha256.new()
+    let seeds: Vec<CorpusSeed> = []
+    let canonical_index: Map<str, u64> = Map.new()
+    let extracted: u64 = 0
+    let files_scanned: u64 = 0
+    let skipped: u64 = skipped_dirs
+    let bytes_read: u64 = 0
+    let truncated: bool = files.len() >= MAX_CORPUS_FILES
+
+    for fe in files {
+        if files_scanned >= MAX_CORPUS_FILES || bytes_read >= MAX_CORPUS_TOTAL_BYTES {
+            truncated = true
+            break
+        }
+        let kind_opt: Option<str> = if fe.kind == "pending" {
+            classify_corpus_path(fe.rel)
+        } else {
+            .Some(fe.kind.clone())
+        }
+        let .Some(kind) = kind_opt else {
+            skipped = skipped + 1
+            continue
+        }
+        if fe.rel.len() > 200u64 {
+            skipped = skipped + 1
+            continue
+        }
+        let st_f = try { std.sys.Fs.lstat(fe.abs)? } catch {
+            std.sys.IoError { .. } => {
+                skipped = skipped + 1
+                continue
+            }
+        }
+        if st_f.kind != .File || st_f.len > MAX_CORPUS_FILE_BYTES {
+            skipped = skipped + 1
+            hasher.update(fe.rel)
+            hasher.update("\u{0}skipped")
+            continue
+        }
+        let content = match try read_text_bounded_strict(fe.abs, MAX_CORPUS_FILE_BYTES) {
+            .Ok(t) => t
+            .Err(_) => {
+                skipped = skipped + 1
+                hasher.update(fe.rel)
+                hasher.update("\u{0}unreadable")
+                continue
+            }
+        }
+        files_scanned = files_scanned + 1u64
+        bytes_read = bytes_read + content.len()
+        hasher.update(fe.rel)
+        hasher.update("\u{0}")
+        hasher.update(content)
+        hasher.update("\u{0}")
+
+        let found = collect_text_values(spec, content)
+        for pair in found {
+            if extracted >= MAX_REPORT_COUNT {
+                truncated = true
+                break
+            }
+            let v = pair.0.clone()
+            let line = pair.1
+            let canon = canonical_json(v)
+            let ref = "${kind}:${fe.rel}:${line}"
+            if canonical_index.lookup(canon.clone()) is .Some(idx) {
+                let merged = with_reference(seeds[idx].references.clone(), ref)
+                seeds[idx].references = merged
+                extracted = extracted + 1u64
+            } else if seeds.len() < MAX_CORPUS_VALUES {
+                let refs = with_reference([], ref)
+                canonical_index.insert(canon, seeds.len())
+                seeds.push(CorpusSeed { value: move v, references: move refs })
+                extracted = extracted + 1u64
+            } else {
+                truncated = true
+            }
+        }
+    }
+    let skipped_bounded = if skipped > MAX_REPORT_COUNT {
+        truncated = true
+        MAX_REPORT_COUNT
+    } else {
+        skipped
+    }
+    let digest = hasher.finish()
+    CorpusExtraction {
+        sha256: "sha256:${std.enc.hex_32(digest)}"
+        files: files_scanned
+        skipped_files: skipped_bounded
+        bytes_read: bytes_read
+        extracted: extracted
+        unique: seeds.len()
+        truncated: truncated
+        seeds: move seeds
+    }
+}
+
+// Ficha 026: structural response shape used to decide which altered inputs trigger a
+// new response shape and therefore seed the next reproducible alteration round.
+// Scalars become their type tag; arrays carry length + element shapes; object keys are
+// canonical-sorted and each value contributes its shape.
+pub fn response_shape(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_response_shape(mut out, v)
+    out.to_str() ?? ""
+}
+
+priv fn push_response_shape(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(_) => out.push_str("bool")
+        .Int(_) => out.push_str("int")
+        .Str(_) => out.push_str("str")
+        .Array(items) => {
+            out.push_str("array[")
+            out.push_u64(items.len())
+            out.push_str("]{")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                push_response_shape(mut out, items[i])
+            }
+            out.push_str("}")
+        }
+        .Object(entries) => {
+            let sorted = sorted_entries(entries)
+            out.push_str("object{")
+            for i in 0..sorted.len() {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                let key_json = canonical_json(Value.Str(sorted[i].key.clone()))
+                out.push_str(key_json)
+                out.push_str(":")
+                push_response_shape(mut out, sorted[i].value)
+            }
+            out.push_str("}")
+        }
+    }
+}
+
+priv const MAX_MUTATION_RAW: u64 = 32
+priv const MAX_MUTATION_DEPTH: u64 = 4
+
+priv fn replace_array_value(items: [Value], index: u64, new_value: Value) -> Value {
+    let out: Vec<Value> = []
+    for i in 0..items.len() {
+        if i == index {
+            out.push(new_value.clone())
+        } else {
+            out.push(items[i].clone())
+        }
+    }
+    Value.Array(move out)
+}
+
+priv fn replace_object_value(entries: [ObjectEntry], key: str, new_value: Value) -> Value {
+    let out: Vec<ObjectEntry> = []
+    for e in entries {
+        if e.key == key {
+            out.push(ObjectEntry { key: e.key.clone(), value: new_value.clone() })
+        } else {
+            out.push(ObjectEntry { key: e.key.clone(), value: e.value.clone() })
+        }
+    }
+    Value.Object(move out)
+}
+
+priv fn collect_remove_values(
+    spec: DomainSpec,
+    v: Value,
+    depth: u64,
+    cap: u64,
+    mut out: Vec<Value>,
+) {
+    match spec {
+        .Array { item, min_items, .. } => {
+            match v {
+                .Array(elems) => {
+                    if elems.len() > min_items {
+                        for i in 0..elems.len() {
+                            if out.len() >= cap {
+                                break
+                            }
+                            let reduced: Vec<Value> = []
+                            for j in 0..elems.len() {
+                                if j != i {
+                                    reduced.push(elems[j].clone())
+                                }
+                            }
+                            out.push(Value.Array(move reduced))
+                        }
+                    }
+                    if depth < MAX_MUTATION_DEPTH {
+                        for i in 0..elems.len() {
+                            if out.len() >= cap {
+                                break
+                            }
+                            let sub: Vec<Value> = []
+                            collect_remove_values(item.view(), elems[i].clone(), depth + 1u64, cap, mut sub)
+                            for s in sub {
+                                if out.len() >= cap {
+                                    break
+                                }
+                                out.push(replace_array_value(elems, i, s))
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Object { props } => {
+            match v {
+                .Object(entries) => {
+                    if depth < MAX_MUTATION_DEPTH {
+                        for p in props {
+                            if out.len() >= cap {
+                                break
+                            }
+                            match obj_field(entries, p.name) {
+                                .Some(ev) => {
+                                    let sub: Vec<Value> = []
+                                    collect_remove_values(p.spec, ev, depth + 1u64, cap, mut sub)
+                                    for s in sub {
+                                        if out.len() >= cap {
+                                            break
+                                        }
+                                        out.push(replace_object_value(entries, p.name, s))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_repeat_values(
+    spec: DomainSpec,
+    v: Value,
+    depth: u64,
+    cap: u64,
+    mut out: Vec<Value>,
+) {
+    match spec {
+        .Array { item, max_items, .. } => {
+            match v {
+                .Array(elems) => {
+                    if elems.len() > 0 && elems.len() < max_items {
+                        for i in 0..elems.len() {
+                            if out.len() >= cap {
+                                break
+                            }
+                            let repeated: Vec<Value> = []
+                            for j in 0..elems.len() {
+                                repeated.push(elems[j].clone())
+                                if j == i {
+                                    repeated.push(elems[i].clone())
+                                }
+                            }
+                            out.push(Value.Array(move repeated))
+                        }
+                    }
+                    if depth < MAX_MUTATION_DEPTH {
+                        for i in 0..elems.len() {
+                            if out.len() >= cap {
+                                break
+                            }
+                            let sub: Vec<Value> = []
+                            collect_repeat_values(item.view(), elems[i].clone(), depth + 1u64, cap, mut sub)
+                            for s in sub {
+                                if out.len() >= cap {
+                                    break
+                                }
+                                out.push(replace_array_value(elems, i, s))
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Object { props } => {
+            match v {
+                .Object(entries) => {
+                    if depth < MAX_MUTATION_DEPTH {
+                        for p in props {
+                            if out.len() >= cap {
+                                break
+                            }
+                            match obj_field(entries, p.name) {
+                                .Some(ev) => {
+                                    let sub: Vec<Value> = []
+                                    collect_repeat_values(p.spec, ev, depth + 1u64, cap, mut sub)
+                                    for s in sub {
+                                        if out.len() >= cap {
+                                            break
+                                        }
+                                        out.push(replace_object_value(entries, p.name, s))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_reorder_values(
+    spec: DomainSpec,
+    v: Value,
+    depth: u64,
+    cap: u64,
+    mut out: Vec<Value>,
+) {
+    match spec {
+        .Array { item, .. } => {
+            match v {
+                .Array(elems) => {
+                    if elems.len() >= 2u64 {
+                        if out.len() < cap {
+                            let reversed: Vec<Value> = []
+                            for i in 0..elems.len() {
+                                reversed.push(elems[elems.len() - 1u64 - i].clone())
+                            }
+                            out.push(Value.Array(move reversed))
+                        }
+                        if out.len() < cap {
+                            let rotated: Vec<Value> = []
+                            for i in 0..elems.len() {
+                                rotated.push(elems[(i + 1u64) % elems.len()].clone())
+                            }
+                            out.push(Value.Array(move rotated))
+                        }
+                        if out.len() < cap {
+                            let rotated_r: Vec<Value> = []
+                            for i in 0..elems.len() {
+                                rotated_r.push(elems[(i + elems.len() - 1u64) % elems.len()].clone())
+                            }
+                            out.push(Value.Array(move rotated_r))
+                        }
+                    }
+                    if depth < MAX_MUTATION_DEPTH {
+                        for i in 0..elems.len() {
+                            if out.len() >= cap {
+                                break
+                            }
+                            let sub: Vec<Value> = []
+                            collect_reorder_values(item.view(), elems[i].clone(), depth + 1u64, cap, mut sub)
+                            for s in sub {
+                                if out.len() >= cap {
+                                    break
+                                }
+                                out.push(replace_array_value(elems, i, s))
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Object { props } => {
+            match v {
+                .Object(entries) => {
+                    if depth < MAX_MUTATION_DEPTH {
+                        for p in props {
+                            if out.len() >= cap {
+                                break
+                            }
+                            match obj_field(entries, p.name) {
+                                .Some(ev) => {
+                                    let sub: Vec<Value> = []
+                                    collect_reorder_values(p.spec, ev, depth + 1u64, cap, mut sub)
+                                    for s in sub {
+                                        if out.len() >= cap {
+                                            break
+                                        }
+                                        out.push(replace_object_value(entries, p.name, s))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_mix_values(
+    spec: DomainSpec,
+    a: Value,
+    b: Value,
+    depth: u64,
+    cap: u64,
+    mut out: Vec<Value>,
+) {
+    match spec {
+        .Array { item, min_items, max_items } => {
+            match (a, b) {
+                (.Array(ea), .Array(eb)) => {
+                    if ea.len() > 0 && eb.len() > 0 {
+                        let m = if ea.len() < eb.len() { ea.len() } else { eb.len() }
+                        for i in 0..m {
+                            if out.len() >= cap {
+                                break
+                            }
+                            if ea[i] != eb[i] {
+                                out.push(replace_array_value(ea, i, eb[i].clone()))
+                            }
+                        }
+                        if ea.len() + eb.len() <= max_items && out.len() < cap {
+                            let joined: Vec<Value> = []
+                            for e in ea {
+                                joined.push(e.clone())
+                            }
+                            for e in eb {
+                                joined.push(e.clone())
+                            }
+                            out.push(Value.Array(move joined))
+                        }
+                        if ea.len() + eb.len() <= max_items && out.len() < cap {
+                            let joined_b: Vec<Value> = []
+                            for e in eb {
+                                joined_b.push(e.clone())
+                            }
+                            for e in ea {
+                                joined_b.push(e.clone())
+                            }
+                            out.push(Value.Array(move joined_b))
+                        }
+                        let cut: u64 = 1u64
+                        while cut < m && out.len() < cap {
+                            let crossed: Vec<Value> = []
+                            for i in 0..cut {
+                                crossed.push(ea[i].clone())
+                            }
+                            for i in cut..eb.len() {
+                                crossed.push(eb[i].clone())
+                            }
+                            if crossed.len() >= min_items && crossed.len() <= max_items {
+                                out.push(Value.Array(move crossed))
+                            }
+                            cut += 1u64
+                        }
+                        if depth < MAX_MUTATION_DEPTH {
+                            for i in 0..m {
+                                if out.len() >= cap {
+                                    break
+                                }
+                                let sub: Vec<Value> = []
+                                collect_mix_values(item.view(), ea[i].clone(), eb[i].clone(), depth + 1u64, cap, mut sub)
+                                for s in sub {
+                                    if out.len() >= cap {
+                                        break
+                                    }
+                                    out.push(replace_array_value(ea, i, s))
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Object { props } => {
+            match (a, b) {
+                (.Object(ea), .Object(eb)) => {
+                    for p in props {
+                        if out.len() >= cap {
+                            break
+                        }
+                        match (obj_field(ea, p.name), obj_field(eb, p.name)) {
+                            (.Some(av), .Some(bv)) => {
+                                if canonical_json(av) != canonical_json(bv) {
+                                    out.push(replace_object_value(ea, p.name, bv))
+                                }
+                                if depth < MAX_MUTATION_DEPTH {
+                                    let sub: Vec<Value> = []
+                                    collect_mix_values(p.spec, av, bv, depth + 1u64, cap, mut sub)
+                                    for s in sub {
+                                        if out.len() >= cap {
+                                            break
+                                        }
+                                        out.push(replace_object_value(ea, p.name, s))
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn clean_mutation_bucket(
+    spec: DomainSpec,
+    parent_canon: str,
+    raw: [Value],
+    rotate: u64,
+) -> Vec<Value> {
+    let valid: Vec<Value> = []
+    let seen: Set<str> = Set.new()
+    for rv in raw {
+        let canon = canonical_json(rv)
+        if canon != parent_canon && canon.len() <= MAX_JSON_BYTES && validate_against_domain(spec, rv) {
+            if seen.insert(canon) {
+                valid.push(rv.clone())
+            }
+        }
+    }
+    let out: Vec<Value> = []
+    if valid.len() > 0 {
+        let off = rotate % valid.len()
+        for i in 0..valid.len() {
+            out.push(valid[(i + off) % valid.len()].clone())
+        }
+    }
+    out
+}
+
+// Deterministic alteration generator for one parent: bounded remove, repeat, reorder and
+// mix candidates, validated against the domain, rotated by seed/round/parent index and
+// interleaved so every applicable operation is represented up to max_out candidates.
+pub fn mutation_candidates(
+    spec: DomainSpec,
+    parent: Value,
+    mix_partners: [Value],
+    seed: u64,
+    round: u64,
+    parent_idx: u64,
+    max_out: u64,
+) -> Vec<MutationCandidate> {
+    let parent_canon = canonical_json(parent)
+    let remove_raw: Vec<Value> = []
+    collect_remove_values(spec, parent, 0u64, MAX_MUTATION_RAW, mut remove_raw)
+    let repeat_raw: Vec<Value> = []
+    collect_repeat_values(spec, parent, 0u64, MAX_MUTATION_RAW, mut repeat_raw)
+    let reorder_raw: Vec<Value> = []
+    collect_reorder_values(spec, parent, 0u64, MAX_MUTATION_RAW, mut reorder_raw)
+    let mix_raw: Vec<Value> = []
+    if mix_partners.len() > 0 {
+        let n = mix_partners.len()
+        let upto = if n < 4u64 { n } else { 4u64 }
+        let k: u64 = 0
+        while k < upto && mix_raw.len() < MAX_MUTATION_RAW {
+            let pidx = ((seed % n) + round + parent_idx + k) % n
+            let partner = mix_partners[pidx]
+            if canonical_json(partner) != parent_canon {
+                let sub: Vec<Value> = []
+                collect_mix_values(spec, parent, partner, 0u64, MAX_MUTATION_RAW, mut sub)
+                for sv in sub {
+                    if mix_raw.len() < MAX_MUTATION_RAW {
+                        mix_raw.push(sv.clone())
+                    }
+                }
+            }
+            k += 1u64
+        }
+    }
+    let base_rot = seed + round * 3u64 + parent_idx
+    let br = clean_mutation_bucket(spec, parent_canon, remove_raw, base_rot)
+    let rp = clean_mutation_bucket(spec, parent_canon, repeat_raw, base_rot + 1u64)
+    let ro = clean_mutation_bucket(spec, parent_canon, reorder_raw, base_rot + 2u64)
+    let mx = clean_mutation_bucket(spec, parent_canon, mix_raw, base_rot + 3u64)
+
+    let out: Vec<MutationCandidate> = []
+    let k: u64 = 0
+    let limit = if max_out < MAX_MUTATIONS_PER_PARENT { max_out } else { MAX_MUTATIONS_PER_PARENT }
+    while out.len() < limit {
+        let added = false
+        if k < br.len() && out.len() < limit {
+            out.push(MutationCandidate { op: "remove", value: br[k].clone() })
+            added = true
+        }
+        if k < rp.len() && out.len() < limit {
+            out.push(MutationCandidate { op: "repeat", value: rp[k].clone() })
+            added = true
+        }
+        if k < ro.len() && out.len() < limit {
+            out.push(MutationCandidate { op: "reorder", value: ro[k].clone() })
+            added = true
+        }
+        if k < mx.len() && out.len() < limit {
+            out.push(MutationCandidate { op: "mix", value: mx[k].clone() })
+            added = true
+        }
+        if !added {
+            break
+        }
+        k += 1u64
+    }
+    out
+}
+
+pub fn corpus_evidence_to_value(c: CorpusEvidence) -> Value {
+    let origin_vals: Vec<Value> = []
+    for o in c.case_origins {
+        let ref_vals: Vec<Value> = [Value.Str(r.clone()) for r in o.references]
+        origin_vals.push(Value.Object([
+            ObjectEntry { key: "case_id", value: Value.Str(o.case_id.clone()) }
+            ObjectEntry { key: "references", value: Value.Array(move ref_vals) }
+        ]))
+    }
+    Value.Object([
+        ObjectEntry { key: "format", value: Value.Str(PROFILE_SEED_CORPUS) }
+        ObjectEntry { key: "sha256", value: Value.Str(c.sha256.clone()) }
+        ObjectEntry { key: "rounds", value: Value.Int(c.rounds.to_i64()) }
+        ObjectEntry { key: "files", value: Value.Int(c.files.to_i64()) }
+        ObjectEntry { key: "skipped_files", value: Value.Int(c.skipped_files.to_i64()) }
+        ObjectEntry { key: "extracted", value: Value.Int(c.extracted.to_i64()) }
+        ObjectEntry { key: "unique", value: Value.Int(c.unique.to_i64()) }
+        ObjectEntry { key: "mutated", value: Value.Int(c.mutated.to_i64()) }
+        ObjectEntry { key: "cases", value: Value.Int(c.cases.to_i64()) }
+        ObjectEntry { key: "truncated", value: Value.Bool(c.truncated) }
+        ObjectEntry { key: "case_origins", value: Value.Array(move origin_vals) }
+    ])
+}
