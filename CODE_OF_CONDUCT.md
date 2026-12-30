@@ -59,9 +59,12 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the maintainer privately via GitHub
-[@Dani1lopez](https://github.com/Dani1lopez) or by opening a confidential report
-through [GitHub Security Advisories](https://github.com/synvak/axiom/security/advisories/new).
+reported privately to the maintainer (`@Dani1lopez`) by opening a confidential
+report through [GitHub Security Advisories](https://github.com/synvak/axiom/security/advisories/new).
+GitHub does not provide direct private messages to user accounts, so please do
+not report incidents through public issues, discussions or comments. For
+platform-level abuse you may also use GitHub's
+[report abuse](https://github.com/contact/report-abuse) form.
 All complaints will be reviewed and investigated promptly and fairly.
 
 All maintainers are obligated to respect the privacy and security of the

@@ -12,15 +12,3 @@ updates:
     labels:
       - "dependencies"
       - "ci"
-
-  - package-ecosystem: "gomod"
-    directory: "/bench/detector/tools/gomutate"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "chore(bench)"
-    labels:
-      - "dependencies"
-      - "bench"

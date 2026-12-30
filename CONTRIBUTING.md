@@ -51,7 +51,11 @@ Thank you for your interest in contributing to **AXIOM**.
 - PR titles must follow **Conventional Commits** (`feat(scope): summary`,
   `fix(scope): summary`, `docs: ...`, `chore(ci): ...`) and are validated by CI.
 - Releases are protected by the `release` environment with a required reviewer
-  and by a `v*` tag ruleset.
+  and by a `v*` tag ruleset. Release jobs do not persist checkout credentials
+  (`persist-credentials: false`); their provenance checks (`git fetch` and
+  `git ls-remote origin`) rely on anonymous read access to the public `origin`
+  repository. A private fork would need an ephemeral read credential injected
+  for those git commands.
 - Never report security vulnerabilities in a public issue; follow
   [SECURITY.md](SECURITY.md) instead.
 - By participating you agree to follow our

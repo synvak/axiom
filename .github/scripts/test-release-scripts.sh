@@ -10,6 +10,7 @@ trap 'rm -rf "${work}"' EXIT
 fake="${work}/repo"
 mkdir -p "${fake}/.github/scripts" "${fake}/cli" "${fake}/dist" "${work}/bin"
 cp "${repo_root}"/.github/scripts/*.sh "${fake}/.github/scripts/"
+cp "${repo_root}/.github/scripts/check-dependabot-paths.py" "${fake}/.github/scripts/"
 cp "${repo_root}/package.blood" "${repo_root}/CHANGELOG.md" "${fake}/"
 cp "${repo_root}/cli/args.blood" "${fake}/cli/"
 cd "${fake}"
@@ -523,5 +524,36 @@ reset_stub
 rm -rf dist
 check_fail "publish refuses missing local assets" publish_script
 [ ! -f "${STUB_STATE_DIR}/created" ] || fail "publish created draft without local assets"
+
+check_ok "PR title accepts conventional commit with scope" env PR_TITLE="fix(bench): close review finding" bash .github/scripts/check-pr-title.sh
+check_ok "PR title accepts conventional commit without scope" env PR_TITLE="docs: update roadmap" bash .github/scripts/check-pr-title.sh
+check_ok "PR title accepts breaking-change marker" env PR_TITLE="feat(api)!: rename command" bash .github/scripts/check-pr-title.sh
+check_fail "PR title rejects whitespace-only summary" env PR_TITLE="fix:   " bash .github/scripts/check-pr-title.sh
+check_fail "PR title rejects missing type" env PR_TITLE="update docs" bash .github/scripts/check-pr-title.sh
+check_fail "PR title rejects missing summary" env PR_TITLE="fix:" bash .github/scripts/check-pr-title.sh
+check_fail "PR title rejects uppercase type" env PR_TITLE="Fix: uppercase" bash .github/scripts/check-pr-title.sh
+check_fail "PR title rejects missing space after colon" env PR_TITLE="fix:no-space" bash .github/scripts/check-pr-title.sh
+if ! grep -Eq 'types:.*edited' "${repo_root}/.github/workflows/ci.yml"; then
+  fail "ci.yml pull_request trigger must include edited so PR title edits are validated"
+fi
+pass "ci.yml re-validates PR titles on edited events"
+
+dep="${work}/dependabot"
+mkdir -p "${dep}/.github" "${dep}/bench/detector/tools/gomutate"
+cat > "${dep}/.github/dependabot.yml" <<'YAML'
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+  - package-ecosystem: "gomod"
+    directory: "/bench/detector/tools/gomutate"
+YAML
+touch "${dep}/bench/detector/tools/gomutate/go.mod"
+check_ok "dependabot paths exist with manifests" python3 .github/scripts/check-dependabot-paths.py "${dep}"
+rm "${dep}/bench/detector/tools/gomutate/go.mod"
+check_fail "dependabot paths reject missing manifest" python3 .github/scripts/check-dependabot-paths.py "${dep}"
+rm -rf "${dep}/bench"
+check_fail "dependabot paths reject missing directory" python3 .github/scripts/check-dependabot-paths.py "${dep}"
+check_ok "repository dependabot directories exist" python3 "${repo_root}/.github/scripts/check-dependabot-paths.py" "${repo_root}"
 
 echo "all CI/release script regression tests passed"
