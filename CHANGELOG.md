@@ -4,6 +4,12 @@ All notable increments to AXIOM are documented in this file.
 Until `1.0.0`, version numbers represent internal verified milestones; external publication requires explicit authorization.
 
 ## [Unreleased]
+### Fixed (Bench harness sanitation before 0.2.3)
+- **Go subject wrapper replaces the Python per-invocation wrapper:** `bench/detector/tools/gomutate/cmd/subjectwrap` keeps the JSON protocol, minimal environment, isolated per-call workdir, bounded output with full SHA-256 hashes and process-group timeout; removes ~30 ms Python startup per subject call.
+- **I02 timeouts/spawn failures emit no comparable JSON:** wrapper exits 124/127 without a value payload, so timeouts can no longer become `observed_ok`; covered by self-checks.
+- **Confirmed finding vs official verdict:** rows carry `confirmed`, `differences_observed`, `seed` and `inputs_sha256`; `join` reports confirmed detections separately from official verdicts, counts neutrals with a real verdict, and adds per-repo breakdown without changing AXIOM's `inconclusive` status.
+- **Multi-seed audit (`--seeds`):** repeats only AXIOM methods per seed and publishes mean/min/max ranges; 20-seed audit (42–61, `results sha256=d49d8f4e8d8579feaa8b49469a21d465a65d690a7c2864ff5cf6d83a7958c1fb`, `annulled=0`): `axiom_current` 40.8% confirmed mean (min 12.5%, max 67.5%; seed 42 is the max), 24.5% official-verdict mean; `axiom_ideas` 35.0% constant; naive 55.0% and behave 25.0%. Evidence: `docs/progress/0.2.2-harness-fix.md` and `docs/progress/0.2.2-harness-fix-multiseed.md`.
+- **Honest adapter lines and traceability:** `adapter_lines` counts only the AXIOM method function + Go wrapper + shared adapters; E044 rejects duplicate `(change_id, method, seed)` rows; bench self-checks expanded for wrapper, timeout/invalid input, partial finding and multi-seed audit.
 
 ## [0.2.2] - 2026-12-30
 ### Added (F03 · Ficha 022 — Banco de medida del detector)

@@ -153,3 +153,26 @@ def ensure_sealed_outside_workspace(workspace: Path, sealed: Path, repo: Path | 
             raise ValueError(f"workspace must be outside the product repository: {w}")
         if s == r or r in s.parents:
             raise ValueError(f"sealed directory must be outside the product repository: {s}")
+
+
+def sha256_tree(paths: Sequence[os.PathLike[str] | str]) -> str:
+    """Deterministic digest of files/directories (sorted relative paths + contents)."""
+    items: list[tuple[str, Path]] = []
+    for raw in paths:
+        p = Path(raw)
+        if p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if child.is_file():
+                    items.append((child.relative_to(p).as_posix(), child))
+        elif p.is_file():
+            items.append((p.name, p))
+    items.sort(key=lambda pair: pair[0])
+    h = hashlib.sha256()
+    for rel, path in items:
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()

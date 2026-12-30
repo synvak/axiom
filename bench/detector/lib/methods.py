@@ -21,6 +21,7 @@ from .common import (
     sha256_file,
     sha256_json,
     sha256_text,
+    sha256_tree,
     write_json,
     write_text,
 )
@@ -29,12 +30,33 @@ DETECT_STATUSES = {"needs_decision", "violation"}
 
 
 def detected_from_status(status: str) -> bool | None:
-    """True=behavioral difference reported, False=explicit no-difference, None=no verdict."""
+    """Official verdict: True=difference, False=no difference, None=no complete verdict."""
     if status in DETECT_STATUSES:
         return True
     if status == "observed_ok":
         return False
     return None
+
+
+def differences_observed(counts: dict | None) -> int:
+    """Number of confirmed difference observations recorded in campaign counts."""
+    if not isinstance(counts, dict):
+        return 0
+    total = 0
+    for key in ("needs_decision", "violation"):
+        val = counts.get(key)
+        if isinstance(val, int) and val > 0:
+            total += val
+    return total
+
+
+def confirmed_from_observation(detected: bool | None, counts: dict | None) -> bool | None:
+    """A confirmed difference remains visible even when a partial campaign has no final verdict."""
+    if detected is True:
+        return True
+    if differences_observed(counts) > 0:
+        return True
+    return detected
 
 
 def subject_timeout(manifest: dict) -> float:
@@ -67,11 +89,12 @@ def _resolve_in_workspace(workspace: Path, rel: str) -> Path:
     return p
 
 
-def verified_comparison_key(workspace: Path, manifest: dict, change: dict) -> str:
+def verified_comparison_key(workspace: Path, manifest: dict, change: dict, seed: int | None = None) -> str:
     """Recompute the E044 comparison key from the files actually on disk.
 
     Each method calls this immediately before using its inputs, so a swapped
     binary, diff or seed file is detected instead of trusting manifest labels.
+    An explicit seed overrides only the evaluation seed used by multi-seed audits.
     """
     repo_entry = manifest["repos"][change["repo"]]
     actual = {
@@ -91,7 +114,10 @@ def verified_comparison_key(workspace: Path, manifest: dict, change: dict) -> st
         raise RuntimeError(f"seed hash mismatch for {change['repo']}")
     actual_change = {**change, **actual}
     actual_repo = {**repo_entry, "seed_sha256": actual_seed}
-    return comparison_key(actual_change, actual_repo, manifest["budget"])
+    budget = manifest["budget"]
+    if seed is not None:
+        budget = {**budget, "seed": seed}
+    return comparison_key(actual_change, actual_repo, budget)
 
 
 def behave_spec_dir(workspace: Path, repo_id: str, binary_name: str) -> Path:
@@ -103,10 +129,10 @@ def capture_help(binary: str) -> str:
     return (out + err).decode("utf-8", "replace")
 
 
-def make_launcher(path: Path, wrapper_py: Path, binary: Path, timeout_s: float) -> None:
+def make_launcher(path: Path, wrapper_bin: Path, binary: Path, timeout_s: float) -> None:
     text = (
         "#!/bin/sh\n"
-        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(wrapper_py))} "
+        f"exec {shlex.quote(str(wrapper_bin))} "
         f"--timeout {shlex.quote(str(timeout_s))} {shlex.quote(str(binary))}\n"
     )
     write_text(path, text)
@@ -122,12 +148,16 @@ def run_axiom_variant(
     seed: dict,
     adapter: Any,
     eval_root: Path,
+    seed_value: int | None = None,
 ) -> dict:
     budget = manifest["budget"]
-    comp_key = verified_comparison_key(workspace, manifest, change)
+    effective_seed = budget["seed"] if seed_value is None else seed_value
+    comp_key = verified_comparison_key(workspace, manifest, change, seed=effective_seed)
     axiom_bin = str((workspace / manifest["axiom"]["binary"]).resolve())
-    wrapper_py = Path(__file__).with_name("wrapper.py").resolve()
-    ev_dir = eval_root / variant / change["id"]
+    wrapper_bin = (workspace / "bin" / "subjectwrap").resolve()
+    if not wrapper_bin.is_file():
+        raise RuntimeError(f"missing Go subject wrapper: {wrapper_bin}")
+    ev_dir = eval_root / variant / change["id"] / f"seed_{effective_seed}"
     if ev_dir.exists():
         shutil.rmtree(ev_dir)
     (ev_dir / "sandbox").mkdir(parents=True)
@@ -136,8 +166,8 @@ def run_axiom_variant(
     wrapper_timeout = subject_timeout(manifest)
     launcher_o = ev_dir / "wrap_original"
     launcher_c = ev_dir / "wrap_changed"
-    make_launcher(launcher_o, wrapper_py, orig_bin.resolve(), wrapper_timeout)
-    make_launcher(launcher_c, wrapper_py, changed_bin.resolve(), wrapper_timeout)
+    make_launcher(launcher_o, wrapper_bin, orig_bin.resolve(), wrapper_timeout)
+    make_launcher(launcher_c, wrapper_bin, changed_bin.resolve(), wrapper_timeout)
     catalog = {
         "subjects": [
             {"id": "original", "path": str(launcher_o.resolve())},
@@ -165,6 +195,7 @@ def run_axiom_variant(
     schema_path = ev_dir / "schema.json"
     write_json(schema_path, schema)
     meta["schema_sha256"] = sha256_file(schema_path)
+    meta["inputs_sha256"] = sha256_json({"schema_sha256": meta["schema_sha256"], "seed": effective_seed})
 
     env = offline_env({
         "AXIOM_BENCH_SANDBOX": str((ev_dir / "sandbox").resolve()),
@@ -176,7 +207,7 @@ def run_axiom_variant(
         "--schema", str(schema_path),
         "--catalog", str(catalog_path),
         "--cases", str(budget["max_cases"]),
-        "--seed", str(budget["seed"]),
+        "--seed", str(effective_seed),
         "--max-invocations", str(budget["axiom_max_invocations"]),
         "--deadline-ms", str(budget["axiom_deadline_ms"]),
         "--format", "json",
@@ -187,21 +218,28 @@ def run_axiom_variant(
     result: dict[str, Any] = {
         "method": f"axiom_{variant}",
         "change_id": change["id"],
+        "seed": effective_seed,
         "comparison_key": comp_key,
         "seconds": round(elapsed, 4),
         "exit": rc,
         "detected": None,
+        "confirmed": None,
         "status": "error",
         **meta,
     }
     try:
         report = __import__("json").loads(out.decode("utf-8"))
         status = report.get("status", "unknown")
+        counts = report.get("counts")
+        detected = detected_from_status(status)
         result.update({
             "status": status,
-            "counts": report.get("counts"),
+            "verdict_status": status,
+            "counts": counts,
             "attempts": report.get("attempts"),
-            "detected": detected_from_status(status),
+            "detected": detected,
+            "confirmed": confirmed_from_observation(detected, counts),
+            "differences_observed": differences_observed(counts),
             "report_exit": report.get("exit"),
         })
     except Exception as exc:
@@ -216,6 +254,8 @@ def run_naive(*, change: dict, manifest: dict, workspace: Path) -> dict:
     comp_key = verified_comparison_key(workspace, manifest, change)
     script = Path(__file__).with_name("naive_diff.py").resolve()
     seed_path = workspace / manifest["repos"][change["repo"]]["seed_file"]
+    executed_examples = load_json(seed_path).get("examples", [])[: budget["max_cases"]]
+    inputs_sha = sha256_json(executed_examples)
     cmd = [
         sys.executable, str(script),
         "--original", str((workspace / change["original_bin"]).resolve()),
@@ -228,17 +268,24 @@ def run_naive(*, change: dict, manifest: dict, workspace: Path) -> dict:
     result: dict[str, Any] = {
         "method": "naive_script",
         "change_id": change["id"],
+        "seed": budget["seed"],
         "comparison_key": comp_key,
+        "inputs_sha256": inputs_sha,
         "exit": rc,
         "seconds": round(elapsed, 4),
         "detected": None,
+        "confirmed": None,
         "status": "error",
     }
     try:
         data = __import__("json").loads(out.decode("utf-8"))
+        detected = bool(data.get("detected"))
         result.update({
-            "status": "diff" if data.get("detected") else "same",
-            "detected": bool(data.get("detected")),
+            "status": "diff" if detected else "same",
+            "verdict_status": "diff" if detected else "same",
+            "detected": detected,
+            "confirmed": detected,
+            "differences_observed": 1 if detected else 0,
             "cases_run": data.get("cases_run"),
             "diff_count": data.get("diff_count"),
         })
@@ -270,18 +317,25 @@ def run_behave(*, change: dict, manifest: dict, workspace: Path, eval_root: Path
     result: dict[str, Any] = {
         "method": "behave",
         "change_id": change["id"],
+        "seed": budget["seed"],
         "comparison_key": comp_key,
+        "inputs_sha256": sha256_tree([spec_dir.resolve()]) if spec_dir.exists() else None,
         "seed_corpus_used": False,
         "exit": rc,
         "seconds": round(elapsed, 4),
         "detected": None,
+        "confirmed": None,
         "status": "error",
     }
     try:
         data = __import__("json").loads(out.decode("utf-8"))
+        detected = data.get("detected")
         result.update({
             "status": data.get("status", "error"),
-            "detected": data.get("detected"),
+            "verdict_status": data.get("status", "error"),
+            "detected": detected,
+            "confirmed": detected,
+            "differences_observed": 1 if detected is True else 0,
             "pass": data.get("pass"),
             "fail": data.get("fail"),
             "skip": data.get("skip"),

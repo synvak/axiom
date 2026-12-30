@@ -30,7 +30,7 @@ from lib.mutations import (
     record_candidate_outcome,
 )
 from lib.oracle import find_witness, outcome, stable_probes
-from lib.setup_env import DETECTOR_DIR
+from lib.setup_env import DETECTOR_DIR, build_subjectwrap
 
 
 def process_is_alive(pid: int, proc_root: Path = Path("/proc")) -> bool:
@@ -306,6 +306,80 @@ class E044ComparisonKeyTest(unittest.TestCase):
             )
         self.assertEqual(report["metrics"]["naive_script"]["no_verdict"], 1)
 
+    def test_partial_campaign_difference_is_visible_without_official_verdict(self) -> None:
+        manifest = self._manifest()
+        change = manifest["changes"][0]
+        expected = comparison_key(change, manifest["repos"]["gron"], manifest["budget"])
+        rows = [
+            {
+                "method": "axiom_current",
+                "change_id": "gron-01",
+                "seed": 42,
+                "comparison_key": expected,
+                "detected": None,
+                "confirmed": True,
+                "status": "inconclusive",
+                "counts": {"needs_decision": 2, "violation": 0, "planned": 100, "skipped": 74},
+                "seconds": 1.0,
+            },
+            {
+                "method": "naive_script",
+                "change_id": "gron-01",
+                "seed": 42,
+                "comparison_key": expected,
+                "detected": False,
+                "confirmed": False,
+                "status": "same",
+                "seconds": 0.5,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            report = build_report(
+                manifest,
+                {"format": "axiom-detector-bench-results/1", "methods": ["axiom_current", "naive_script"], "results": rows},
+                self._truth(),
+                Path(td),
+                {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+            )
+        cell = report["changes"][0]["methods"]["axiom_current"]
+        self.assertEqual(cell["class"], "acierto")
+        self.assertEqual(cell["verdict_class"], "sin_veredicto")
+        mm = report["metrics"]["axiom_current"]
+        self.assertEqual(mm["breaking_detected"], 1)
+        self.assertEqual(mm["verdict_breaking_detected"], 0)
+        self.assertEqual(mm["no_verdict"], 0)
+        self.assertEqual(mm["verdict_no_verdict"], 1)
+        md = markdown_report(report)
+        self.assertIn("(parcial)", md)
+        self.assertIn("Summary by repo", md)
+
+    def test_multiseed_audit_reports_per_seed_range(self) -> None:
+        manifest = self._manifest()
+        change = manifest["changes"][0]
+        key42 = comparison_key(change, manifest["repos"]["gron"], manifest["budget"])
+        key43 = comparison_key(change, manifest["repos"]["gron"], {**manifest["budget"], "seed": 43})
+        rows = [
+            {"method": "axiom_current", "change_id": "gron-01", "seed": 42, "comparison_key": key42, "detected": True, "confirmed": True, "status": "needs_decision", "seconds": 1.0},
+            {"method": "axiom_current", "change_id": "gron-01", "seed": 43, "comparison_key": key43, "detected": False, "confirmed": False, "status": "observed_ok", "seconds": 1.0},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            report = build_report(
+                manifest,
+                {"format": "axiom-detector-bench-results/1", "methods": ["axiom_current"], "results": rows},
+                self._truth(),
+                Path(td),
+                {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+            )
+        self.assertEqual(report["evaluation_seeds"], [42, 43])
+        self.assertEqual(report["metrics"]["axiom_current"]["breaking_detected"], 1)
+        vm = report["multiseed"]["by_method"]["axiom_current"]
+        self.assertEqual(vm["seeds_used"], 2)
+        self.assertEqual(vm["detection_rate_mean_pct"], 50.0)
+        self.assertEqual(vm["detection_rate_min_pct"], 0.0)
+        self.assertEqual(vm["detection_rate_max_pct"], 100.0)
+        md = markdown_report(report)
+        self.assertIn("Multi-seed audit", md)
+
     def test_duplicate_result_rows_are_rejected(self) -> None:
         manifest = self._manifest()
         change = manifest["changes"][0]
@@ -361,35 +435,56 @@ class BenchContractTest(unittest.TestCase):
         self.assertEqual(subject_timeout({"budget": {"per_call_timeout_s": 2}}), 1.75)
 
     def test_wrapper_reports_hashes_and_rejects_bad_protocol(self) -> None:
-        wrapper = DETECTOR_DIR / "lib" / "wrapper.py"
-        rc, out, err, _ = run_capture(
-            [sys.executable, str(wrapper), "--timeout", "1", "/bin/cat"],
-            stdin='{"args":"","stdin":"hola"}',
-            timeout=5,
-        )
-        self.assertEqual(rc, 0, err)
-        data = json.loads(out.decode("utf-8"))
-        self.assertEqual(data["stdout"], "hola")
-        self.assertEqual(data["exit"], 0)
-        self.assertFalse(data["truncated"])
-        self.assertEqual(len(data["stdout_sha256"]), 64)
-        rc_bad, out_bad, _err_bad, _ = run_capture(
-            [sys.executable, str(wrapper), "--timeout", "1", "/bin/cat"],
-            stdin="not-json",
-            timeout=5,
-        )
-        self.assertNotEqual(rc_bad, 0)
-        self.assertEqual(out_bad, b"")
-        cwds = []
-        for _ in range(2):
-            rc_pwd, out_pwd, _err, _ = run_capture(
-                [sys.executable, str(wrapper), "--timeout", "1", "/bin/pwd"],
+        with tempfile.TemporaryDirectory() as td:
+            wrapper = build_subjectwrap(Path(td))
+            rc, out, err, _ = run_capture(
+                [str(wrapper), "--timeout", "1", "/bin/cat"],
+                stdin='{"args":"","stdin":"hola"}',
+                timeout=5,
+            )
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out.decode("utf-8"))
+            self.assertEqual(data["stdout"], "hola")
+            self.assertEqual(data["exit"], 0)
+            self.assertFalse(data["truncated"])
+            self.assertEqual(len(data["stdout_sha256"]), 64)
+            rc_bad, out_bad, _err_bad, _ = run_capture(
+                [str(wrapper), "--timeout", "1", "/bin/cat"],
+                stdin="not-json",
+                timeout=5,
+            )
+            self.assertNotEqual(rc_bad, 0)
+            self.assertEqual(out_bad, b"")
+            cwds = []
+            for _ in range(2):
+                rc_pwd, out_pwd, _err, _ = run_capture(
+                    [str(wrapper), "--timeout", "1", "/bin/pwd"],
+                    stdin='{"args":"","stdin":""}',
+                    timeout=5,
+                )
+                self.assertEqual(rc_pwd, 0)
+                cwds.append(json.loads(out_pwd.decode("utf-8"))["stdout"].strip())
+            self.assertNotEqual(cwds[0], cwds[1])
+
+    def test_wrapper_timeout_and_spawn_error_emit_no_comparable_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wrapper = build_subjectwrap(Path(td))
+            rc, out, err, _ = run_capture(
+                [str(wrapper), "--timeout", "0.25", "/bin/sleep"],
+                stdin='{"args":"5","stdin":""}',
+                timeout=5,
+            )
+            self.assertEqual(rc, 124)
+            self.assertEqual(out, b"", "timeout must not emit a value JSON")
+            self.assertIn(b"timeout", err.lower())
+            rc_missing, out_missing, err_missing, _ = run_capture(
+                [str(wrapper), "--timeout", "1", "/nonexistent/axiom-missing-binary"],
                 stdin='{"args":"","stdin":""}',
                 timeout=5,
             )
-            self.assertEqual(rc_pwd, 0)
-            cwds.append(json.loads(out_pwd.decode("utf-8"))["stdout"].strip())
-        self.assertNotEqual(cwds[0], cwds[1])
+            self.assertEqual(rc_missing, 127)
+            self.assertEqual(out_missing, b"")
+            self.assertTrue(err_missing)
 
     def test_sealed_guard_rejects_workspace_inside_product_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

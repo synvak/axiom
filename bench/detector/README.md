@@ -38,13 +38,13 @@ bench/detector/
 │   ├── oracle.py            independent stable probes + witness confirmation
 │   ├── evaluate.py          runs methods without reading sealed truth; freezes results
 │   ├── methods.py           the four methods under equal budget
-│   ├── wrapper.py           AXIOM subject wrapper (JSON stdin/stdout protocol)
 │   ├── naive_diff.py        naive comparison script baseline
 │   ├── behave_runner.py     comparable free-tool adapter (`behave diff`)
 │   ├── join.py              unseals truth after freeze, validates E044, renders tables
 │   ├── common.py            hashing, capture with process-group timeout, sealing guard
 │   └── adapters/{gron,minify}.py  pinned repo adapters, seeds, oracle probes
 ├── tools/gomutate/          small Go AST mutation generator
+│   └── cmd/subjectwrap/     Go AXIOM subject wrapper (JSON stdin/stdout protocol)
 ├── tests/test_selfcheck.py  E043/E044 + oracle/timeout/sealing/probe self-checks
 └── README.md
 ```
@@ -79,6 +79,8 @@ PYTHONPATH=bench/detector python3 -m lib.setup_env
 PYTHONPATH=bench/detector python3 -u -m lib.generate
 
 # 3) Evaluate the four methods WITHOUT reading sealed truth and freeze results.
+#    Default uses the official manifest seed; add --seeds for a repeatable
+#    multi-seed audit (e.g. --seeds 42,43,...,61).
 PYTHONPATH=bench/detector python3 -u -m lib.evaluate
 
 # 4) Unseal truth after results.sha256 is frozen, validate E044, render report.
@@ -148,9 +150,23 @@ truth is outside the workspace.
   and annuls every method row of a change when any row carries a
   different/missing key (`reason: inputs_mismatch`); annulled changes are
   excluded from metrics and listed under `e044.annulled`. Duplicate
-  `(change_id, method)` rows are rejected by `join.build_report`. Covered by
+  `(change_id, method, seed)` rows are rejected by `join.build_report`.
+  Each row also records `inputs_sha256` as an input-plan fingerprint
+  (schema+seed for AXIOM variants; for an incomplete campaign it identifies
+  the requested plan, not the executed subset; executed examples for the
+  naive script; spec tree for behave) and rows carry `seed`. Covered by
   `E044ComparisonKeyTest` (mismatch annuls, matching inputs score, missing
   verdict differs from annulment, duplicate rows rejected).
+- **Harness fixes after the 0.2.2 report.** The Python per-invocation wrapper
+  was replaced by `tools/gomutate/cmd/subjectwrap` (Go) to remove ~30 ms of
+  interpreter startup per subject call. Timeouts/spawn errors now exit
+  non-zero without a comparable JSON value (I02: two timeouts can never be
+  reported as `observed_ok`). `join` reports separate **breaking confirmed**
+  (visible even when a partial campaign is inconclusive) from **official
+  verdict**; neutral rows also show how many actually had a verdict.
+  `--seeds` runs a repeatable multi-seed audit and the report publishes the
+  per-seed range. The historical `docs/progress/0.2.2-report.md` stays frozen
+  as evidence of the original harness.
 
 ## Known limits (honest scope)
 
@@ -163,8 +179,9 @@ truth is outside the workspace.
   effective per-case timeout; its CLI has no external seed-corpus input, so
   rows record `seed_corpus_used: false` while still sharing the change
   binaries and budget contract.
-- Adapter lines in the report are a coarse maintenance-cost indicator
-  (`naive_diff.py`; `behave_runner.py`; `wrapper.py + methods.py +
-  adapters/base.py + adapters/<repo>.py` for AXIOM variants).
+- Adapter lines in the report are a coarse maintenance-cost indicator:
+  `naive_diff.py` and `behave_runner.py` for baselines; for AXIOM variants only
+  `run_axiom_variant` plus `subjectwrap/main.go` (Go) and the shared
+  `adapters/base.py` + `adapters/<repo>.py` (no longer all of `methods.py`).
 - `behave` and the naive script are fixed baselines; no tuning was added to
   make them lose.
