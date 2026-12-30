@@ -99,7 +99,7 @@ and refuse to run otherwise.
 | Repos | `gron` @ `88a6234e…` (MIT), `minify` @ `326bee20…` (MIT) — not the 0.3.0 exam repo |
 | AXIOM under test | `0.2.1` (code baseline `c9b4384`, frozen build hash recorded in `setup.json`) |
 | Free tool | `behave` `0.1.8`, release asset SHA-256 `98eee8b1…` |
-| Generation seed | `424242`; 20 breaking + 5 neutral per repo, max 4 accepted per file, max 1100 candidates/repo, 8 workers, 30 s test timeout |
+| Generation seed | `424242`; 20 breaking + 5 neutral per repo, max 4 accepted per file, max 5000 candidates/repo, 8 workers, 30 s test timeout |
 | Oracle seed | `7`; stability runs `3`; per-probe timeout `2 s` |
 | Evaluation budget | `max_cases=100`, `seed=42`, `per_call_timeout_s=2`, AXIOM `deadline_ms=120000`, `max_invocations=10000` |
 

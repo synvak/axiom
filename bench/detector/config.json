@@ -17,7 +17,7 @@
     "breaking_per_repo": 20,
     "neutral_per_repo": 5,
     "max_per_file": 4,
-    "max_candidates_tested": 1100,
+    "max_candidates_tested": 5000,
     "workers": 8,
     "test_timeout_s": 30
   },

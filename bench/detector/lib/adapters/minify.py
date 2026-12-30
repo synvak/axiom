@@ -100,15 +100,15 @@ class MinifyAdapter(RepoAdapter):
             samples = list(SYNTHETIC_SAMPLES.get(t, []))
             corpus = root / "tests" / t / "corpus"
             if corpus.is_dir():
-                files = sorted(p for p in corpus.iterdir() if p.is_file() and p.stat().st_size <= 3000)
-                for p in files[:2]:
+                files = sorted(p for p in corpus.iterdir() if p.is_file() and p.stat().st_size <= MAX_INPUT_BYTES)
+                for p in files:
                     try:
                         text = p.read_text(encoding="utf-8")
                     except UnicodeDecodeError:
                         continue
                     if len(text.encode("utf-8")) <= MAX_INPUT_BYTES and text.strip():
                         samples.append(text)
-            out[t] = list(dict.fromkeys(samples))[:5]
+            out[t] = list(dict.fromkeys(samples))[:8]
         return out
 
     @staticmethod
@@ -159,9 +159,11 @@ class MinifyAdapter(RepoAdapter):
                     probes.append({"name": f"{t}:{i}|{args_s}", "args": args_s.split(), "stdin": s})
             for opt in TYPE_FLAGS.get(t, []):
                 args_s = f"--type {t} " + " ".join(opt)
-                for i, s in enumerate(samples[:3]):
+                for i, s in enumerate(samples):
                     probes.append({"name": f"{t}:{i}|{args_s}", "args": args_s.split(), "stdin": s})
-        # a few empty / invalid inputs for error message behavior
+        # CLI-level probes and a few empty / invalid inputs for error behavior
+        for args in ([], ["--help"], ["--version"], ["--list"]):
+            probes.append({"name": f"cli|{' '.join(args)}", "args": args, "stdin": ""})
         for t in MAIN_TYPES:
             for s in ("", "   \n", "<unclosed"):
                 probes.append({"name": f"{t}:edge|--type {t}", "args": ["--type", t], "stdin": s})
