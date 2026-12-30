@@ -70,8 +70,17 @@ jobs:
           blood build --release -o dist/stage/axiom
           cp README.md CHANGELOG.md SECURITY.md dist/stage/
           empty_dir="$(mktemp -d)"
-          (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/dist/stage/axiom" --version)
+          version_out="$(cd "${empty_dir}" && "${GITHUB_WORKSPACE}/dist/stage/axiom" --version)"
           rm -rf "${empty_dir}"
+          echo "${version_out}"
+          tag_version="${tag#v}"
+          case "${version_out}" in
+            "axiom ${tag_version} "*) ;;
+            *)
+              echo "error: binary version '${version_out}' does not match tag '${tag}'" >&2
+              exit 1
+              ;;
+          esac
           archive="axiom-${tag}-linux-x86_64.tar.gz"
           tar -C dist/stage -czf "dist/${archive}" axiom README.md CHANGELOG.md SECURITY.md
           (cd dist && sha256sum "${archive}" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)

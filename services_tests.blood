@@ -48,6 +48,20 @@ priv fn svc_counts_int(raw: str, key: str) -> i64 {
     }
 }
 
+priv fn svc_witness(original_case_id: str, degree: ShrinkDegree, outcome: CaseOutcome, recorded: RecordedCase) -> ReducedWitness {
+    let reduced_input = outcome.input.clone()
+    ReducedWitness {
+        original_case_id: original_case_id.clone()
+        reduced_input: reduced_input
+        outcome: outcome.clone()
+        recorded: recorded.clone()
+        steps_tried: 1
+        accepted_steps: 1
+        rejected_steps: 0
+        degree: degree
+    }
+}
+
 test "e041_internal_compare_operation_matches_cli_classification" {
     provide { std.os.Libc, std.sys.Host } {
         let fixtures = ["inventario", "descuentos", "errores"]
@@ -72,6 +86,61 @@ test "e041_internal_compare_operation_matches_cli_classification" {
             assert svc_counts_int(cli.stdout, "inconclusive") == internal.counts.inconclusive.to_i64()
             assert svc_counts_int(cli.stdout, "skipped") == internal.counts.skipped.to_i64()
         }
+
+        // M04: active expectation table parity with CLI recorded+store path and the shared
+        // projection helper used by live compare.
+        let active_store = "target/test_f03_e041_active_store"
+        let active_prop = "target/test_f03_e041_active_prop.json"
+        let _ = try std.sys.Fs.remove_tree(active_store)
+        let _ = try std.sys.Fs.remove(active_prop)
+        std.sys.write_text(
+            active_prop,
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_f03_e041\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
+        )?
+        let conf = dispatch_cli([
+            "confirm-fixture", "--store", active_store.clone(), "--proposal", active_prop.clone(),
+            "--event-id", "e_f03_e041", "--approval-ref", "demo_f03_e041", "--fixture-demo",
+        ])
+        assert conf.exit_code == EXIT_OK
+        let dlog = decision_store_load_verified(active_store, .FixtureDemo, .None)?
+        let table = event_log_fold_active(dlog)
+        let active_raw = std.sys.Fs.read_text("tests/fixtures/inventario.json")?
+        let with_table = compare_implementations(CompareImplementationsRequest {
+            recording: parse_recording(active_raw)?
+            active_table: .Some(table)
+        }).comparison
+        let base_raw = std.sys.Fs.read_text("tests/fixtures/inventario.json")?
+        let base = compare_implementations(CompareImplementationsRequest {
+            recording: parse_recording(base_raw)?
+            active_table: .None
+        }).comparison
+        assert with_table.counts.violation == base.counts.violation + 1
+        assert with_table.counts.needs_decision == base.counts.needs_decision - 1
+        let cli_active = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", active_store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert cli_active.exit_code == with_table.exit_code
+        assert cli_active.stderr.is_empty()
+        assert svc_top_str(cli_active.stdout, "status") == with_table.status
+        assert svc_top_int(cli_active.stdout, "attempts") == with_table.attempts.to_i64()
+        assert svc_counts_int(cli_active.stdout, "planned") == with_table.counts.planned.to_i64()
+        assert svc_counts_int(cli_active.stdout, "ok") == with_table.counts.ok.to_i64()
+        assert svc_counts_int(cli_active.stdout, "needs_decision") == with_table.counts.needs_decision.to_i64()
+        assert svc_counts_int(cli_active.stdout, "violation") == with_table.counts.violation.to_i64()
+        assert svc_counts_int(cli_active.stdout, "inconclusive") == with_table.counts.inconclusive.to_i64()
+        assert svc_counts_int(cli_active.stdout, "skipped") == with_table.counts.skipped.to_i64()
+        let active_run_id = svc_top_str(cli_active.stdout, "run_id")
+        assert !active_run_id.is_empty()
+        let explained_active = dispatch_cli([
+            "explain", "--store", active_store.clone(), "--run", active_run_id,
+            "--case", "duplicate", "--fixture-demo", "--format", "json",
+        ])
+        assert explained_active.exit_code == EXIT_OK
+        assert svc_top_str(explained_active.stdout, "category") == "violation"
+        assert svc_top_str(explained_active.stdout, "first_diff_path") == "/stock"
+        let _ = try std.sys.Fs.remove_tree(active_store)
+        let _ = try std.sys.Fs.remove(active_prop)
     }
 }
 
@@ -79,33 +148,45 @@ test "e042_serialization_error_does_not_modify_decision_store" {
     provide { std.os.Libc, std.sys.Host } {
         let store = "target/test_f03_e042_store"
         let valid_prop = "target/test_f03_e042_valid_proposal.json"
-        let bad_prop = "target/test_f03_e042_bad_proposal.json"
+        let out_dir = "target/test_f03_e042_out_dir"
         let _ = try std.sys.Fs.remove_tree(store)
         let _ = try std.sys.Fs.remove(valid_prop)
-        let _ = try std.sys.Fs.remove(bad_prop)
+        let _ = try std.sys.Fs.remove_tree(out_dir)
         std.sys.write_text(
             valid_prop,
-            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_f03_e042\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_f03_e042\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"other\",\"input\":{\"initial\":10},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
         )?
         let conf = dispatch_cli([
             "confirm-fixture", "--store", store.clone(), "--proposal", valid_prop.clone(),
             "--event-id", "e_f03_e042", "--approval-ref", "demo_f03_e042", "--fixture-demo",
         ])
         assert conf.exit_code == EXIT_OK
+        // Store an evidence run so resolve can drive compare_implementations +
+        // list_unresolved_decisions and then fail in the proposal emission/persistence layer.
+        let cmp = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert cmp.exit_code == EXIT_NEEDS_DECISION
+        let run_id = svc_top_str(cmp.stdout, "run_id")
+        assert !run_id.is_empty()
         let events_path = "${store}/decisions/events.json"
         let before = std.sys.Fs.read_text(events_path)?
-        std.sys.write_text(bad_prop, "{\"format\":\"proposal/1\",\"proposal_id\":")?
+        std.sys.Fs.create_dir_mode(out_dir, 448u32)?
         let bad = dispatch_cli([
-            "confirm-fixture", "--store", store.clone(), "--proposal", bad_prop.clone(),
-            "--event-id", "e_f03_e042_bad", "--approval-ref", "demo_f03_bad", "--fixture-demo",
+            "resolve", "--store", store.clone(), "--run", run_id,
+            "--question", "q_1", "--option", "2", "--out", out_dir.clone(), "--fixture-demo",
         ])
-        assert bad.exit_code == EXIT_REJECTED
-        assert bad.stderr.contains("invalid proposal")
+        assert bad.exit_code == EXIT_INCONCLUSIVE
+        assert bad.stderr.contains("failed to write proposal file")
         let after = std.sys.Fs.read_text(events_path)?
         assert before == after
+        let reloaded = decision_store_load_verified(store, .FixtureDemo, .None)?
+        assert reloaded.events.len() == 1
+        assert event_log_head(reloaded) == "e_f03_e042"
         let _ = try std.sys.Fs.remove_tree(store)
         let _ = try std.sys.Fs.remove(valid_prop)
-        let _ = try std.sys.Fs.remove(bad_prop)
+        let _ = try std.sys.Fs.remove_tree(out_dir)
     }
 }
 
@@ -123,7 +204,8 @@ test "f03_four_read_operations_work_on_closed_application_dtos" {
             group_id: "duplicate"
         })
         match found {
-            .Available { case_id, category, reduced, degree, signature, .. } => {
+            .Available { original_case_id, case_id, category, reduced, degree, signature, .. } => {
+                assert original_case_id == "duplicate"
                 assert case_id == "duplicate"
                 assert category == .NeedsDecision
                 assert !reduced
@@ -154,7 +236,10 @@ test "f03_four_read_operations_work_on_closed_application_dtos" {
         match explained {
             .Explained { category, first_diff_path, signature, .. } => {
                 assert category == .NeedsDecision
-                assert !first_diff_path.is_empty()
+                match first_diff_path {
+                    .Some(path) => assert path == "/stock"
+                    .None => assert false
+                }
                 assert signature.is_some()
             }
             .Unavailable { .. } => assert false
@@ -170,6 +255,297 @@ test "f03_four_read_operations_work_on_closed_application_dtos" {
             .Explained { .. } => assert false
             .Unavailable { case_id } => assert case_id == "nope"
         }
+    }
+}
+
+test "f03_find_counterexample_validates_primary_and_witnesses" {
+    provide { std.os.Libc, std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/inventario.json")?
+        let res = compare_implementations(CompareImplementationsRequest {
+            recording: parse_recording(raw)?
+            active_table: .None
+        }).comparison
+        let witness_outcome = CaseOutcome {
+            case_id: "witness_case"
+            input: parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+            category: .NeedsDecision
+            partitions: [
+                Partition { canonical: "{\"stock\":4}", value: parse_strict_json("{\"stock\":4}")?, subjects: ["a"] }
+                Partition { canonical: "{\"stock\":7}", value: parse_strict_json("{\"stock\":7}")?, subjects: ["b"] }
+            ]
+            unstable_subjects: []
+            error_subjects: []
+            attempts_count: 6
+        }
+        let witness_rec = RecordedCase {
+            id: "witness_reduced"
+            input: parse_strict_json("{\"initial_stock\":10,\"events\":[]}")?
+            series: []
+        }
+        // Valid witness linked to an existing discrepant primary case is returned with
+        // both original_group and reduced case identity preserved.
+        let valid = svc_witness("duplicate", .OneMinimal, witness_outcome, witness_rec)
+        match find_counterexample(FindCounterexampleRequest {
+            comparison: res.clone()
+            witnesses: [valid]
+            group_id: "duplicate"
+        }) {
+            .Available { original_case_id, case_id, reduced, degree, .. } => {
+                assert original_case_id == "duplicate"
+                assert case_id == "witness_reduced"
+                assert reduced
+                assert degree == .OneMinimal
+            }
+            .Unavailable { .. } => assert false
+        }
+        // Unknown primary group with a matching orphan witness fails closed.
+        let orphan = svc_witness("ghost", .OneMinimal, witness_outcome, witness_rec)
+        match find_counterexample(FindCounterexampleRequest {
+            comparison: res.clone()
+            witnesses: [orphan]
+            group_id: "ghost"
+        }) {
+            .Available { .. } => assert false
+            .Unavailable { reason } => assert reason == .UnknownGroup
+        }
+        // Foreign-case witness is ignored and the unreduced primary is returned.
+        let foreign = svc_witness("ghost", .OneMinimal, witness_outcome, witness_rec)
+        match find_counterexample(FindCounterexampleRequest {
+            comparison: res.clone()
+            witnesses: [foreign]
+            group_id: "duplicate"
+        }) {
+            .Available { original_case_id, case_id, reduced, degree, .. } => {
+                assert original_case_id == "duplicate"
+                assert case_id == "duplicate"
+                assert !reduced
+                assert degree == .None
+            }
+            .Unavailable { .. } => assert false
+        }
+        // A witness with degree == None is not a real reduction and is ignored.
+        let not_reduced = svc_witness("duplicate", .None, witness_outcome, witness_rec)
+        match find_counterexample(FindCounterexampleRequest {
+            comparison: res.clone()
+            witnesses: [not_reduced]
+            group_id: "duplicate"
+        }) {
+            .Available { case_id, reduced, degree, .. } => {
+                assert case_id == "duplicate"
+                assert !reduced
+                assert degree == .None
+            }
+            .Unavailable { .. } => assert false
+        }
+        // Non-discrepant primary cases stay Unavailable even with a matching witness.
+        let ok_outcome = CaseOutcome {
+            case_id: "ok_case"
+            input: Value.Null
+            category: .ObservedOk
+            partitions: [
+                Partition { canonical: "1", value: Value.Int(1), subjects: ["a"] }
+                Partition { canonical: "2", value: Value.Int(2), subjects: ["b"] }
+            ]
+            unstable_subjects: []
+            error_subjects: []
+            attempts_count: 6
+        }
+        let ok_comp = ComparisonResult {
+            scope: "inventario"
+            domain: "orders-1"
+            policy: PROFILE_VALUE
+            counts: ReportCounts { planned: 1, ok: 1, needs_decision: 0, violation: 0, inconclusive: 0, skipped: 0 }
+            exit_code: EXIT_OK
+            status: "observed_ok"
+            attempts: 6
+            cases: [ok_outcome]
+        }
+        let ok_witness = svc_witness("ok_case", .OneMinimal, witness_outcome, witness_rec)
+        match find_counterexample(FindCounterexampleRequest {
+            comparison: ok_comp
+            witnesses: [ok_witness]
+            group_id: "ok_case"
+        }) {
+            .Available { .. } => assert false
+            .Unavailable { reason } => assert reason == .NoDiscrepancy
+        }
+        let inc_outcome = CaseOutcome {
+            case_id: "inc_case"
+            input: Value.Null
+            category: .Inconclusive
+            partitions: []
+            unstable_subjects: ["a"]
+            error_subjects: []
+            attempts_count: 6
+        }
+        let inc_comp = ComparisonResult {
+            scope: "inventario"
+            domain: "orders-1"
+            policy: PROFILE_VALUE
+            counts: ReportCounts { planned: 1, ok: 0, needs_decision: 0, violation: 0, inconclusive: 1, skipped: 0 }
+            exit_code: EXIT_INCONCLUSIVE
+            status: "inconclusive"
+            attempts: 6
+            cases: [inc_outcome]
+        }
+        let inc_witness = svc_witness("inc_case", .OneMinimal, witness_outcome, witness_rec)
+        match find_counterexample(FindCounterexampleRequest {
+            comparison: inc_comp
+            witnesses: [inc_witness]
+            group_id: "inc_case"
+        }) {
+            .Available { .. } => assert false
+            .Unavailable { reason } => assert reason == .NoDiscrepancy
+        }
+    }
+}
+
+test "f03_explain_difference_distinguishes_root_nested_and_no_diff" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Root scalar diff is JSON Pointer "" (Some("")), distinct from absence (None).
+        let root_outcome = CaseOutcome {
+            case_id: "root_diff"
+            input: Value.Null
+            category: .NeedsDecision
+            partitions: [
+                Partition { canonical: "4", value: Value.Int(4), subjects: ["a"] }
+                Partition { canonical: "7", value: Value.Int(7), subjects: ["b"] }
+            ]
+            unstable_subjects: []
+            error_subjects: []
+            attempts_count: 6
+        }
+        let root_comp = ComparisonResult {
+            scope: "inventario"
+            domain: "orders-1"
+            policy: PROFILE_VALUE
+            counts: ReportCounts { planned: 1, ok: 0, needs_decision: 1, violation: 0, inconclusive: 0, skipped: 0 }
+            exit_code: EXIT_NEEDS_DECISION
+            status: "needs_decision"
+            attempts: 6
+            cases: [root_outcome]
+        }
+        match explain_difference(ExplainDifferenceRequest {
+            comparison: root_comp
+            case_id: "root_diff"
+        }) {
+            .Explained { first_diff_path, signature, .. } => {
+                match first_diff_path {
+                    .Some(path) => assert path == ""
+                    .None => assert false
+                }
+                assert signature.is_some()
+            }
+            .Unavailable { .. } => assert false
+        }
+        // Nested object diff reports its JSON Pointer.
+        let raw = std.sys.Fs.read_text("tests/fixtures/inventario.json")?
+        let nested_comp = compare_implementations(CompareImplementationsRequest {
+            recording: parse_recording(raw)?
+            active_table: .None
+        }).comparison
+        match explain_difference(ExplainDifferenceRequest {
+            comparison: nested_comp
+            case_id: "duplicate"
+        }) {
+            .Explained { first_diff_path, signature, .. } => {
+                match first_diff_path {
+                    .Some(path) => assert path == "/stock"
+                    .None => assert false
+                }
+                assert signature.is_some()
+            }
+            .Unavailable { .. } => assert false
+        }
+        // No discrepancy (ObservedOk / Inconclusive) reports None path and None signature.
+        let ok_outcome = CaseOutcome {
+            case_id: "ok_case"
+            input: Value.Null
+            category: .ObservedOk
+            partitions: [Partition { canonical: "1", value: Value.Int(1), subjects: ["a"] }]
+            unstable_subjects: []
+            error_subjects: []
+            attempts_count: 3
+        }
+        let ok_comp = ComparisonResult {
+            scope: "inventario"
+            domain: "orders-1"
+            policy: PROFILE_VALUE
+            counts: ReportCounts { planned: 1, ok: 1, needs_decision: 0, violation: 0, inconclusive: 0, skipped: 0 }
+            exit_code: EXIT_OK
+            status: "observed_ok"
+            attempts: 3
+            cases: [ok_outcome]
+        }
+        match explain_difference(ExplainDifferenceRequest {
+            comparison: ok_comp
+            case_id: "ok_case"
+        }) {
+            .Explained { category, first_diff_path, signature, .. } => {
+                assert category == .ObservedOk
+                assert first_diff_path == .None
+                assert signature == .None
+            }
+            .Unavailable { .. } => assert false
+        }
+        let inc_outcome = CaseOutcome {
+            case_id: "inc_case"
+            input: Value.Null
+            category: .Inconclusive
+            partitions: []
+            unstable_subjects: ["a"]
+            error_subjects: []
+            attempts_count: 3
+        }
+        let inc_comp = ComparisonResult {
+            scope: "inventario"
+            domain: "orders-1"
+            policy: PROFILE_VALUE
+            counts: ReportCounts { planned: 1, ok: 0, needs_decision: 0, violation: 0, inconclusive: 1, skipped: 0 }
+            exit_code: EXIT_INCONCLUSIVE
+            status: "inconclusive"
+            attempts: 3
+            cases: [inc_outcome]
+        }
+        match explain_difference(ExplainDifferenceRequest {
+            comparison: inc_comp
+            case_id: "inc_case"
+        }) {
+            .Explained { category, first_diff_path, signature, .. } => {
+                assert category == .Inconclusive
+                assert first_diff_path == .None
+                assert signature == .None
+            }
+            .Unavailable { .. } => assert false
+        }
+    }
+}
+
+test "f03_explain_cli_reports_service_result_and_rejects_unknown_case" {
+    provide { std.os.Libc, std.sys.Host } {
+        let out = dispatch_cli([
+            "explain", "--recorded", "tests/fixtures/inventario.json",
+            "--case", "duplicate", "--format", "json",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stderr.is_empty()
+        assert svc_top_str(out.stdout, "format") == "explain/1"
+        assert svc_top_str(out.stdout, "case_id") == "duplicate"
+        assert svc_top_str(out.stdout, "category") == "needs_decision"
+        assert svc_top_str(out.stdout, "first_diff_path") == "/stock"
+        let text_out = dispatch_cli([
+            "explain", "--recorded", "tests/fixtures/inventario.json",
+            "--case", "duplicate",
+        ])
+        assert text_out.exit_code == EXIT_OK
+        assert text_out.stdout.contains("AXIOM explain")
+        assert text_out.stdout.contains("category=needs_decision")
+        let missing = dispatch_cli([
+            "explain", "--recorded", "tests/fixtures/inventario.json",
+            "--case", "nope",
+        ])
+        assert missing.exit_code == EXIT_REJECTED
+        assert missing.stderr.contains("not found")
     }
 }
 

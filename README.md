@@ -101,9 +101,10 @@ axiom compare \
   --catalog catalog.json \
   --cases 100 --seed 42 --max-invocations 10000 --deadline-ms 120000 --format json
 
-# Replay, inspect or resolve stored evidence by the report's local run id
+# Replay, inspect, explain or resolve stored evidence by the report's local run id
 axiom replay --store prod_store --run <report.run_id> --format json
 axiom inspect --store prod_store --run <report.run_id> --format json
+axiom explain --recorded tests/fixtures/inventario.json --case duplicate --format json
 axiom resolve --store prod_store --run <report.run_id>
 
 # Read-only access to an external production store (signed approver proofs)

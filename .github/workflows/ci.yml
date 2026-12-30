@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
@@ -80,46 +80,55 @@ jobs:
       - name: Smoke-test CLI binary, dogfood golden corpus and differential audit
         run: |
           set -euo pipefail
-          empty_dir="$(mktemp -d)"
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          empty_dir="${smoke_dir}/empty"
+          mkdir -p "${empty_dir}"
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --help >/dev/null)
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --version)
-          rm -rf "${empty_dir}"
 
           set +e
-          ./target/axiom compare --recorded tests/fixtures/inventario.json --format json > /tmp/ci-inv.json
+          ./target/axiom compare --recorded tests/fixtures/inventario.json --format json > "${smoke_dir}/ci-inv.json"
           rc=$?
           set -e
           test "${rc}" -eq 1
-          grep -q '"format":"report/1"' /tmp/ci-inv.json
-          grep -q '"planned":2' /tmp/ci-inv.json
+          python3 -m json.tool "${smoke_dir}/ci-inv.json" >/dev/null
+          grep -q '"format":"report/1"' "${smoke_dir}/ci-inv.json"
+          grep -q '"planned":2' "${smoke_dir}/ci-inv.json"
 
-          cat <<EOF > /tmp/ci-catalog.json
+          cat <<EOF > "${smoke_dir}/ci-catalog.json"
           {"subjects":[{"id":"old_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_apply_all"},{"id":"new_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_dedup"},{"id":"bad_a","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"},{"id":"bad_b","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"}]}
           EOF
           set +e
-          ./target/axiom compare --old old_inv --new new_inv --schema tests/fixtures/input.json --catalog /tmp/ci-catalog.json --cases 2 --seed 42 --format json > /tmp/ci-e020.json
+          ./target/axiom compare --old old_inv --new new_inv --schema tests/fixtures/input.json --catalog "${smoke_dir}/ci-catalog.json" --cases 2 --seed 42 --format json > "${smoke_dir}/ci-e020.json"
           rc_e020=$?
-          ./target/axiom compare --old bad_a --new bad_b --schema tests/fixtures/input.json --catalog /tmp/ci-catalog.json --cases 2 --seed 42 --format json > /tmp/ci-e019.json
+          ./target/axiom compare --old bad_a --new bad_b --schema tests/fixtures/input.json --catalog "${smoke_dir}/ci-catalog.json" --cases 2 --seed 42 --format json > "${smoke_dir}/ci-e019.json"
           rc_e019=$?
           set -e
           test "${rc_e020}" -eq 1
           test "${rc_e019}" -eq 3
-          grep -q '"source":"trusted_run"' /tmp/ci-e020.json
+          python3 -m json.tool "${smoke_dir}/ci-e020.json" >/dev/null
+          python3 -m json.tool "${smoke_dir}/ci-e019.json" >/dev/null
+          grep -q '"source":"trusted_run"' "${smoke_dir}/ci-e020.json"
 
           dogfood_store="$(mktemp -d)"
           set +e
-          ./target/axiom compare --recorded tests/fixtures/errores.json --store "${dogfood_store}" --fixture-demo --format json > /tmp/ci-dogfood-errores.json
+          ./target/axiom compare --recorded tests/fixtures/errores.json --store "${dogfood_store}" --fixture-demo --format json > "${smoke_dir}/ci-dogfood-errores.json"
           rc_err=$?
           set -e
           test "${rc_err}" -eq 3
-          grep -q '"status":"inconclusive"' /tmp/ci-dogfood-errores.json
-          cat <<EOF > /tmp/ci-dogfood-catalog.json
+          python3 -m json.tool "${smoke_dir}/ci-dogfood-errores.json" >/dev/null
+          grep -q '"status":"inconclusive"' "${smoke_dir}/ci-dogfood-errores.json"
+
+          cat <<EOF > "${smoke_dir}/ci-dogfood-catalog.json"
           {"subjects":[{"id":"canon_ref","path":"${GITHUB_WORKSPACE}/target/subjects/dogfood_canon_reference"},{"id":"canon_cur","path":"${GITHUB_WORKSPACE}/target/subjects/dogfood_canon_current"}]}
           EOF
           ./target/axiom compare --old canon_ref --new canon_cur \
             --schema tests/fixtures/dogfood_canon_schema.json \
-            --catalog /tmp/ci-dogfood-catalog.json \
-            --cases 60 --seed 42 --store "${dogfood_store}" --fixture-demo --format json > /tmp/ci-dogfood-canon.json
-          grep -q '"status":"observed_ok"' /tmp/ci-dogfood-canon.json
-          grep -q '"attempts":360' /tmp/ci-dogfood-canon.json
-          rm -rf "${dogfood_store}"
+            --catalog "${smoke_dir}/ci-dogfood-catalog.json" \
+            --cases 60 --seed 42 --store "${dogfood_store}" --fixture-demo --format json > "${smoke_dir}/ci-dogfood-canon.json"
+          python3 -m json.tool "${smoke_dir}/ci-dogfood-canon.json" >/dev/null
+          grep -q '"status":"observed_ok"' "${smoke_dir}/ci-dogfood-canon.json"
+          grep -q '"attempts":360' "${smoke_dir}/ci-dogfood-canon.json"
+          grep -q '"violation":0' "${smoke_dir}/ci-dogfood-canon.json"
+          grep -q '"ok":60' "${smoke_dir}/ci-dogfood-canon.json"

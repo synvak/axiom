@@ -3,7 +3,7 @@
 **Fecha:** 2026-12-30  
 **Rama activa:** `feat/f03-application-services` (F03 · 0.2.1)  
 **Base limpia (`main` / `origin/main`):** `23464f1` (0.2.0 cerrado; PR #1/#2/#3 fusionados con CI verde)  
-**Último hito de código:** Ficha 021 — servicios de aplicación compartidos (`app/services.blood`), CLI conectada, CI endurecida; 166/166 tests  
+**Último hito de código:** Ficha 021 — servicios de aplicación compartidos (`app/services.blood`), CLI conectada, CI endurecida y hallazgos REV8 corregidos; 169/169 tests
 **Compilador obligatorio:** Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`)
 
 ---
@@ -39,9 +39,11 @@
   - CI GitHub Actions PR #2 (head `e881688`, incluye `908c631` y `d8f378d`) → **verde** (check, lint, test 162/162, smoke); PR #2 fusionado en `main` (`46e2d10`).
   - Revisión externa final: **APTO** en `908c631` (0C / 0A / 0M / 1B no bloqueante `REV7-B01`, corregido en `d8f378d`).
 - **Ronda 20 (cierre 0.2.0 y arranque F03 · 0.2.1):** 0.2.0/F02 **cerrado** en `main` (`23464f1`) tras PR #1 (F02), PR #2 (dogfooding, revisión externa APTO) y PR #3 (docs), CI verde y 162 tests al cierre. En `feat/f03-application-services`: Ficha 021 extrae cinco operaciones de aplicación con DTO cerrados en `app/services.blood` (`compare_implementations`, `find_counterexample`, `list_unresolved_decisions`, `verify_behavior`, `explain_difference`), conecta `compare`/`resolve`/`verify` de la CLI sin cambiar salidas y añade ensayos E041 (paridad clasificación interna vs CLI), E042 (error de serialización no modifica `decisions/events.json`) y cobertura de las cinco operaciones (`services_tests.blood`); CI endurecida (checkout pinneado por SHA, concurrencia, timeouts, cache fría forzada, validación JSON de fixtures/progress, smoke CLI de dogfooding, verificación SHA-256 del archivo de release). Versión local `0.2.1`, suite 166/166 cold.
+- **Ronda 21 (revisión adversarial externa PR #4 sobre `29ee7fd`):** veredicto inicial **NO APTO** 0C / 0A / 4M / 3B (`REV8-M01` witnesses/primary sin validar, `REV8-M02` E042 probaba deserialización de entrada y no fallo real de emisión, `REV8-M03` `explain_difference` colisionaba ruta raíz `""` con ausencia de diff, `REV8-M04` expectativas duplicadas en `compare` live y E041 sin reglas activas, `REV8-B01` cancelación CI también en `main` + temporales fijos, `REV8-B02` release sin verificar versión contra tag, `REV8-B03` visibilidad inconsistente). → **corregidos en rama con tests de regresión**: `find_counterexample` valida primary/witness/degree y expone `original_case_id`; E042 provoca fallo real de emisión `resolve --out` tras invocar servicios y comprueba `decisions/events.json` byte a byte recargable; `explain_difference` usa `Option<str>` con cobertura raíz/anidado/ObservedOk/Inconclusive; `apply_expectation_table` compartido y E041 con tabla activa del store; CI cancela solo fuera de `main`, smoke en `mktemp -d` con `trap` y `json.tool`; release valida `axiom <tag> ` contra `--version`; cinco operaciones `pub fn` y comando `explain` cableado. Suite local **169/169 cold**, `check` ok, `lint` 0 findings, `build` ok. Pendiente commit/push, CI y re-revisión externa.
 - **Pendiente:**
-  1. Completar revisión/PR de `feat/f03-application-services` (Ficha 021) y continuar F03 por Ficha 022 (`0.2.2` perfil MCP y transporte stdio).
+  1. Commit/push de las correcciones REV8 en `feat/f03-application-services`, CI verde, re-revisión externa APTO y merge del PR #4; continuar F03 por Ficha 022 (`0.2.2` perfil MCP y transporte stdio).
   2. `REV5-B01` permanece como mejora futura no bloqueante.
+  3. Telemetría local-only opcional instalada fuera del repo (`~/.local/bin/axiom`, `axiom-metrics`, datos en `~/.local/state/axiom/telemetry`); nunca se sube ni tiene red.
 
 ---
 
