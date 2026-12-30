@@ -313,8 +313,7 @@ def build_ideas_probes(seed: dict, change_words: list[str], max_cases: int = MAX
                     if len(probes) >= max_cases:
                         break
             for s in stdin_word_mutations(ex["stdin"], word)[:4]:
-                if not add(ex["args"], s, "change-word-stdin"):
-                    break
+                add(ex["args"], s, "change-word-stdin")
                 if len(probes) >= max_cases:
                     break
             if len(probes) >= max_cases:

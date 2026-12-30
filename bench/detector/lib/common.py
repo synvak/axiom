@@ -72,6 +72,11 @@ def offline_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def subject_env() -> dict[str, str]:
+    """Minimal deterministic environment shared by every benchmark subject invocation."""
+    return {"NO_COLOR": "1", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
+
+
 def run_capture(
     cmd: Sequence[str],
     *,

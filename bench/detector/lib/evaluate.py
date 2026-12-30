@@ -14,9 +14,9 @@ from pathlib import Path
 
 from .common import (
     load_json,
-    offline_env,
     run_capture,
     sha256_file,
+    subject_env,
     write_json,
     write_text,
 )
@@ -95,7 +95,7 @@ def prepare_behave_specs(workspace: Path, manifest: dict) -> None:
             [str(behave_bin), "probe", f"./{name}", "--max", max_cases, "--timeout", timeout_ms],
             cwd=record,
             timeout=300,
-            env=offline_env(),
+            env=subject_env(),
         )
         spec_dir = behave_spec_dir(workspace, rid, name)
         if rc != 0 or not spec_dir.is_dir():
@@ -159,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--methods", default=",".join(METHOD_ORDER))
     args = ap.parse_args(argv)
     workspace = Path(args.workspace).expanduser().resolve()
+    if workspace == PRODUCT_DIR or PRODUCT_DIR in workspace.parents:
+        raise ValueError(f"workspace must be outside the product repository: {workspace}")
     manifest_path = workspace / "manifest.json"
     if not manifest_path.is_file():
         raise RuntimeError("missing manifest.json; run generate first")

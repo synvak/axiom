@@ -8,12 +8,14 @@ import sys
 import tempfile
 import time
 
-from common import run_capture
+from common import run_capture, subject_env
 
 
 def run(binary, args, stdin, timeout):
     with tempfile.TemporaryDirectory(prefix="axiom-naive-") as workdir:
-        rc, out, err, _ = run_capture([binary, *args], stdin=stdin, timeout=timeout, cwd=workdir)
+        rc, out, err, _ = run_capture(
+            [binary, *args], stdin=stdin, timeout=timeout, cwd=workdir, env=subject_env()
+        )
     return rc, out, err
 
 

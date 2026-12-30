@@ -14,8 +14,10 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 
 MAX_OUTPUT_BYTES = 200_000
+SUBJECT_ENV = {"NO_COLOR": "1", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
 
 
 def payload(data: bytes) -> tuple[str, str, bool]:
@@ -56,33 +58,35 @@ def main() -> int:
         # Protocol errors must never look like a comparable subject result.
         print(f"wrapper: bad input: {exc}", file=sys.stderr)
         return 2
-    cwd = os.environ.get("AXIOM_BENCH_SANDBOX") or os.getcwd()
+    sandbox_root = os.environ.get("AXIOM_BENCH_SANDBOX") or os.getcwd()
     try:
-        proc = subprocess.Popen(
-            [binary, *args],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd,
-            start_new_session=True,
-        )
-        try:
-            out_b, err_b = proc.communicate(input=stdin, timeout=timeout_s)
-            exit_code = proc.returncode
-        except subprocess.TimeoutExpired:
+        with tempfile.TemporaryDirectory(prefix="axiom-call-", dir=sandbox_root) as call_dir:
+            proc = subprocess.Popen(
+                [binary, *args],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=call_dir,
+                env=SUBJECT_ENV,
+                start_new_session=True,
+            )
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-            try:
-                proc.communicate(timeout=5)
+                out_b, err_b = proc.communicate(input=stdin, timeout=timeout_s)
+                exit_code = proc.returncode
             except subprocess.TimeoutExpired:
-                pass
-            out_b, err_b = b"", b""
-            exit_code = 124
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                out_b, err_b = b"", b""
+                exit_code = 124
         out_s, out_h, out_t = payload(out_b)
         err_s, err_h, err_t = payload(err_b)
         out = {

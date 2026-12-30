@@ -313,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     sealed = Path(args.sealed_dir).expanduser().resolve()
     ensure_sealed_outside_workspace(workspace, sealed, PRODUCT_DIR)
     cfg = load_config()
+    config_sha = sha256_file(Path(__file__).resolve().parent.parent / "config.json")
     setup_info = load_json(workspace / "setup.json")
 
     clean_generated(workspace, sealed)
@@ -341,6 +342,8 @@ def main(argv: list[str] | None = None) -> int:
         "format": "axiom-detector-bench-truth/1",
         "bench_version": cfg["bench_version"],
         "generation_seed": cfg["generation"]["seed"],
+        "oracle_seed": cfg["oracle"]["seed"],
+        "config_sha256": config_sha,
         "changes": truth_changes,
     }
     truth_path = sealed / "truth.json"
@@ -350,6 +353,9 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "format": "axiom-detector-bench-manifest/1",
         "bench_version": cfg["bench_version"],
+        "config_sha256": config_sha,
+        "generation_seed": cfg["generation"]["seed"],
+        "oracle_seed": cfg["oracle"]["seed"],
         "budget": cfg["budget"],
         "axiom": setup_info["axiom"],
         "behave": setup_info["behave"],
@@ -375,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
     write_text(workspace / "TRUTH_SHA256.txt", f"{truth_sha}  truth.json\n")
     generation_summary.update({
         "changes_total": len(manifest_changes),
+        "config_sha256": config_sha,
         "truth_sha256": truth_sha,
         "manifest_sha256": manifest_sha,
     })

@@ -6,7 +6,7 @@ import os
 import shutil
 import sys
 
-from common import run_capture
+from common import run_capture, subject_env
 
 
 def main():
@@ -30,6 +30,7 @@ def main():
         [a.behave_bin, "diff", a.spec_dir, "--impl", f"./{a.binary_name}", "--json"],
         cwd=a.run_dir,
         timeout=a.timeout,
+        env=subject_env(),
     )
     raw = out_b.decode("utf-8", "replace")
     try:
@@ -38,8 +39,18 @@ def main():
         error = int(data.get("error", 0))
         passed = int(data.get("pass", 0))
         skip = int(data.get("skip", 0))
-        status = "diff" if fail > 0 else ("error" if error > 0 else "same")
-        detected = True if fail > 0 else (None if error > 0 else False)
+        if rc not in (0, 1) or (fail == 0 and error == 0 and passed == 0):
+            status = "error"
+            detected = None
+        elif fail > 0:
+            status = "diff"
+            detected = True
+        elif error > 0:
+            status = "error"
+            detected = None
+        else:
+            status = "same"
+            detected = False
         out = {
             "method": "behave",
             "detected": detected,

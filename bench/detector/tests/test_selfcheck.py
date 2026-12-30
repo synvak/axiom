@@ -168,6 +168,9 @@ class E044ComparisonKeyTest(unittest.TestCase):
     def _manifest(self) -> dict:
         return {
             "bench_version": "0.2.2",
+            "config_sha256": "frozen-config-hash",
+            "generation_seed": 424242,
+            "oracle_seed": 7,
             "budget": {"max_cases": 10, "seed": 42},
             "axiom": {"version": "0.2.1", "sha256": "a"},
             "behave": {"version": "0.1.8", "sha256": "b"},
@@ -186,6 +189,8 @@ class E044ComparisonKeyTest(unittest.TestCase):
     def _truth(self) -> dict:
         return {
             "generation_seed": 424242,
+            "oracle_seed": 7,
+            "config_sha256": "frozen-config-hash",
             "changes": [
                 {
                     "id": "gron-01",
@@ -245,6 +250,8 @@ class E044ComparisonKeyTest(unittest.TestCase):
                 {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
             )
         self.assertEqual(report["e044"]["annulled_count"], 1)
+        self.assertEqual(report["seeds"], {"generation": 424242, "oracle": 7, "evaluation": 42})
+        self.assertEqual(report["config_sha256"], "frozen-config-hash")
         cell = report["changes"][0]
         self.assertFalse(cell["comparison_valid"])
         self.assertEqual(cell["methods"]["axiom_current"]["class"], "anulada")
@@ -351,6 +358,16 @@ class BenchContractTest(unittest.TestCase):
         )
         self.assertNotEqual(rc_bad, 0)
         self.assertEqual(out_bad, b"")
+        cwds = []
+        for _ in range(2):
+            rc_pwd, out_pwd, _err, _ = run_capture(
+                [sys.executable, str(wrapper), "--timeout", "1", "/bin/pwd"],
+                stdin='{"args":"","stdin":""}',
+                timeout=5,
+            )
+            self.assertEqual(rc_pwd, 0)
+            cwds.append(json.loads(out_pwd.decode("utf-8"))["stdout"].strip())
+        self.assertNotEqual(cwds[0], cwds[1])
 
     def test_sealed_guard_rejects_workspace_inside_product_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

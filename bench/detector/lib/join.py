@@ -19,7 +19,7 @@ from .common import (
     write_text,
 )
 from .methods import comparison_key
-from .setup_env import DEFAULT_SEALED, DEFAULT_WORKSPACE, PRODUCT_DIR, load_config
+from .setup_env import DEFAULT_SEALED, DEFAULT_WORKSPACE, PRODUCT_DIR
 
 DETECTOR_DIR = Path(__file__).resolve().parent.parent
 
@@ -149,7 +149,7 @@ def build_report(
             "changes_compared": len(subset),
             "breaking": len(br),
             "breaking_detected": det,
-            "breaking_missed": len(br) - det,
+            "breaking_missed": sum(1 for c in br if c["methods"][m]["class"] == "fallo"),
             "detection_rate_pct": round(100.0 * det / len(br), 2) if br else 0.0,
             "neutral": len(nu),
             "false_alarms": fa,
@@ -178,17 +178,20 @@ def build_report(
                     e043_examples.append({"repo": rid, **item})
                     if len(e043_examples) >= 5:
                         break
-    cfg = load_config()
+    manifest_config = manifest.get("config_sha256")
+    truth_config = truth_obj.get("config_sha256")
+    if manifest_config and truth_config and manifest_config != truth_config:
+        raise RuntimeError("manifest/truth config_sha256 mismatch")
     report = {
         "format": "axiom-detector-bench-report/1",
         "bench_version": manifest["bench_version"],
         "hashes": hashes,
         "seeds": {
-            "generation": truth_obj.get("generation_seed"),
-            "oracle": cfg.get("oracle", {}).get("seed"),
+            "generation": truth_obj.get("generation_seed", manifest.get("generation_seed")),
+            "oracle": truth_obj.get("oracle_seed", manifest.get("oracle_seed")),
             "evaluation": manifest["budget"].get("seed"),
         },
-        "config_sha256": sha256_file(DETECTOR_DIR / "config.json"),
+        "config_sha256": manifest_config or truth_config,
         "repos": manifest["repos"],
         "axiom": manifest.get("axiom"),
         "behave": manifest.get("behave"),

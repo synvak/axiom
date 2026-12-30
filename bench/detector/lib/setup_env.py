@@ -47,12 +47,12 @@ def ensure_repo(entry: dict, repos_root: Path, allow_network: bool) -> Path:
     if dest.is_dir():
         head = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"], capture_output=True, text=True)
         clean = subprocess.run(
-            ["git", "-C", str(dest), "status", "--porcelain", "--untracked-files=no"],
+            ["git", "-C", str(dest), "status", "--porcelain"],
             capture_output=True, text=True,
         )
         if head.returncode == 0 and head.stdout.strip() == entry["commit"]:
             if clean.returncode != 0 or clean.stdout.strip():
-                raise RuntimeError(f"pinned repo {entry['id']} has tracked modifications; refusing to use it")
+                raise RuntimeError(f"pinned repo {entry['id']} has modifications or untracked files; refusing to use it")
             return dest
         shutil.rmtree(dest)
     if not allow_network:
@@ -129,15 +129,23 @@ def build_gomutate(workspace: Path) -> Path:
 def build_axiom(workspace: Path, cfg: dict) -> Path:
     out = workspace / "bins" / "axiom-0.2.1" / "axiom"
     out.parent.mkdir(parents=True, exist_ok=True)
+    from .common import sha256_file
+    expected = cfg["axiom"].get("binary_sha256")
+    if out.is_file() and expected and sha256_file(out) == expected:
+        return out
     blood = shutil.which("blood") or str(Path.home() / ".blood/bin/blood")
     env = dict(os.environ)
     env["PATH"] = f"{Path.home() / '.blood/bin'}:{env.get('PATH', '')}"
-    _run([blood, "build", "-o", str(out)], cwd=PRODUCT_DIR, env=env, timeout=600)
-    from .common import sha256_file
-    expected = cfg["axiom"].get("binary_sha256")
-    got = sha256_file(out)
-    if expected and got != expected:
-        raise RuntimeError(f"built axiom binary sha256 mismatch: {got} != {expected}")
+    tmp = out.with_name(out.name + ".tmp")
+    try:
+        _run([blood, "build", "-o", str(tmp)], cwd=PRODUCT_DIR, env=env, timeout=600)
+        got = sha256_file(tmp)
+        if expected and got != expected:
+            raise RuntimeError(f"built axiom binary sha256 mismatch: {got} != {expected}")
+        os.replace(tmp, out)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
     return out
 
 
