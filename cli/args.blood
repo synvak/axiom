@@ -1,6 +1,6 @@
 namespace axiom
 
-pub const AXIOM_VERSION: str = "0.2.1"
+pub const AXIOM_VERSION: str = "0.2.2"
 
 pub struct CliOutcome {
     pub exit_code: u8
