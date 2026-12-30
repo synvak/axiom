@@ -1,8 +1,11 @@
 # Build artifacts and local caches
 target/
+dist/
 *.out
 .blood-cache/
 .axiom/
+__pycache__/
+*.pyc
 *.tmp
 *.bak
 

@@ -41,6 +41,7 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 - [See it in action (7 vs 4)](#see-it-in-action-7-vs-4)
 - [Why AXIOM](#why-axiom)
 - [Installation & Build](#installation--build)
+- [Releases & Pre-releases](#releases--pre-releases)
 - [Usage](#usage)
 - [Dogfooding](#dogfooding)
 - [Exit Codes & Precedence](#exit-codes--precedence)
@@ -82,6 +83,74 @@ blood lint
 blood test
 ./target/axiom --version
 ```
+
+## Releases & Pre-releases
+
+Publishing is **authorized, never automatic**: closing an internal milestone,
+merging a PR or reaching a version number does not publish a release. Only an
+explicitly authorized tag push triggers `.github/workflows/release.yml`.
+
+- **Stable tag:** `vX.Y.Z` (published as a normal release only when `X > 0`).
+- **Pre-release tag:** `vX.Y.Z-rc.N`, `vX.Y.Z-pre.N`, etc. (strict SemVer
+  2.0.0, including prerelease numeric identifiers without leading zeros);
+  all `v0.*` tags are also marked **pre-release**.
+- The tag's core `X.Y.Z` version must equal both `package.blood` and
+  `AXIOM_VERSION` in `cli/args.blood`, and `CHANGELOG.md` must contain that
+  exact version section. The binary reports `axiom X.Y.Z ...` (the core
+  version; a `-rc.N` suffix lives only in the tag and GitHub pre-release flag).
+- The tagged commit must be reachable from `main`, and the remote tag must
+  still resolve to that same commit at publish time.
+- An existing GitHub Release **or draft** for the tag is **never overwritten**
+  (`--clobber` is not used); a version is immutable once published.
+- The `publish` job uses the GitHub `release` environment. Configure
+  **Settings → Environments → `release` → Required reviewers** (and a tag
+  protection ruleset for `v*`) to make authorization an explicit external gate.
+
+For maintainers, configure that `release` environment once before the first
+authorized publication. The Blood `0.0.26` archive hash is pinned literally in
+`.github/actions/setup-blood/action.yml` (not fetched from the same release as
+a mutable checksum file).
+
+When authorized, the release flow is:
+
+```sh
+git switch main
+git pull --ff-only
+git tag -a v0.2.1 -m "AXIOM 0.2.1"        # or e.g. v0.2.2-rc.1
+git push origin v0.2.1
+```
+
+The workflow runs in this order:
+
+1. `validate` checks the tag format, version metadata, `main` ancestry and
+   published-release immutability with a read-scoped token (GitHub may hide
+   drafts from read tokens).
+2. `quality` runs the same reusable CI quality gate used by pull requests
+   (`ci.yml`: shell regression tests for the release scripts, Blood check,
+   lint, 170+ tests, CLI/dogfood smoke, release package dry-run and out-of-tree
+   install smoke, detector-bench self-checks when present).
+3. The `publish` job waits for the `release` environment gate (required
+   reviewers), then immediately runs a lightweight write-scoped
+   `publish-release.sh --preflight` to re-check tag provenance and
+   immutability **including drafts** before installing Blood or building.
+   It then installs Blood, builds the `--release` binary, verifies
+   `axiom <core version>`, packages
+   `axiom-<tag>-linux-x86_64.tar.gz` + `SHA256SUMS.txt`, installs the archive
+   in a temporary directory outside the source tree and smoke-tests it.
+4. It creates a **draft** release through the API, uploads both assets with
+   `curl` (explicit `Content-Length`, retries, timeouts, credentials and
+   `upload_url` tied to the release id), verifies the draft has exactly two
+   assets in `uploaded` state with the exact local sizes, and only then
+   publishes the same release **id** (draft-then-publish). A failed upload
+   leaves an unpublished draft rather than a partial public release; because
+   existing releases and drafts are never overwritten, remove/inspect a
+   leftover draft manually before retrying.
+
+Pull requests and `main` pushes run `.github/workflows/ci.yml`, including the
+release package dry-run (same packaging and out-of-tree install smoke) and,
+when `bench/detector/` exists, the Python detector-bench self-checks. The
+release helper scripts under `.github/scripts/` are covered by stubbed
+`gh`/`git`/`curl` regression tests executed right after checkout.
 
 ## Usage
 

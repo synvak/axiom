@@ -23,6 +23,25 @@ Thank you for your interest in contributing to **AXIOM**.
    blood build -o target/axiom
    ```
 
+## Releases and Pre-releases
+
+- CI (`.github/workflows/ci.yml`) is reusable and runs on PRs, `main` pushes and
+  as the quality gate of `.github/workflows/release.yml`. It includes Blood
+  check/lint/tests, CLI/dogfood smoke, a release package dry-run with an
+  out-of-tree install smoke, and detector-bench self-checks when present.
+- Releases are prepared but **not automatic**: only an explicitly authorized
+  tag push (`vX.Y.Z` stable, `vX.Y.Z-rc.N`/`-pre.N` pre-release; all `v0.*` are
+  pre-releases) triggers publishing.
+- The tag core version must match `package.blood`, `AXIOM_VERSION` and the
+  `CHANGELOG.md` section; the commit must be reachable from `main`; existing
+  releases and drafts are never overwritten; the remote tag is re-checked at
+  publish time. `validate` only sees published releases with its read token;
+  `publish` runs the authoritative draft-aware preflight before installing
+  Blood or building. See README "Releases & Pre-releases".
+- Before authorized publication, maintainers should configure the `release`
+  GitHub environment with **Required reviewers** and a tag protection ruleset
+  for `v*`, so publishing has an explicit external authorization gate.
+
 ## Engineering Rules
 
 - **Blood core only:** CLI, domain, application, adapters, and tests are written in Blood. Do not introduce a second core in Rust or Python.

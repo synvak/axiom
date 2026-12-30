@@ -6,103 +6,102 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  package-linux-x86_64:
-    name: Build & Publish Linux x86_64 Artifact
+  validate:
+    name: Validate Release Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout tag with history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag format, version metadata, main ancestry and release immutability
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/validate-release-tag.sh
+
+  quality:
+    name: Quality Gate (reusable CI)
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Package & Publish GitHub Release
+    needs: [validate, quality]
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      BLOOD_NO_VERDICT_CACHE: "1"
+    permissions:
+      contents: write
     steps:
-      - name: Checkout tag
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout tag with history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
 
-      - name: Install Clang
-        run: |
-          set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y clang
+      - name: Preflight tag provenance and immutability including drafts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-release.sh --preflight
 
-      - name: Install pinned Blood 0.0.26 (SHA-256 verified)
-        run: |
-          set -euo pipefail
-          ver="0.0.26"
-          archive="blood-${ver}-linux-x86_64.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
-          tmp="$(mktemp -d)"
-          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
-          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
-          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
-          mkdir -p "${HOME}/.local/blood"
-          tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
-          echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
-          rm -rf "${tmp}"
+      - name: Setup pinned Blood toolchain
+        uses: ./.github/actions/setup-blood
 
-      - name: Verify full quality gate before packaging
-        run: |
-          set -euo pipefail
-          python3 -m json.tool docs/progress/current.json >/dev/null
-          for f in tests/fixtures/*.json; do
-            python3 -m json.tool "$f" >/dev/null
-          done
-          blood check
-          blood lint
-          mkdir -p target/subjects
-          for s in inv_dedup inv_apply_all bad_trailing bad_hang noisy; do
-            (cd "subjects/${s}" && blood build -o "${GITHUB_WORKSPACE}/target/subjects/${s}")
-          done
-          blood build axiom.dogfood.current.main -o target/subjects/dogfood_canon_current
-          blood build axiom.dogfood.reference.main -o target/subjects/dogfood_canon_reference
-          # E2E tests invoke target/axiom from a clean checkout; build it before testing.
-          blood build -o target/axiom
-          blood test
-
-      - name: Build release binary & archive with SHA256SUMS
+      - name: Build release binary, package and verify installed archive
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          mkdir -p dist/stage
-          blood build --release -o dist/stage/axiom
-          cp README.md CHANGELOG.md SECURITY.md dist/stage/
-          empty_dir="$(mktemp -d)"
+          core="${tag#v}"
+          core="${core%%-*}"
+          bash .github/scripts/check-version-metadata.sh >/dev/null
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+          rm -rf dist
+          stage="dist/stage"
+          mkdir -p "${stage}"
+          blood build --release -o "${stage}/axiom"
+          cp README.md CHANGELOG.md SECURITY.md "${stage}/"
+          empty_dir="${work_dir}/empty"
+          mkdir -p "${empty_dir}"
           version_out="$(cd "${empty_dir}" && "${GITHUB_WORKSPACE}/dist/stage/axiom" --version)"
-          rm -rf "${empty_dir}"
           echo "${version_out}"
-          tag_version="${tag#v}"
           case "${version_out}" in
-            "axiom ${tag_version} "*) ;;
+            "axiom ${core} "*) ;;
             *)
-              echo "error: binary version '${version_out}' does not match tag '${tag}'" >&2
+              echo "error: binary version '${version_out}' does not match tag core '${core}' (${tag})" >&2
               exit 1
               ;;
           esac
           archive="axiom-${tag}-linux-x86_64.tar.gz"
-          tar -C dist/stage -czf "dist/${archive}" axiom README.md CHANGELOG.md SECURITY.md
+          tar -C "${stage}" -czf "dist/${archive}" axiom README.md CHANGELOG.md SECURITY.md
           (cd dist && sha256sum "${archive}" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+          check_dir="${work_dir}/check"
+          mkdir -p "${check_dir}/install" "${check_dir}/run"
+          tar -xzf "dist/${archive}" -C "${check_dir}/install"
+          cp tests/fixtures/inventario.json "${check_dir}/run/inventario.json"
+          set +e
+          (cd "${check_dir}/run" && "${check_dir}/install/axiom" compare --recorded inventario.json --format json > report.json)
+          rc=$?
+          set -e
+          test "${rc}" -eq 1
+          python3 -m json.tool "${check_dir}/run/report.json" >/dev/null
+          grep -q '"format":"report/1"' "${check_dir}/run/report.json"
+          grep -q '"status":"needs_decision"' "${check_dir}/run/report.json"
+          grep -q '"planned":2' "${check_dir}/run/report.json"
           cat dist/SHA256SUMS.txt
 
-      - name: Upload assets to GitHub Release
+      - name: Publish GitHub Release (immutable, draft-then-publish by release id)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          if gh release view "${tag}" >/dev/null 2>&1; then
-            gh release upload "${tag}" "dist/axiom-${tag}-linux-x86_64.tar.gz" "dist/SHA256SUMS.txt" --clobber
-          else
-            pre_flag=""
-            case "${tag}" in
-              v0.*|*-*) pre_flag="--prerelease" ;;
-            esac
-            gh release create "${tag}" \
-              "dist/axiom-${tag}-linux-x86_64.tar.gz" \
-              "dist/SHA256SUMS.txt" \
-              ${pre_flag} \
-              --generate-notes \
-              --title "AXIOM ${tag}"
-          fi
+        run: bash .github/scripts/publish-release.sh

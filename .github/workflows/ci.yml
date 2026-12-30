@@ -6,13 +6,14 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
@@ -23,30 +24,13 @@ jobs:
       BLOOD_NO_VERDICT_CACHE: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Install Clang
-        run: |
-          set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y clang
+      - name: CI and release workflow shell regression tests
+        run: bash .github/scripts/test-release-scripts.sh
 
-      - name: Install pinned Blood 0.0.26 (SHA-256 verified)
-        run: |
-          set -euo pipefail
-          ver="0.0.26"
-          archive="blood-${ver}-linux-x86_64.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
-          tmp="$(mktemp -d)"
-          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
-          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
-          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
-          mkdir -p "${HOME}/.local/blood"
-          tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
-          echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
-          rm -rf "${tmp}"
-
-      - name: Show Blood version
-        run: blood --version
+      - name: Setup pinned Blood toolchain
+        uses: ./.github/actions/setup-blood
 
       - name: Validate tracked JSON fixtures and progress state
         run: |
@@ -55,6 +39,12 @@ jobs:
           for f in tests/fixtures/*.json; do
             python3 -m json.tool "$f" >/dev/null
           done
+
+      - name: Check version metadata consistency
+        run: |
+          set -euo pipefail
+          pkg_version="$(bash .github/scripts/check-version-metadata.sh)"
+          echo "version metadata consistent: ${pkg_version}"
 
       - name: Typecheck & ownership check
         run: blood check
@@ -133,3 +123,70 @@ jobs:
           grep -q '"attempts":360' "${smoke_dir}/ci-dogfood-canon.json"
           grep -q '"violation":0' "${smoke_dir}/ci-dogfood-canon.json"
           grep -q '"ok":60' "${smoke_dir}/ci-dogfood-canon.json"
+
+      - name: Release package dry-run and out-of-tree install smoke
+        run: |
+          set -euo pipefail
+          pkg_version="$(bash .github/scripts/check-version-metadata.sh)"
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+          stage="${work_dir}/stage"
+          mkdir -p "${stage}"
+          blood build --release -o "${stage}/axiom"
+          cp README.md CHANGELOG.md SECURITY.md "${stage}/"
+          empty_dir="${work_dir}/empty"
+          mkdir -p "${empty_dir}"
+          version_out="$(cd "${empty_dir}" && "${stage}/axiom" --version)"
+          case "${version_out}" in
+            "axiom ${pkg_version} "*) ;;
+            *)
+              echo "error: release binary version '${version_out}' does not match package version '${pkg_version}'" >&2
+              exit 1
+              ;;
+          esac
+          archive="axiom-ci-${pkg_version}-linux-x86_64.tar.gz"
+          tar -C "${stage}" -czf "${work_dir}/${archive}" axiom README.md CHANGELOG.md SECURITY.md
+          (cd "${work_dir}" && sha256sum "${archive}" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+          install_dir="${work_dir}/installed"
+          run_dir="${work_dir}/run"
+          mkdir -p "${install_dir}" "${run_dir}"
+          tar -xzf "${work_dir}/${archive}" -C "${install_dir}"
+          cp tests/fixtures/inventario.json "${run_dir}/inventario.json"
+          set +e
+          (cd "${run_dir}" && "${install_dir}/axiom" compare --recorded inventario.json --format json > report.json)
+          rc=$?
+          set -e
+          test "${rc}" -eq 1
+          python3 -m json.tool "${run_dir}/report.json" >/dev/null
+          grep -q '"format":"report/1"' "${run_dir}/report.json"
+          grep -q '"status":"needs_decision"' "${run_dir}/report.json"
+          grep -q '"planned":2' "${run_dir}/report.json"
+          echo "release package dry-run ok: ${archive}"
+
+  bench-selfcheck:
+    name: Detector Bench Self-Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Run detector bench self-checks when present
+        run: |
+          set -euo pipefail
+          if [ ! -d bench/detector ]; then
+            echo "bench/detector not present on this commit; nothing to self-check"
+            exit 0
+          fi
+          python3 -m json.tool bench/detector/config.json >/dev/null
+          if ! command -v go >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y golang-go
+          fi
+          go version
+          PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile \
+            bench/detector/lib/*.py \
+            bench/detector/lib/adapters/*.py \
+            bench/detector/tests/*.py
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=bench/detector python3 -m unittest discover -s bench/detector/tests -v
