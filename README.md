@@ -183,8 +183,11 @@ axiom compare \
 # generated strict JSON input. Stable nonzero exit codes are comparable behavior,
 # stdout/stderr are observed as UTF-8 text or raw bytes (hex chunks), and each
 # attempt's randomized workdir is normalized to <workdir>. Infrastructure failures
-# (timeout/spawn/signal/output limit) remain inconclusive. Evidence persistence
-# (--store) is not yet part of full-program-v1 (recording/1 stays strict-int-v1).
+# (timeout/spawn/signal/output limit) remain inconclusive. Catalog args/files are
+# a closed bounded schema (NUL-free args, safe relative unique/non-conflicting
+# paths, <=65536 bytes per file) and subjects run in an isolated cwd containing
+# only their declared files. Evidence persistence (--store) is not yet part of
+# full-program-v1 (recording/1 stays strict-int-v1).
 axiom compare \
   --old cat --new wc \
   --profile full-program-v1 --scope tests --domain foreign-1 \
