@@ -180,6 +180,13 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
                                                 _ => fail rec_err("catalog subject '$sid' files must be objects")
                                             }
                                         }
+                                        for ai in 0..sfiles.len() {
+                                            for bi in ai + 1..sfiles.len() {
+                                                if catalog_file_paths_conflict(sfiles[ai].path, sfiles[bi].path) {
+                                                    fail rec_err("catalog subject '$sid' has duplicate or conflicting file paths")
+                                                }
+                                            }
+                                        }
                                     }
                                     .Some(_) => fail rec_err("catalog subject '$sid' files must be an array")
                                 }

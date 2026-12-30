@@ -2036,7 +2036,7 @@ test "f03_024_e048_temp_dir_message_normalized_no_false_alarm" {
 
 test "f03_024_full_program_args_files_stdin_bytes_and_profile_rejections" {
     provide { std.os.Libc, std.sys.Host } {
-        let body = "#!/bin/sh\nread line\nvalue=$$(cat data/input.txt)\nprintf '%s|%s|%s|%s\\n' \"$$1\" \"$$2\" \"$$value\" \"$$line\"\nprintf '\\377' >&2\nexit 7\n"
+        let body = "#!/bin/sh\nset -e\nread line\nvalue=$$(cat data/input.txt)\nprintf '%s|%s|%s|%s\\n' \"$$1\" \"$$2\" \"$$value\" \"$$line\"\nprintf '\\377' >&2\nexit 7\n"
         std.sys.write_text("target/f03_024_args_a.sh", body)?
         std.sys.write_text("target/f03_024_args_b.sh", body)?
         for p in ["target/f03_024_args_a.sh", "target/f03_024_args_b.sh"] {
@@ -2048,7 +2048,7 @@ test "f03_024_full_program_args_files_stdin_bytes_and_profile_rejections" {
         std.sys.write_text("target/f03_024_enum_schema.json", "{\"type\":\"string\",\"enum\":[\"alpha\"]}")?
         std.sys.write_text(
             "target/f03_024_args_catalog.json",
-            "{\"subjects\":[{\"id\":\"a\",\"path\":\"target/f03_024_args_a.sh\",\"args\":[\"--flag\",\"value\"],\"files\":[{\"path\":\"data/input.txt\",\"content\":\"hola\"}]},{\"id\":\"b\",\"path\":\"target/f03_024_args_b.sh\",\"args\":[\"--flag\",\"value\"],\"files\":[{\"path\":\"data/input.txt\",\"content\":\"hola\"}]}]}",
+            "{\"subjects\":[{\"id\":\"a\",\"path\":\"target/f03_024_args_a.sh\",\"args\":[\"--flag\",\"A\"],\"files\":[{\"path\":\"data/input.txt\",\"content\":\"holaA\"}]},{\"id\":\"b\",\"path\":\"target/f03_024_args_b.sh\",\"args\":[\"--flag\",\"B\"],\"files\":[{\"path\":\"data/input.txt\",\"content\":\"holaB\"}]}]}",
         )?
         let out = dispatch_cli([
             "compare", "--old", "a", "--new", "b",
@@ -2056,17 +2056,25 @@ test "f03_024_full_program_args_files_stdin_bytes_and_profile_rejections" {
             "--profile", "full-program-v1",
             "--schema", "target/f03_024_enum_schema.json",
             "--catalog", "target/f03_024_args_catalog.json",
-            "--cases", "1", "--seed", "42", "--format", "json",
+            "--cases", "1", "--seed", "42", "--format", "text",
         ])
-        assert out.exit_code == EXIT_OK
-        let parsed = parse_strict_json(out.stdout)?
-        let entries = match parsed {
-            .Object(e) => e
-            _ => []
-        }
-        assert obj_field(entries, "status") == .Some(Value.Str("observed_ok"))
-        assert obj_field(entries, "policy") == .Some(Value.Str("full-program-v1"))
-        assert obj_field(entries, "attempts") == .Some(Value.Int(6))
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        // Both subjects exit 7 with identical stderr bytes; only args/files differ, so
+        // this difference proves both were passed and materialized in the attempt cwd.
+        assert out.stdout.contains("holaA")
+        assert out.stdout.contains("holaB")
+        assert out.stdout.contains("--flag|A|holaA|")
+        assert out.stdout.contains("--flag|B|holaB|")
+        assert out.stdout.contains("attempts=6")
+        let text_report = dispatch_cli([
+            "compare", "--old", "a", "--new", "b",
+            "--scope", "tests", "--domain", "f03-024",
+            "--profile", "full-program-v1",
+            "--schema", "target/f03_024_enum_schema.json",
+            "--catalog", "target/f03_024_args_catalog.json",
+            "--cases", "1", "--seed", "42", "--format", "text",
+        ])
+        assert text_report.exit_code == EXIT_NEEDS_DECISION
 
         // --store persistence is refused until a non-strict recording contract exists.
         let store_rejected = dispatch_cli([
@@ -2102,5 +2110,44 @@ test "f03_024_full_program_args_files_stdin_bytes_and_profile_rejections" {
         ])
         assert strict_args.exit_code == EXIT_REJECTED
         assert strict_args.stderr.contains("full-program-v1")
+    }
+}
+
+test "f03_024_foreign_programs_without_wrapper_cat_vs_wc_and_pwd" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text("target/f03_024_foreign_schema.json", "{\"type\":\"boolean\"}")?
+        std.sys.write_text(
+            "target/f03_024_foreign_cat.json",
+            "{\"subjects\":[{\"id\":\"cat\",\"path\":\"/bin/cat\"},{\"id\":\"wc\",\"path\":\"/usr/bin/wc\",\"args\":[\"-c\"]}]}",
+        )?
+        let out = dispatch_cli([
+            "compare", "--old", "cat", "--new", "wc",
+            "--scope", "tests", "--domain", "foreign-1",
+            "--profile", "full-program-v1",
+            "--schema", "target/f03_024_foreign_schema.json",
+            "--catalog", "target/f03_024_foreign_cat.json",
+            "--cases", "1", "--seed", "42", "--format", "text",
+        ])
+        assert out.exit_code == EXIT_NEEDS_DECISION
+        assert out.stdout.contains("attempts=6")
+        // `wc -c` must receive its fixed arg and observe exactly 6 bytes (`false\n`),
+        // not the no-arg line/word/byte summary.
+        assert out.stdout.contains("\"6\\u000a\"")
+        assert !out.stdout.contains("      1       1       6")
+
+        std.sys.write_text(
+            "target/f03_024_foreign_pwd.json",
+            "{\"subjects\":[{\"id\":\"pwd_a\",\"path\":\"/bin/pwd\"},{\"id\":\"pwd_b\",\"path\":\"/bin/pwd\"}]}",
+        )?
+        let pwd = dispatch_cli([
+            "compare", "--old", "pwd_a", "--new", "pwd_b",
+            "--scope", "tests", "--domain", "foreign-1",
+            "--profile", "full-program-v1",
+            "--schema", "target/f03_024_foreign_schema.json",
+            "--catalog", "target/f03_024_foreign_pwd.json",
+            "--cases", "1", "--seed", "42", "--format", "json",
+        ])
+        assert pwd.exit_code == EXIT_OK
+        assert pwd.stdout.contains("\"status\":\"observed_ok\"")
     }
 }

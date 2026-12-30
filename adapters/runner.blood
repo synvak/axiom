@@ -17,7 +17,7 @@ pub const MAX_CAMPAIGN_DEADLINE_MS: u64 = 120000
 pub const MAX_SUBJECT_ARGS: u64 = 64
 pub const MAX_ARG_BYTES: u64 = 4096
 pub const MAX_SUBJECT_FILES: u64 = 32
-pub const MAX_FILE_BYTES: u64 = 1048576
+pub const MAX_FILE_BYTES: u64 = 65536 // effective strict-int-v1 JSON string cap
 pub const MAX_FILES_TOTAL_BYTES: u64 = 1048576
 pub const WORKDIR_PLACEHOLDER: str = "<workdir>"
 
@@ -75,6 +75,16 @@ pub fn catalog_arg_valid(arg: str) -> bool {
         }
     }
     true
+}
+
+pub fn catalog_file_paths_conflict(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    if a.starts_with("${b}/") || b.starts_with("${a}/") {
+        return true
+    }
+    false
 }
 
 @derive(Eq)
@@ -291,6 +301,8 @@ priv fn pin_catalog_identities(cat: TrustedCatalog) -> TrustedCatalog needs { st
             id: s.id.clone()
             binary_path: s.binary_path.clone()
             expected_digest: move dig
+            args: s.args.clone()
+            files: s.files.clone()
         })
     }
     TrustedCatalog { subjects: move pinned }
@@ -331,6 +343,8 @@ priv fn pin_catalog_identities_selected(
             id: s.id.clone()
             binary_path: s.binary_path.clone()
             expected_digest: move dig
+            args: s.args.clone()
+            files: s.files.clone()
         })
     }
     TrustedCatalog { subjects: move pinned }
@@ -513,9 +527,11 @@ priv fn stream_observed_value(raw: [u8]) -> Option<Value> {
     }
 }
 
-priv fn program_attempt_value(exit_code: i64, out_raw: [u8], err_raw: [u8], work_dir: str) -> Attempt {
-    let out_norm = normalize_attempt_bytes(out_raw, work_dir)
-    let err_norm = normalize_attempt_bytes(err_raw, work_dir)
+priv fn program_attempt_value(exit_code: i64, out_raw: [u8], err_raw: [u8], work_dir: str, cwd_dir: str) -> Attempt {
+    let out_cwd = normalize_attempt_bytes(out_raw, cwd_dir)
+    let out_norm = normalize_attempt_bytes(out_cwd, work_dir)
+    let err_cwd = normalize_attempt_bytes(err_raw, cwd_dir)
+    let err_norm = normalize_attempt_bytes(err_cwd, work_dir)
     let .Some(stdout_val) = stream_observed_value(out_norm) else {
         return Attempt.Err(.OutputLimit)
     }
@@ -685,8 +701,31 @@ priv fn observe_subject_profile_until(
         let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
         return Attempt.Err(.Cancelled)
     }
+    let bin_dir = "${work_dir}/bin"
+    let cwd_dir = "${work_dir}/cwd"
+    let made_bin = try {
+        std.sys.Fs.create_dir_mode(bin_dir, 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let made_cwd = if made_bin {
+        try {
+            std.sys.Fs.create_dir_mode(cwd_dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else {
+        false
+    }
+    if !made_bin || !made_cwd {
+        std.sys.Fs.close_quiet(move bin_fd)
+        let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Attempt.Err(.SpawnError)
+    }
     if is_full {
-        let files_ok = materialize_subject_files(work_dir, subj.files)
+        let files_ok = materialize_subject_files(cwd_dir, subj.files)
         if !files_ok {
             std.sys.Fs.close_quiet(move bin_fd)
             let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -694,7 +733,7 @@ priv fn observe_subject_profile_until(
         }
     }
     let is_elf = fd_has_elf_magic(bin_fd, pre_stat.len)
-    let script_copy = "${work_dir}/subject_script"
+    let script_copy = "${bin_dir}/subject_script"
     let program_path = if is_elf {
         let raw_bin = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(bin_fd))
         // Execute the verified open inode through an inherited-fd path while keeping
@@ -711,7 +750,7 @@ priv fn observe_subject_profile_until(
             let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
             return Attempt.Err(.SpawnError)
         }
-        let elf_link = "${work_dir}/${elf_name}"
+        let elf_link = "${bin_dir}/${elf_name}"
         let linked = try {
             std.sys.Fs.symlink("/proc/self/fd/$raw_bin", elf_link)?
             true
@@ -744,7 +783,7 @@ priv fn observe_subject_profile_until(
         }
     }
     cmd.env = .Some([])
-    cmd.cwd = work_dir.clone()
+    cmd.cwd = cwd_dir.clone()
     let attempt_ns = budget.attempt_timeout_ms * 1000000
     let remaining_budget_ns = if deadline_ns == u64.MAX { attempt_ns } else { deadline_ns - now_ns }
     let effective_timeout_ns = if remaining_budget_ns < attempt_ns { remaining_budget_ns } else { attempt_ns }
@@ -981,7 +1020,7 @@ priv fn observe_subject_profile_until(
     }
 
     if is_full {
-        return program_attempt_value(final_exit, out_buf.view_of(), err_buf.view_of(), work_dir)
+        return program_attempt_value(final_exit, out_buf.view_of(), err_buf.view_of(), work_dir, cwd_dir)
     }
 
     let stdout_str = match try out_buf.to_str() {
