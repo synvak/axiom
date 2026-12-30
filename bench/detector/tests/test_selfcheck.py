@@ -319,7 +319,7 @@ class E044ComparisonKeyTest(unittest.TestCase):
             "seconds": 1.0,
         }
         with tempfile.TemporaryDirectory() as td:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, r"duplicate result row"):
                 build_report(
                     manifest,
                     {"format": "axiom-detector-bench-results/1", "methods": ["axiom_current"], "results": [row, dict(row)]},
