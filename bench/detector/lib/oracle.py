@@ -5,12 +5,12 @@ import hashlib
 import tempfile
 from typing import Any
 
-from .common import offline_env, run_capture
+from .common import run_capture, subject_env
 
 
 def outcome(binary: str, args: list[str], stdin: str, timeout: float = 2.0) -> tuple[int, bytes, bytes]:
     with tempfile.TemporaryDirectory(prefix="axiom-oracle-") as workdir:
-        rc, out, err, _ = run_capture([binary, *args], stdin=stdin, timeout=timeout, env=offline_env(), cwd=workdir)
+        rc, out, err, _ = run_capture([binary, *args], stdin=stdin, timeout=timeout, env=subject_env(), cwd=workdir)
     return rc, out, err
 
 

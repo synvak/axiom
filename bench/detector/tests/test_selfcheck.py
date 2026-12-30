@@ -29,7 +29,7 @@ from lib.mutations import (
     load_candidates,
     record_candidate_outcome,
 )
-from lib.oracle import find_witness, stable_probes
+from lib.oracle import find_witness, outcome, stable_probes
 from lib.setup_env import DETECTOR_DIR
 
 
@@ -479,6 +479,27 @@ class OracleAndCaptureTest(unittest.TestCase):
             self.assertNotEqual(witness["original"]["stdout_sha256"], witness["changed"]["stdout_sha256"])
             self.assertEqual(len(stable_probes(probes, str(original), 3, 2.0)), 1)
             self.assertEqual(len(stable_probes(probes, str(unstable), 3, 2.0)), 0)
+
+    def test_oracle_outcome_uses_minimal_subject_environment(self) -> None:
+        key = "AXIOM_ORACLE_ENV_LEAK"
+        previous = os.environ.get(key)
+        os.environ[key] = "leaked"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                probe = Path(td) / "envprobe.sh"
+                probe.write_text(
+                    f"#!/bin/sh\nprintf '%s' \"${{{key}-unset}}\"\n",
+                    encoding="utf-8",
+                )
+                probe.chmod(0o755)
+                rc, out, _err = outcome(str(probe), [], "")
+        finally:
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, b"unset")
 
     def test_sealed_dir_must_be_outside_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as td:
