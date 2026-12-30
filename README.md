@@ -271,7 +271,7 @@ flowchart TD
 |---|---|---|---|
 | **F01** | `0.0.1` – `0.1.0` | Viability, strict JSON, canonical diff, supervised runner, shrinking & live CLI | Verified (`v0.1.0`) |
 | **F02** | `0.1.1` – `0.2.0` | Intent Memory: private evidence store, data replay, proposals, human authority & `verify` | Verified (`0.2.0`) |
-| **F03** | `0.2.1` – `0.3.0` | Real detector: finds behavior changes without being told where to look, proven blind | In progress (`0.2.4`) |
+| **F03** | `0.2.1` – `0.3.0` | Real detector: finds behavior changes without being told where to look, proven blind | In progress (`0.2.5`) |
 | **F04** | `0.3.1` – `0.4.0` | Real human approval and bounded agent interface (local MCP server reusing the same engine) | Planned |
 | **F05** | `0.4.1` – `0.5.0` | CI and provenance: actionable reports without running incoming changes in a privileged context | Planned |
 | **F06–F08** | `0.5.1` – `0.8.0` | Remaining exploration/counterexamples, multi-agent revisions, crash-safe memory | Planned |
