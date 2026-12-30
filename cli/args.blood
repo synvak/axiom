@@ -1,6 +1,6 @@
 namespace axiom
 
-pub const AXIOM_VERSION: str = "0.2.7"
+pub const AXIOM_VERSION: str = "0.2.8"
 
 pub struct CliOutcome {
     pub exit_code: u8
@@ -9,7 +9,7 @@ pub struct CliOutcome {
 }
 
 pub fn help_text() -> str {
-    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two registered subjects or a recorded evidence file\n  inspect   Read stored evidence metadata, coverage and limitations without re-execution\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  explain   Explain a case's partitions, signature, diff path and counterexample availability\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
+    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two registered subjects or a recorded evidence file\n  inspect   Read stored evidence metadata, coverage and limitations without re-execution\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  explain   Explain a case's partitions, signature, diff path and counterexample availability\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n\nLive compare corpus/change options (read-only, inert):\n  --corpus <path>             Inert tests/docs corpus (requires --corpus-rounds >= 0)\n  --corpus-rounds 0..8        Alteration rounds (default 2)\n  --corpus-cases 1..100000    Corpus-derived case budget (default 64)\n  --change-diff <path>        Unified diff whose +/- words guide alteration first\n  --change-help-old <path>    Old version help text (pair with --change-help-new)\n  --change-help-new <path>    New version help text (pair with --change-help-old)\n"
 }
 
 pub fn version_text() -> str {
@@ -239,6 +239,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let corpus_path_opt: Option<str> = .None
     let corpus_rounds_opt: Option<u64> = .None
     let corpus_cases_opt: Option<u64> = .None
+    let change_diff_opt: Option<str> = .None
+    let change_help_old_opt: Option<str> = .None
+    let change_help_new_opt: Option<str> = .None
     let fixture_demo = false
 
     let i: u64 = 1
@@ -374,6 +377,21 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             }
             corpus_cases_opt = .Some(cc)
             i += 2
+        } else if flag == "--change-diff" {
+            if change_diff_opt.is_some() { return rejected("duplicate option '--change-diff'") }
+            if i + 1 >= args.len() { return rejected("option '--change-diff' requires a path") }
+            change_diff_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--change-help-old" {
+            if change_help_old_opt.is_some() { return rejected("duplicate option '--change-help-old'") }
+            if i + 1 >= args.len() { return rejected("option '--change-help-old' requires a path") }
+            change_help_old_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--change-help-new" {
+            if change_help_new_opt.is_some() { return rejected("duplicate option '--change-help-new'") }
+            if i + 1 >= args.len() { return rejected("option '--change-help-new' requires a path") }
+            change_help_new_opt = .Some(args[i + 1].clone())
+            i += 2
         } else if flag == "--format" {
             if format_opt.is_some() { return rejected("duplicate option '--format'") }
             if i + 1 >= args.len() { return rejected("option '--format' requires 'text' or 'json'") }
@@ -433,7 +451,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     if recorded_path is .Some(path) {
-        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || scope_opt.is_some() || domain_opt.is_some() || generator_opt.is_some() || profile_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() || corpus_path_opt.is_some() || corpus_rounds_opt.is_some() || corpus_cases_opt.is_some() {
+        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || scope_opt.is_some() || domain_opt.is_some() || generator_opt.is_some() || profile_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() || corpus_path_opt.is_some() || corpus_rounds_opt.is_some() || corpus_cases_opt.is_some() || change_diff_opt.is_some() || change_help_old_opt.is_some() || change_help_new_opt.is_some() {
             return rejected("generation or live-subject flags cannot be combined with '--recorded'")
         }
         let loaded = try { load_recorded_evidence_file(path)? } catch {
@@ -611,8 +629,24 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         return CliOutcome { exit_code: res.exit_code, stdout: move out_str, stderr: "" }
     }
 
+    // Ficha 028: change inputs need the corpus and at least one effective alteration
+    // round; help old/new travel as a pair. Validate before reading subjects or files.
+    let change_flags_used = change_diff_opt.is_some() || change_help_old_opt.is_some() || change_help_new_opt.is_some()
+    if change_flags_used && corpus_path_opt.is_none() {
+        return rejected("'--change-diff', '--change-help-old' and '--change-help-new' require '--corpus <path>'")
+    }
+    if change_help_old_opt.is_some() != change_help_new_opt.is_some() {
+        return rejected("'--change-help-old' and '--change-help-new' must be provided together")
+    }
+    if change_flags_used {
+        let effective_rounds = corpus_rounds_opt ?? DEFAULT_CORPUS_ROUNDS
+        if effective_rounds < 1u64 {
+            return rejected("change inputs require effective '--corpus-rounds' >= 1")
+        }
+    }
+
     let .Some(old_id) = old_subj else {
-        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> [--profile strict-int-v1|full-program-v1] --schema <path> --catalog <path> [--corpus <path> [--corpus-rounds 0..8] [--corpus-cases 1..100000]]'")
+        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> [--profile strict-int-v1|full-program-v1] --schema <path> --catalog <path> [--corpus <path> [--corpus-rounds 0..8] [--corpus-cases 1..100000] [--change-diff <path>] [--change-help-old <path> --change-help-new <path>]]'")
     }
     let .Some(new_id) = new_subj else {
         return rejected("live compare requires '--new <id>'")
@@ -648,10 +682,50 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             let extraction = try { extract_corpus(cpath, spec)? } catch {
                 CorpusError { message } => return rejected("corpus error: $message")
             }
+            // Ficha 028: explicit change files are read as inert bounded strict UTF-8;
+            // diagnostics never echo content or private paths.
+            let diff_text: Option<str> = match change_diff_opt {
+                .None => .None
+                .Some(path) => {
+                    if path.is_empty() {
+                        return rejected("'--change-diff' requires a non-empty path")
+                    }
+                    let content = try { read_text_bounded_strict(path, MAX_CHANGE_FILE_BYTES)? } catch {
+                        StoreError { message, .. } => return rejected("cannot read --change-diff file: $message")
+                    }
+                    .Some(content)
+                }
+            }
+            let help_old_text: Option<str> = match change_help_old_opt {
+                .None => .None
+                .Some(path) => {
+                    if path.is_empty() {
+                        return rejected("'--change-help-old' requires a non-empty path")
+                    }
+                    let content = try { read_text_bounded_strict(path, MAX_CHANGE_FILE_BYTES)? } catch {
+                        StoreError { message, .. } => return rejected("cannot read --change-help-old file: $message")
+                    }
+                    .Some(content)
+                }
+            }
+            let help_new_text: Option<str> = match change_help_new_opt {
+                .None => .None
+                .Some(path) => {
+                    if path.is_empty() {
+                        return rejected("'--change-help-new' requires a non-empty path")
+                    }
+                    let content = try { read_text_bounded_strict(path, MAX_CHANGE_FILE_BYTES)? } catch {
+                        StoreError { message, .. } => return rejected("cannot read --change-help-new file: $message")
+                    }
+                    .Some(content)
+                }
+            }
+            let change_config = build_change_config(diff_text, help_old_text, help_new_text)
             .Some(CorpusConfig {
                 extraction: extraction
                 max_cases: corpus_cases_opt ?? DEFAULT_CORPUS_CASES
                 rounds: corpus_rounds_opt ?? DEFAULT_CORPUS_ROUNDS
+                change: change_config
             })
         }
     }
@@ -804,6 +878,10 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             .Some(boundary_coverage_for(spec, 0u64))
         } else {
             .None
+        }
+        change: match corpus_config {
+            .Some(cc) => .Some(change_evidence_from_config(cc.change, 0u64))
+            .None => .None
         }
     }
     let preflight_corpus_evidence: Option<CorpusEvidence> = match corpus_config {

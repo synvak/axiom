@@ -122,6 +122,8 @@ pub struct CampaignEvidence {
     pub corpus_cases: Option<u64> = .None
     // Ficha 027 / ADR-008: ax-gen-3 boundary corpus accounting (planned/tested/omitted).
     pub boundaries: Option<BoundaryCoverage> = .None
+    // Ficha 028 / ADR-023: change-words summary (hashes/counters only, never tokens).
+    pub change: Option<ChangeEvidence> = .None
 }
 
 // Ficha 025: the stable confirmation profile (ADR-013) is the only source of verdicts.

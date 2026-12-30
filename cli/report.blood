@@ -142,6 +142,13 @@ priv fn render_coverage_lines(cov: CampaignEvidence) -> str {
         }
         .None => {}
     }
+    match cov.change {
+        .Some(ch) => {
+            let diff_text = if ch.diff_available { "available" } else { "unavailable" }
+            out.push_str("change: diff=$diff_text · words=${ch.words} · new_only=${ch.new_only} · common=${ch.common} · old_only=${ch.old_only} · cases=${ch.cases} · truncated=${coverage_bool_tag(ch.truncated)}\n")
+        }
+        .None => {}
+    }
     out.to_str() ?? ""
 }
 

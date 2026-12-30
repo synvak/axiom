@@ -322,6 +322,27 @@ priv fn fingerprint_to_value(f: SubjectFingerprint) -> Value {
     ])
 }
 
+priv fn change_evidence_to_value(ch: ChangeEvidence) -> Value {
+    let entries: Vec<ObjectEntry> = [
+        ObjectEntry { key: "diff_available", value: Value.Bool(ch.diff_available) }
+    ]
+    match ch.diff_sha256 {
+        .Some(h) => entries.push(ObjectEntry { key: "diff_sha256", value: Value.Str(h.clone()) })
+        .None => {}
+    }
+    match ch.help_sha256 {
+        .Some(h) => entries.push(ObjectEntry { key: "help_sha256", value: Value.Str(h.clone()) })
+        .None => {}
+    }
+    entries.push(ObjectEntry { key: "words", value: Value.Int(ch.words.to_i64()) })
+    entries.push(ObjectEntry { key: "new_only", value: Value.Int(ch.new_only.to_i64()) })
+    entries.push(ObjectEntry { key: "common", value: Value.Int(ch.common.to_i64()) })
+    entries.push(ObjectEntry { key: "old_only", value: Value.Int(ch.old_only.to_i64()) })
+    entries.push(ObjectEntry { key: "cases", value: Value.Int(ch.cases.to_i64()) })
+    entries.push(ObjectEntry { key: "truncated", value: Value.Bool(ch.truncated) })
+    Value.Object(move entries)
+}
+
 priv fn campaign_to_value(c: CampaignEvidence) -> Value {
     let entries: Vec<ObjectEntry> = []
     match c.generator {
@@ -379,6 +400,10 @@ priv fn campaign_to_value(c: CampaignEvidence) -> Value {
                 ])
             })
         }
+        .None => {}
+    }
+    match c.change {
+        .Some(ch) => entries.push(ObjectEntry { key: "change", value: change_evidence_to_value(ch) })
         .None => {}
     }
     Value.Object(move entries)
@@ -536,6 +561,103 @@ priv fn parse_boundaries_value(v: Value) -> Option<BoundaryCoverage> {
     })
 }
 
+priv fn parse_change_evidence_value(v: Value) -> Option<ChangeEvidence> {
+    let .Object(entries) = v else {
+        return .None
+    }
+    for e in entries {
+        if e.key != "diff_available"
+            && e.key != "diff_sha256"
+            && e.key != "help_sha256"
+            && e.key != "words"
+            && e.key != "new_only"
+            && e.key != "common"
+            && e.key != "old_only"
+            && e.key != "cases"
+            && e.key != "truncated"
+        {
+            return .None
+        }
+    }
+    if entries.len() < 7u64 || entries.len() > 9u64 {
+        return .None
+    }
+    let diff_available = match obj_field(entries, "diff_available") {
+        .Some(.Bool(b)) => b
+        _ => return .None
+    }
+    let diff_sha256: Option<str> = match obj_field(entries, "diff_sha256") {
+        .None => .None
+        .Some(.Str(h)) => {
+            if !is_sha256_prefixed(h) {
+                return .None
+            }
+            .Some(h)
+        }
+        _ => return .None
+    }
+    if diff_available != diff_sha256.is_some() {
+        return .None
+    }
+    let help_sha256: Option<str> = match obj_field(entries, "help_sha256") {
+        .None => .None
+        .Some(.Str(h)) => {
+            if !is_sha256_prefixed(h) {
+                return .None
+            }
+            .Some(h)
+        }
+        _ => return .None
+    }
+    let .Some(words) = campaign_int_field(entries, "words") else {
+        return .None
+    }
+    let .Some(new_only) = campaign_int_field(entries, "new_only") else {
+        return .None
+    }
+    let .Some(common) = campaign_int_field(entries, "common") else {
+        return .None
+    }
+    let .Some(old_only) = campaign_int_field(entries, "old_only") else {
+        return .None
+    }
+    let .Some(cases) = campaign_int_field(entries, "cases") else {
+        return .None
+    }
+    if words > MAX_CHANGE_WORDS
+        || new_only > MAX_CHANGE_WORDS
+        || common > MAX_CHANGE_WORDS
+        || old_only > MAX_CHANGE_WORDS
+        || cases > MAX_CORPUS_CASES
+    {
+        return .None
+    }
+    if new_only > words || common > words || old_only > words {
+        return .None
+    }
+    if new_only + common + old_only != words {
+        return .None
+    }
+    let truncated = match obj_field(entries, "truncated") {
+        .Some(.Bool(b)) => b
+        _ => return .None
+    }
+    if truncated && words != MAX_CHANGE_WORDS {
+        return .None
+    }
+    .Some(ChangeEvidence {
+        diff_available: diff_available
+        diff_sha256: diff_sha256
+        help_sha256: help_sha256
+        words: words
+        new_only: new_only
+        common: common
+        old_only: old_only
+        cases: cases
+        truncated: truncated
+    })
+}
+
 priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
     let .Object(entries) = v else {
         return .None
@@ -558,6 +680,7 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
             && e.key != "corpus_sha256"
             && e.key != "corpus_cases"
             && e.key != "boundaries"
+            && e.key != "change"
         {
             return .None
         }
@@ -753,6 +876,18 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
             .Some(move parsed_b)
         }
     }
+    let change: Option<ChangeEvidence> = match obj_field(entries, "change") {
+        .None => .None
+        .Some(chv) => {
+            let .Some(parsed_ch) = parse_change_evidence_value(chv) else {
+                return .None
+            }
+            .Some(move parsed_ch)
+        }
+    }
+    if change.is_some() && corpus_cases.is_none() {
+        return .None
+    }
     let is_gen3 = match generator.clone() {
         .Some(g) => g == GENERATOR_AX_GEN_3
         .None => false
@@ -900,6 +1035,7 @@ priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
         corpus_sha256: corpus_sha256
         corpus_cases: corpus_cases
         boundaries: move boundaries
+        change: move change
     })
 }
 
@@ -912,6 +1048,9 @@ pub fn campaign_matches_recording(
     is_verification: bool,
 ) -> bool {
     if is_verification != c.generator.is_none() {
+        return false
+    }
+    if c.change is .Some(_) && c.corpus_cases is .None {
         return false
     }
     if c.binaries.len() != rec.subjects.len() {
@@ -1378,11 +1517,24 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
                                 .Some(h) => if h != ce.sha256 { return .None }
                                 .None => return .None
                             }
+                            match c.change.clone() {
+                                .Some(ch) => {
+                                    if ch.cases > ce.mutated || ce.mutated > ce.cases || ch.cases > ce.cases {
+                                        return .None
+                                    }
+                                }
+                                .None => {}
+                            }
                         }
                         .None => return .None
                     }
                 }
-                .None => {}
+                .None => {
+                    match campaign {
+                        .Some(c) => if c.change is .Some(_) { return .None }
+                        .None => {}
+                    }
+                }
             }
             .Some(RecordingMeta {
                 store_env: env

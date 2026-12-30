@@ -16,6 +16,7 @@ pub const MAX_CORPUS_EXTRACTION_ATTEMPTS: u64 = 4096
 pub const MAX_CORPUS_REFERENCES: u64 = 16
 pub const MAX_CORPUS_REFERENCE_BYTES: u64 = 512
 pub const MAX_MUTATIONS_PER_PARENT: u64 = 8
+pub const MAX_CHANGE_MUTATIONS_PER_PARENT_WORD: u64 = 2
 
 @derive(Eq)
 pub struct CorpusSeed {
@@ -40,6 +41,7 @@ pub struct CorpusConfig {
     pub extraction: CorpusExtraction
     pub max_cases: u64
     pub rounds: u64
+    pub change: ChangeConfig
 }
 
 // Ficha 026: deterministic upper bound of corpus-derived cases that a config can add
@@ -1205,6 +1207,250 @@ pub fn mutation_candidates(
             break
         }
         k += 1u64
+    }
+    out
+}
+
+// Ficha 028 / E056: deterministic change-word alteration. Replaces leaf values one at
+// a time inside the parent shape (Object/Array/Alternative/optional shape preserved),
+// validating every candidate against the domain and deduplicating canonical JSON.
+priv fn cw_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn cw_ident_cont(b: u8) -> bool {
+    cw_ident_start(b) || (b >= 48u8 && b <= 57u8) || b == 45u8
+}
+
+priv fn cw_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn first_change_ident_span(s: str) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i < s.len() {
+        if cw_ident_start(s.byte(i)) {
+            let j = i + 1u64
+            while j < s.len() && cw_ident_cont(s.byte(j)) {
+                j += 1u64
+            }
+            return .Some((i, j))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn first_change_number_span(s: str) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if cw_ident_start(b) {
+            let j = i + 1u64
+            while j < s.len() && cw_ident_cont(s.byte(j)) {
+                j += 1u64
+            }
+            i = j
+        } else if cw_digit(b)
+            || (b == 45u8 && i + 1u64 < s.len() && cw_digit(s.byte(i + 1u64)))
+        {
+            let j = i
+            if s.byte(j) == 45u8 {
+                j += 1u64
+            }
+            while j < s.len() && cw_digit(s.byte(j)) {
+                j += 1u64
+            }
+            if j + 1u64 < s.len() && s.byte(j) == 46u8 && cw_digit(s.byte(j + 1u64)) {
+                j += 1u64
+                while j < s.len() && cw_digit(s.byte(j)) {
+                    j += 1u64
+                }
+            }
+            let boundary_ok = if j >= s.len() {
+                true
+            } else {
+                let nb = s.byte(j)
+                !(cw_digit(nb) || cw_ident_cont(nb))
+            }
+            if boundary_ok {
+                return .Some((i, j))
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn collect_change_word_values(
+    spec: DomainSpec,
+    v: Value,
+    word: str,
+    depth: u64,
+    cap: u64,
+    mut out: Vec<Value>,
+) {
+    if out.len() >= cap {
+        return ()
+    }
+    match spec {
+        .StrFree { .. } => {
+            match v {
+                .Str(actual_raw) => {
+                    let actual = actual_raw.clone()
+                    if out.len() < cap {
+                        out.push(Value.Str(word.clone()))
+                    }
+                    if actual.len() + word.len() <= MAX_STRING_BYTES {
+                        if out.len() < cap {
+                            out.push(Value.Str("${actual}${word}"))
+                        }
+                        if out.len() < cap {
+                            out.push(Value.Str("${word}${actual}"))
+                        }
+                    }
+                    match first_change_ident_span(actual) {
+                        .Some(span) => {
+                            if out.len() < cap {
+                                let cand = "${actual[0..span.0]}${word}${actual[span.1..actual.len()]}"
+                                if cand.len() <= MAX_STRING_BYTES {
+                                    out.push(Value.Str(move cand))
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    match first_change_number_span(actual) {
+                        .Some(span) => {
+                            if out.len() < cap {
+                                let cand = "${actual[0..span.0]}${word}${actual[span.1..actual.len()]}"
+                                if cand.len() <= MAX_STRING_BYTES {
+                                    out.push(Value.Str(move cand))
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        .StrEnum { values } => {
+            let matched = false
+            for val in values {
+                if val == word {
+                    matched = true
+                }
+            }
+            if matched && out.len() < cap {
+                out.push(Value.Str(word.clone()))
+            }
+        }
+        .Int { min, max } => {
+            match parse_change_int(word) {
+                .Some(n) => {
+                    if n >= min && n <= max && out.len() < cap {
+                        out.push(Value.Int(n))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Bool => {}
+        .Null => {}
+        .Array { item, .. } => {
+            match v {
+                .Array(elems) => {
+                    if depth < MAX_JSON_DEPTH {
+                        for i in 0..elems.len() {
+                            if out.len() >= cap {
+                                break
+                            }
+                            let sub: Vec<Value> = []
+                            collect_change_word_values(
+                                item.view(), elems[i].clone(), word, depth + 1u64, cap, mut sub,
+                            )
+                            for s in sub {
+                                if out.len() >= cap {
+                                    break
+                                }
+                                out.push(replace_array_value(elems, i, s))
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Object { props } => {
+            match v {
+                .Object(entries) => {
+                    if depth < MAX_JSON_DEPTH {
+                        for p in props {
+                            if out.len() >= cap {
+                                break
+                            }
+                            match obj_field(entries, p.name) {
+                                .Some(ev) => {
+                                    let sub: Vec<Value> = []
+                                    collect_change_word_values(
+                                        p.spec, ev, word, depth + 1u64, cap, mut sub,
+                                    )
+                                    for s in sub {
+                                        if out.len() >= cap {
+                                            break
+                                        }
+                                        out.push(replace_object_value(entries, p.name, s))
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Alternative { branches } => {
+            for b in branches {
+                if out.len() >= cap {
+                    break
+                }
+                if validate_against_domain(b, v) {
+                    collect_change_word_values(b, v, word, depth, cap, mut out)
+                }
+            }
+        }
+    }
+}
+
+pub fn change_word_candidates(
+    spec: DomainSpec,
+    parent: Value,
+    word: str,
+    max_out: u64,
+) -> Vec<Value> {
+    if max_out == 0u64 || word.len() == 0u64 || word.len() > MAX_CHANGE_TOKEN_BYTES {
+        return []
+    }
+    let parent_canon = canonical_json(parent)
+    let raw: Vec<Value> = []
+    collect_change_word_values(spec, parent, word, 0u64, MAX_MUTATION_RAW, mut raw)
+    let out: Vec<Value> = []
+    let seen: Set<str> = Set.new()
+    let limit = if max_out < MAX_MUTATION_RAW { max_out } else { MAX_MUTATION_RAW }
+    for rv in raw {
+        if out.len() >= limit {
+            break
+        }
+        let canon = canonical_json(rv)
+        if canon != parent_canon && canon.len() <= MAX_JSON_BYTES && validate_against_domain(spec, rv) {
+            if seen.insert(canon) {
+                out.push(rv.clone())
+            }
+        }
     }
     out
 }

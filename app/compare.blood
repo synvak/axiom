@@ -504,6 +504,46 @@ priv fn append_round_mutations(
     added
 }
 
+// Ficha 028 / E056: change-word mutation for one parent; the provenance reference keeps
+// only rank/word index/parent id, never the raw token.
+priv fn append_change_word_mutations(
+    spec: DomainSpec,
+    word_text: str,
+    word_rank: u64,
+    word_idx: u64,
+    parent_idx: u64,
+    parent: PlannedCase,
+    max_out: u64,
+    mut plan: Vec<PlannedCase>,
+    mut seen_inputs: Set<str>,
+) -> u64 {
+    if max_out == 0u64 {
+        return 0u64
+    }
+    let candidates = change_word_candidates(spec, parent.value, word_text, max_out)
+    let rank_tag = change_rank_tag(word_rank)
+    let parent_case_id = "case_$parent_idx"
+    let added: u64 = 0
+    for cand in candidates {
+        if added >= max_out {
+            break
+        }
+        let canon = canonical_json(cand)
+        if seen_inputs.insert(canon) {
+            let mref = "mutation:round=1:op=change:rank=${rank_tag}:word=${word_idx}:parent=${parent_case_id}"
+            let refs = mutation_references(parent.references, mref)
+            plan.push(PlannedCase {
+                value: cand.clone()
+                references: move refs
+                corpus: true
+                round: 1u64
+            })
+            added += 1u64
+        }
+    }
+    added
+}
+
 // Ficha 026: schedules the next alteration round from the inputs that exposed a new
 // response shape, distributing the remaining corpus budget fairly across parents.
 priv fn append_next_round(
@@ -770,6 +810,7 @@ priv fn run_live_campaign_with_evidence_core(
     let corpus_started = false
     let corpus_planned: u64 = 0
     let mutated_planned: u64 = 0
+    let change_planned: u64 = 0
     let case_origins: Vec<CorpusCaseOrigin> = []
     let seen_shapes: Set<str> = Set.new()
     let mix_partners: Vec<Value> = []
@@ -887,6 +928,60 @@ priv fn run_live_campaign_with_evidence_core(
                             let remaining = max_cases - corpus_planned
                             let round_budget = (remaining + cc.rounds - 1u64) / cc.rounds
                             let used_round: u64 = 0
+                            // Ficha 028 / E056: change words run first in round 1 with global
+                            // word-rank priority (new-only before common before old-only).
+                            // Parents are corpus seeds first, then approved base cases.
+                            if cc.change.words.len() > 0 {
+                                for wi in 0..cc.change.words.len() {
+                                    if used_round >= round_budget || corpus_planned >= max_cases {
+                                        break
+                                    }
+                                    for i in seed_start..seed_end {
+                                        if used_round >= round_budget || corpus_planned >= max_cases {
+                                            break
+                                        }
+                                        let parent = plan[i].clone()
+                                        let budget_left = round_budget - used_round
+                                        let cap = if budget_left < MAX_CHANGE_MUTATIONS_PER_PARENT_WORD {
+                                            budget_left
+                                        } else {
+                                            MAX_CHANGE_MUTATIONS_PER_PARENT_WORD
+                                        }
+                                        let before = plan.len()
+                                        let _ = append_change_word_mutations(
+                                            spec, cc.change.words[wi].text, cc.change.words[wi].rank,
+                                            wi, i, parent, cap, mut plan, mut seen_inputs,
+                                        )
+                                        let added = plan.len() - before
+                                        used_round += added
+                                        corpus_planned += added
+                                        mutated_planned += added
+                                        change_planned += added
+                                    }
+                                    for i in 0..seed_start {
+                                        if used_round >= round_budget || corpus_planned >= max_cases {
+                                            break
+                                        }
+                                        let parent = plan[i].clone()
+                                        let budget_left = round_budget - used_round
+                                        let cap = if budget_left < MAX_CHANGE_MUTATIONS_PER_PARENT_WORD {
+                                            budget_left
+                                        } else {
+                                            MAX_CHANGE_MUTATIONS_PER_PARENT_WORD
+                                        }
+                                        let before = plan.len()
+                                        let _ = append_change_word_mutations(
+                                            spec, cc.change.words[wi].text, cc.change.words[wi].rank,
+                                            wi, i, parent, cap, mut plan, mut seen_inputs,
+                                        )
+                                        let added = plan.len() - before
+                                        used_round += added
+                                        corpus_planned += added
+                                        mutated_planned += added
+                                        change_planned += added
+                                    }
+                                }
+                            }
                             // Corpus seeds are the priority parents; approved cases follow if
                             // budget remains after seeding the first alteration round.
                             for i in seed_start..seed_end {
@@ -1122,6 +1217,10 @@ priv fn run_live_campaign_with_evidence_core(
         .Some(_) => .Some(corpus_planned)
         .None => .None
     }
+    let campaign_change: Option<ChangeEvidence> = match corpus_cfg {
+        .Some(cc) => .Some(change_evidence_from_config(cc.change, change_planned))
+        .None => .None
+    }
     let campaign = CampaignEvidence {
         generator: .Some(generator_kind_tag(config.generator))
         seed: .Some(seed)
@@ -1146,6 +1245,7 @@ priv fn run_live_campaign_with_evidence_core(
         } else {
             .None
         }
+        change: campaign_change
     }
     let comparison = finalize_comparison(config.scope, config.domain, policy_tag, move outcomes, skipped)
     comparison.coverage = .Some(move campaign)

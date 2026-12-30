@@ -61,7 +61,7 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 - **Majority is not truth:** If 2 agents return `4` and 1 returns `7`, AXIOM reports `needs_decision` (`exit 1`) and never votes a winner.
 - **Errors are never equality:** If two subjects both crash, time out, or emit malformed JSON, AXIOM reports `inconclusive` (`exit 3`), never `observed_ok`.
 - **Zero-loss strict JSON (`strict-int-v1`):** Rejects duplicate object keys even via Unicode escapes (`{"a":1,"\u0061":2}`), floats (`1.0`, `1e0`), integers outside ±(2⁵³−1), UTF-8 BOM, lone surrogates, and unbounded nesting.
-- **Reproducible & offline:** Seeded generation (`ax-gen-3` default: deterministic ordered boundary corpus for free text limits, valid neighbours, weird characters, optional absence/presence pairs and disjoint alternatives, then SplitMix64 exploration with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion; `--generator ax-gen-1`/`ax-gen-2` reproduce legacy campaigns), self-identifying campaign evidence (generator, seed, schema and binary SHA-256 fingerprints) with honest tried/explored/boundary coverage, separate single-execution search and 3-attempt empirical confirmation (every candidate finding plus a deterministic control sample; an unreproduced finding stays inconclusive and search alone never yields green), `ax-domain-1` free text (`minLength`/`maxLength`), optional object properties and disjoint `oneOf`/`anyOf` alternatives, canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, optional inert seed corpus from tests/docs with provenance and deterministic alteration rounds (`--corpus`), and zero network/LLM/cloud dependencies.
+- **Reproducible & offline:** Seeded generation (`ax-gen-3` default: deterministic ordered boundary corpus for free text limits, valid neighbours, weird characters, optional absence/presence pairs and disjoint alternatives, then SplitMix64 exploration with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion; `--generator ax-gen-1`/`ax-gen-2` reproduce legacy campaigns), self-identifying campaign evidence (generator, seed, schema and binary SHA-256 fingerprints) with honest tried/explored/boundary coverage, separate single-execution search and 3-attempt empirical confirmation (every candidate finding plus a deterministic control sample; an unreproduced finding stays inconclusive and search alone never yields green), `ax-domain-1` free text (`minLength`/`maxLength`), optional object properties and disjoint `oneOf`/`anyOf` alternatives, canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, optional inert seed corpus from tests/docs with provenance and deterministic alteration rounds (`--corpus`), deterministic change words/numbers read inertly from unified diffs and version help (`--change-diff`, `--change-help-old`/`--change-help-new`, capped at 48 words/60-byte tokens, public metadata keeps only hashes/counters/rank+word-index refs, new-only words altered before common words, E055/E056), and zero network/LLM/cloud dependencies.
 
 ## Installation & Build
 
@@ -192,6 +192,21 @@ axiom compare \
   --cases 100 --seed 42 \
   --corpus ./tests --corpus-rounds 2 --corpus-cases 64 --format json
 
+# Guide alteration with words/numbers from the change (inert reads): the unified
+# diff and old/new help pair require --corpus and effective --corpus-rounds >= 1.
+# Max 1 MiB per file, 60-byte tokens, 48 words; new-only words are tried before
+# common words. Public metadata keeps only hashes/counters and word indexes.
+axiom compare \
+  --old old_inv --new new_inv \
+  --scope inventario --domain orders-1 \
+  --schema tests/fixtures/input.json \
+  --catalog catalog.json \
+  --cases 100 --seed 42 \
+  --corpus ./tests --corpus-rounds 2 --corpus-cases 64 \
+  --change-diff change.diff \
+  --change-help-old old-help.txt --change-help-new new-help.txt \
+  --format json
+
 # Compare real standalone programs without a JSON wrapper (full-program-v1)
 # Fixed args and initial files come from the trusted catalog; stdin receives the
 # generated strict JSON input. Stable nonzero exit codes are comparable behavior,
@@ -285,7 +300,7 @@ flowchart TD
 |---|---|---|---|
 | **F01** | `0.0.1` – `0.1.0` | Viability, strict JSON, canonical diff, supervised runner, shrinking & live CLI | Verified (`v0.1.0`) |
 | **F02** | `0.1.1` – `0.2.0` | Intent Memory: private evidence store, data replay, proposals, human authority & `verify` | Verified (`0.2.0`) |
-| **F03** | `0.2.1` – `0.3.0` | Real detector: finds behavior changes without being told where to look, proven blind | In progress (`0.2.7`) |
+| **F03** | `0.2.1` – `0.3.0` | Real detector: finds behavior changes without being told where to look, proven blind | In progress (`0.2.8`) |
 | **F04** | `0.3.1` – `0.4.0` | Real human approval and bounded agent interface (local MCP server reusing the same engine) | Planned |
 | **F05** | `0.4.1` – `0.5.0` | CI and provenance: actionable reports without running incoming changes in a privileged context | Planned |
 | **F06–F08** | `0.5.1` – `0.8.0` | Remaining exploration/counterexamples, multi-agent revisions, crash-safe memory | Planned |

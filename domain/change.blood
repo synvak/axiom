@@ -1,0 +1,381 @@
+namespace axiom
+
+// Ficha 028 / 0.2.8 / ADR-023 / ADR-027 / ADR-040: deterministic words and numbers
+// extracted from the proposed change (unified diff) and version help texts. Reading
+// and extraction are inert: nothing found in them is compiled, disassembled or run,
+// and public evidence keeps only hashes, counters and rank/word-index references.
+
+pub const MAX_CHANGE_FILE_BYTES: u64 = 1048576
+pub const MAX_CHANGE_WORDS: u64 = 48
+pub const MAX_CHANGE_TOKEN_BYTES: u64 = 60
+
+@derive(Eq)
+pub struct ChangeWord {
+    pub text: str
+    pub rank: u64
+}
+
+@derive(Eq)
+pub struct ChangeConfig {
+    pub diff_available: bool
+    pub diff_sha256: Option<str>
+    pub help_sha256: Option<str>
+    pub words: Vec<ChangeWord>
+    pub new_only: u64
+    pub common: u64
+    pub old_only: u64
+    pub truncated: bool
+}
+
+// Public evidence view: no raw tokens, diff/help lines or private file paths.
+@derive(Eq)
+pub struct ChangeEvidence {
+    pub diff_available: bool
+    pub diff_sha256: Option<str>
+    pub help_sha256: Option<str>
+    pub words: u64
+    pub new_only: u64
+    pub common: u64
+    pub old_only: u64
+    pub cases: u64
+    pub truncated: bool
+}
+
+pub fn empty_change_config() -> ChangeConfig {
+    ChangeConfig {
+        diff_available: false
+        diff_sha256: .None
+        help_sha256: .None
+        words: []
+        new_only: 0u64
+        common: 0u64
+        old_only: 0u64
+        truncated: false
+    }
+}
+
+pub fn change_evidence_from_config(c: ChangeConfig, cases: u64) -> ChangeEvidence {
+    ChangeEvidence {
+        diff_available: c.diff_available
+        diff_sha256: c.diff_sha256.clone()
+        help_sha256: c.help_sha256.clone()
+        words: c.words.len()
+        new_only: c.new_only
+        common: c.common
+        old_only: c.old_only
+        cases: cases
+        truncated: c.truncated
+    }
+}
+
+pub fn change_rank_tag(rank: u64) -> str {
+    if rank == 0u64 {
+        "new"
+    } else if rank == 1u64 {
+        "common"
+    } else {
+        "old"
+    }
+}
+
+pub fn parse_change_int(token: str) -> Option<i64> {
+    if token.len() == 0u64 {
+        return .None
+    }
+    let negative = token.byte(0) == 45u8
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    if start >= token.len() {
+        return .None
+    }
+    let mag: u64 = 0
+    for i in start..token.len() {
+        let b = token.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if mag > (STRICT_INT_MAX_U64 - d) / 10u64 {
+            return .None
+        }
+        mag = mag * 10u64 + d
+    }
+    if mag > STRICT_INT_MAX_U64 {
+        return .None
+    }
+    let signed = mag.to_i64()
+    if negative {
+        .Some(0i64 - signed)
+    } else {
+        .Some(signed)
+    }
+}
+
+priv fn change_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn change_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn change_ident_cont(b: u8) -> bool {
+    change_ident_start(b) || change_is_digit(b) || b == 45u8
+}
+
+// Equivalent to bench/detector/lib/adapters/base.py GO_STOPWORDS after its
+// user-visible literal adjustment (break/case/default/... are intentionally kept).
+priv fn change_is_stopword(t: str) -> bool {
+    let stopwords: [str] = [
+        "func", "interface", "select", "defer", "go", "map", "struct", "chan",
+        "goto", "package", "switch", "const", "fallthrough", "range", "import",
+        "var", "nil", "iota", "len", "cap", "make", "new", "append", "copy",
+        "delete", "panic", "recover", "string", "int", "byte", "rune", "bool",
+        "error", "err", "ok", "this", "self", "the", "and", "not", "with",
+        "from", "into", "that", "have", "will", "when", "then", "than", "also",
+        "only", "none", "while",
+    ]
+    for w in stopwords {
+        if t == w {
+            return true
+        }
+    }
+    false
+}
+
+priv fn change_push_token(mut out: Vec<str>, mut seen: Set<str>, t: str) {
+    if t.len() == 0u64 || t.len() > MAX_CHANGE_TOKEN_BYTES {
+        return ()
+    }
+    if t.len() == 1u64 {
+        let b = t.byte(0)
+        if !change_is_digit(b) {
+            return ()
+        }
+    }
+    if change_is_stopword(t) {
+        return ()
+    }
+    if seen.insert(t.clone()) {
+        out.push(t.clone())
+    }
+}
+
+// Deterministic byte tokenizer: quoted literals (interior), ASCII identifiers
+// [A-Za-z_][A-Za-z0-9_-]* and signed integers/decimals -?[0-9]+(.[0-9]+)?.
+// Keeps first-appearance order, deduplicates, filters stopwords/long/single-letter
+// tokens and never inspects or executes the source text.
+pub fn change_tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 || b == 39u8 {
+            let q = b
+            let j = i + 1u64
+            let closed = false
+            let close_at = i
+            while j < text.len() && !closed {
+                let c = text.byte(j)
+                if c == 92u8 {
+                    if j + 1u64 < text.len() {
+                        j += 2u64
+                    } else {
+                        j += 1u64
+                    }
+                } else if c == q {
+                    closed = true
+                    close_at = j
+                } else if c == 10u8 || c == 13u8 {
+                    break
+                } else {
+                    j += 1u64
+                }
+            }
+            if closed {
+                if close_at > i + 1u64 {
+                    let raw = text[i + 1u64..close_at].clone()
+                    change_push_token(mut out, mut seen, raw)
+                }
+                i = close_at + 1u64
+            } else {
+                i += 1u64
+            }
+        } else if change_ident_start(b) {
+            let j = i + 1u64
+            while j < text.len() && change_ident_cont(text.byte(j)) {
+                j += 1u64
+            }
+            let raw = text[i..j].clone()
+            change_push_token(mut out, mut seen, raw)
+            i = j
+        } else if change_is_digit(b)
+            || (b == 45u8 && i + 1u64 < text.len() && change_is_digit(text.byte(i + 1u64)))
+        {
+            let j = i
+            if text.byte(j) == 45u8 {
+                j += 1u64
+            }
+            while j < text.len() && change_is_digit(text.byte(j)) {
+                j += 1u64
+            }
+            if j + 1u64 < text.len() && text.byte(j) == 46u8 && change_is_digit(text.byte(j + 1u64)) {
+                j += 1u64
+                while j < text.len() && change_is_digit(text.byte(j)) {
+                    j += 1u64
+                }
+            }
+            let boundary_ok = if j >= text.len() {
+                true
+            } else {
+                let nb = text.byte(j)
+                !(change_is_digit(nb) || change_ident_cont(nb))
+            }
+            if boundary_ok {
+                let raw = text[i..j].clone()
+                change_push_token(mut out, mut seen, raw)
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+// Collects content lines for one unified-diff side ('+' or '-'), skipping file
+// headers ("+++"/"---") and all non-changed lines (diff/index/@@/metadata).
+priv fn change_diff_side_lines(diff: str, mark: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < diff.len() {
+        let start = i
+        let j = i
+        while j < diff.len() && diff.byte(j) != 10u8 {
+            j += 1u64
+        }
+        let end = if j > start && diff.byte(j - 1u64) == 13u8 { j - 1u64 } else { j }
+        if end > start && diff.byte(start) == mark {
+            let is_header = end >= start + 3u64
+                && diff.byte(start + 1u64) == mark
+                && diff.byte(start + 2u64) == mark
+            if !is_header {
+                out.push_str("\n")
+                out.push_str(diff[start + 1u64..end])
+            }
+        }
+        i = if j < diff.len() { j + 1u64 } else { diff.len() }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn change_help_hash(old_text: str, new_text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update("axiom-change-help/1\u{0}")
+    h.update("${old_text.len()}")
+    h.update("\u{0}")
+    h.update(old_text)
+    h.update("\u{0}")
+    h.update("${new_text.len()}")
+    h.update("\u{0}")
+    h.update(new_text)
+    let digest = h.finish()
+    "sha256:${std.enc.hex_32(digest)}"
+}
+
+// Pure deterministic change extraction. diff_opt Some means the diff was provided
+// (even if empty) so diff_available/diff_sha256 follow it; help hashes exist only
+// when the old/new pair is present.
+pub fn build_change_config(
+    diff_opt: Option<str>,
+    help_old_opt: Option<str>,
+    help_new_opt: Option<str>,
+) -> ChangeConfig {
+    let diff_available = diff_opt.is_some()
+    let diff_sha256: Option<str> = match diff_opt.clone() {
+        .Some(d) => .Some("sha256:${sha256_hex_str(d)}")
+        .None => .None
+    }
+    let help_sha256: Option<str> = match (help_old_opt.clone(), help_new_opt.clone()) {
+        (.Some(old_help), .Some(new_help)) => .Some(change_help_hash(old_help, new_help))
+        _ => .None
+    }
+    let plus_text = match diff_opt.clone() {
+        .Some(d) => change_diff_side_lines(d, 43u8)
+        .None => ""
+    }
+    let minus_text = match diff_opt {
+        .Some(d) => change_diff_side_lines(d, 45u8)
+        .None => ""
+    }
+    let help_old = match help_old_opt {
+        .Some(h) => h
+        .None => ""
+    }
+    let help_new = match help_new_opt {
+        .Some(h) => h
+        .None => ""
+    }
+    let new_text = "${plus_text}\n${help_new}"
+    let old_text = "${minus_text}\n${help_old}"
+    let new_tokens = change_tokenize(new_text)
+    let old_tokens = change_tokenize(old_text)
+    let old_set: Set<str> = Set.new()
+    for t in old_tokens.clone() {
+        let _ = old_set.insert(t.clone())
+    }
+    let new_set: Set<str> = Set.new()
+    for t in new_tokens.clone() {
+        let _ = new_set.insert(t.clone())
+    }
+    let new_only_words: Vec<ChangeWord> = []
+    let common_words: Vec<ChangeWord> = []
+    for t in new_tokens {
+        if old_set.contains(t.clone()) {
+            common_words.push(ChangeWord { text: t.clone(), rank: 1u64 })
+        } else {
+            new_only_words.push(ChangeWord { text: t.clone(), rank: 0u64 })
+        }
+    }
+    let ordered: Vec<ChangeWord> = []
+    for w in new_only_words {
+        ordered.push(w.clone())
+    }
+    for w in common_words {
+        ordered.push(w.clone())
+    }
+    for t in old_tokens {
+        if !new_set.contains(t.clone()) {
+            ordered.push(ChangeWord { text: t.clone(), rank: 2u64 })
+        }
+    }
+    let truncated = ordered.len() > MAX_CHANGE_WORDS
+    let words: Vec<ChangeWord> = []
+    let new_only: u64 = 0
+    let common: u64 = 0
+    let old_only: u64 = 0
+    for i in 0..ordered.len() {
+        if i >= MAX_CHANGE_WORDS {
+            break
+        }
+        let w = ordered[i].clone()
+        if w.rank == 0u64 {
+            new_only += 1u64
+        } else if w.rank == 1u64 {
+            common += 1u64
+        } else {
+            old_only += 1u64
+        }
+        words.push(move w)
+    }
+    ChangeConfig {
+        diff_available: diff_available
+        diff_sha256: diff_sha256
+        help_sha256: help_sha256
+        words: move words
+        new_only: new_only
+        common: common
+        old_only: old_only
+        truncated: truncated
+    }
+}
