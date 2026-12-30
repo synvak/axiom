@@ -1,0 +1,201 @@
+namespace axiom
+
+// F03 / 0.2.1: five application operations shared by every interface (CLI now, MCP
+// later). Requests and results are closed typed DTOs; flag parsing, filesystem/store
+// authorization and human/JSON presentation remain outside this layer.
+
+@derive(Eq)
+pub struct CompareImplementationsRequest {
+    pub recording: Recording
+    pub active_table: Option<ExpectationTable>
+}
+
+@derive(Eq)
+pub struct CompareImplementationsResult {
+    pub comparison: ComparisonResult
+}
+
+pub fn compare_implementations(req: CompareImplementationsRequest) -> CompareImplementationsResult {
+    let comparison = match req.active_table {
+        .Some(table) => evaluate_recording_with_expectations(req.recording, table).comparison
+        .None => evaluate_recording(req.recording)
+    }
+    CompareImplementationsResult { comparison: move comparison }
+}
+
+@derive(Copy, Eq)
+pub enum CounterexampleUnavailableReason {
+    UnknownGroup
+    NoDiscrepancy
+}
+
+@derive(Eq)
+pub enum FindCounterexampleOutcome {
+    Available {
+        original_case_id: str
+        case_id: str
+        input: Value
+        category: CaseCategory
+        reduced: bool
+        degree: ShrinkDegree
+        signature: Option<CounterexampleSignature>
+    }
+    Unavailable {
+        reason: CounterexampleUnavailableReason
+    }
+}
+
+@derive(Eq)
+pub struct FindCounterexampleRequest {
+    pub comparison: ComparisonResult
+    pub witnesses: Vec<ReducedWitness>
+    pub group_id: str
+}
+
+pub fn find_counterexample(req: FindCounterexampleRequest) -> FindCounterexampleOutcome {
+    let .Some(primary) = find_case_outcome(req.comparison.cases, req.group_id) else {
+        return .Unavailable { reason: .UnknownGroup }
+    }
+    if primary.category != .NeedsDecision && primary.category != .Violation {
+        return .Unavailable { reason: .NoDiscrepancy }
+    }
+    for w in req.witnesses {
+        let w_discrepancy = w.outcome.category == .NeedsDecision || w.outcome.category == .Violation
+        if w.original_case_id == req.group_id && w.degree != .None && w_discrepancy {
+            let sig = compute_signature(w.outcome, req.comparison.policy)
+            return .Available {
+                original_case_id: req.group_id.clone()
+                case_id: w.recorded.id.clone()
+                input: w.reduced_input.clone()
+                category: w.outcome.category
+                reduced: true
+                degree: w.degree
+                signature: move sig
+            }
+        }
+    }
+    let sig = compute_signature(primary, req.comparison.policy)
+    .Available {
+        original_case_id: primary.case_id.clone()
+        case_id: primary.case_id
+        input: primary.input
+        category: primary.category
+        reduced: false
+        degree: .None
+        signature: move sig
+    }
+}
+
+@derive(Eq)
+pub struct ListUnresolvedDecisionsRequest {
+    pub comparison: ComparisonResult
+    pub source: str
+}
+
+@derive(Eq)
+pub struct ListUnresolvedDecisionsResult {
+    pub inbox: QuestionInbox
+}
+
+pub fn list_unresolved_decisions(req: ListUnresolvedDecisionsRequest) -> ListUnresolvedDecisionsResult {
+    ListUnresolvedDecisionsResult {
+        inbox: build_question_inbox(req.comparison, req.source)
+    }
+}
+
+@derive(Eq)
+pub struct VerifyBehaviorRequest {
+    pub suite: RegressionSuite
+    pub catalog: TrustedCatalog
+    pub subject_id: str
+    pub rule_scope: RuleScope
+    pub max_invocations: u64
+    pub deadline_ms: u64
+    pub retained_budget: u64
+}
+
+@derive(Eq)
+pub struct VerifyBehaviorResult {
+    pub output: VerifyOutput
+}
+
+pub fn verify_behavior(req: VerifyBehaviorRequest) -> VerifyBehaviorResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { VerifyError } {
+    let output = verify_subject_live_recorded_configured(
+        req.suite,
+        req.catalog,
+        req.subject_id,
+        req.rule_scope,
+        req.max_invocations,
+        req.deadline_ms,
+        req.retained_budget,
+    )?
+    VerifyBehaviorResult { output: move output }
+}
+
+pub fn apply_expectation_table(comparison: ComparisonResult, active_table: Option<ExpectationTable>) -> ComparisonResult {
+    match active_table {
+        .None => comparison
+        .Some(table) => {
+            let rs = RuleScope {
+                scope: comparison.scope.clone()
+                domain: comparison.domain.clone()
+                policy: comparison.policy.clone()
+            }
+            let details: Vec<EvaluatedCase> = []
+            for c in comparison.cases {
+                details.push(judge_outcome(rs, c, table))
+            }
+            let aligned = align_judgments_with_contradictions(comparison, details)
+            let outcomes: Vec<CaseOutcome> = [d.outcome.clone() for d in aligned]
+            finalize_comparison(
+                comparison.scope,
+                comparison.domain,
+                comparison.policy,
+                move outcomes,
+                comparison.counts.skipped,
+            )
+        }
+    }
+}
+
+@derive(Eq)
+pub struct ExplainDifferenceRequest {
+    pub comparison: ComparisonResult
+    pub case_id: str
+}
+
+@derive(Eq)
+pub enum ExplainDifferenceResult {
+    Explained {
+        case_id: str
+        input: Value
+        category: CaseCategory
+        partitions: Vec<Partition>
+        signature: Option<CounterexampleSignature>
+        first_diff_path: Option<str>
+    }
+    Unavailable {
+        case_id: str
+    }
+}
+
+pub fn explain_difference(req: ExplainDifferenceRequest) -> ExplainDifferenceResult {
+    match find_case_outcome(req.comparison.cases, req.case_id) {
+        .Some(outcome) => {
+            let sig = compute_signature(outcome, req.comparison.policy)
+            let path: Option<str> = match sig {
+                .Some(s) => .Some(s.first_diff_path.clone())
+                .None => .None
+            }
+            .Explained {
+                case_id: outcome.case_id
+                input: outcome.input
+                category: outcome.category
+                partitions: outcome.partitions
+                signature: move sig
+                first_diff_path: path
+            }
+        }
+        .None => .Unavailable { case_id: req.case_id.clone() }
+    }
+}

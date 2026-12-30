@@ -5,20 +5,30 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
     name: Blood Check, Lint, Test & Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BLOOD_NO_VERDICT_CACHE: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Clang
-        run: sudo apt-get update && sudo apt-get install -y clang
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y clang
 
       - name: Install pinned Blood 0.0.26 (SHA-256 verified)
         run: |
@@ -38,6 +48,14 @@ jobs:
       - name: Show Blood version
         run: blood --version
 
+      - name: Validate tracked JSON fixtures and progress state
+        run: |
+          set -euo pipefail
+          python3 -m json.tool docs/progress/current.json >/dev/null
+          for f in tests/fixtures/*.json; do
+            python3 -m json.tool "$f" >/dev/null
+          done
+
       - name: Typecheck & ownership check
         run: blood check
 
@@ -46,6 +64,7 @@ jobs:
 
       - name: Build synthetic Blood subjects and CLI binary for tests
         run: |
+          set -euo pipefail
           mkdir -p target/subjects
           for s in inv_dedup inv_apply_all bad_trailing bad_hang noisy; do
             (cd "subjects/${s}" && blood build -o "${GITHUB_WORKSPACE}/target/subjects/${s}")
@@ -58,28 +77,59 @@ jobs:
       - name: Run full test suite
         run: blood test
 
-      - name: Smoke-test CLI binary from empty directory
+      - name: Smoke-test CLI binary, dogfood golden corpus and differential audit
         run: |
-          empty_dir="$(mktemp -d)"
+          set -euo pipefail
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          empty_dir="${smoke_dir}/empty"
+          mkdir -p "${empty_dir}"
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --help >/dev/null)
           (cd "${empty_dir}" && "${GITHUB_WORKSPACE}/target/axiom" --version)
-          rm -rf "${empty_dir}"
+
           set +e
-          ./target/axiom compare --recorded tests/fixtures/inventario.json --format json > /tmp/ci-inv.json
+          ./target/axiom compare --recorded tests/fixtures/inventario.json --format json > "${smoke_dir}/ci-inv.json"
           rc=$?
           set -e
           test "${rc}" -eq 1
-          grep -q '"format":"report/1"' /tmp/ci-inv.json
-          grep -q '"planned":2' /tmp/ci-inv.json
-          cat <<EOF > /tmp/ci-catalog.json
+          python3 -m json.tool "${smoke_dir}/ci-inv.json" >/dev/null
+          grep -q '"format":"report/1"' "${smoke_dir}/ci-inv.json"
+          grep -q '"planned":2' "${smoke_dir}/ci-inv.json"
+
+          cat <<EOF > "${smoke_dir}/ci-catalog.json"
           {"subjects":[{"id":"old_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_apply_all"},{"id":"new_inv","path":"${GITHUB_WORKSPACE}/target/subjects/inv_dedup"},{"id":"bad_a","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"},{"id":"bad_b","path":"${GITHUB_WORKSPACE}/target/subjects/bad_trailing"}]}
           EOF
           set +e
-          ./target/axiom compare --old old_inv --new new_inv --schema tests/fixtures/input.json --catalog /tmp/ci-catalog.json --cases 2 --seed 42 --format json > /tmp/ci-e020.json
+          ./target/axiom compare --old old_inv --new new_inv --schema tests/fixtures/input.json --catalog "${smoke_dir}/ci-catalog.json" --cases 2 --seed 42 --format json > "${smoke_dir}/ci-e020.json"
           rc_e020=$?
-          ./target/axiom compare --old bad_a --new bad_b --schema tests/fixtures/input.json --catalog /tmp/ci-catalog.json --cases 2 --seed 42 --format json > /tmp/ci-e019.json
+          ./target/axiom compare --old bad_a --new bad_b --schema tests/fixtures/input.json --catalog "${smoke_dir}/ci-catalog.json" --cases 2 --seed 42 --format json > "${smoke_dir}/ci-e019.json"
           rc_e019=$?
           set -e
           test "${rc_e020}" -eq 1
           test "${rc_e019}" -eq 3
-          grep -q '"source":"trusted_run"' /tmp/ci-e020.json
+          python3 -m json.tool "${smoke_dir}/ci-e020.json" >/dev/null
+          python3 -m json.tool "${smoke_dir}/ci-e019.json" >/dev/null
+          grep -q '"source":"trusted_run"' "${smoke_dir}/ci-e020.json"
+
+          dogfood_store="${smoke_dir}/dogfood_store"
+          mkdir -m 700 "${dogfood_store}"
+          set +e
+          ./target/axiom compare --recorded tests/fixtures/errores.json --store "${dogfood_store}" --fixture-demo --format json > "${smoke_dir}/ci-dogfood-errores.json"
+          rc_err=$?
+          set -e
+          test "${rc_err}" -eq 3
+          python3 -m json.tool "${smoke_dir}/ci-dogfood-errores.json" >/dev/null
+          grep -q '"status":"inconclusive"' "${smoke_dir}/ci-dogfood-errores.json"
+
+          cat <<EOF > "${smoke_dir}/ci-dogfood-catalog.json"
+          {"subjects":[{"id":"canon_ref","path":"${GITHUB_WORKSPACE}/target/subjects/dogfood_canon_reference"},{"id":"canon_cur","path":"${GITHUB_WORKSPACE}/target/subjects/dogfood_canon_current"}]}
+          EOF
+          ./target/axiom compare --old canon_ref --new canon_cur \
+            --schema tests/fixtures/dogfood_canon_schema.json \
+            --catalog "${smoke_dir}/ci-dogfood-catalog.json" \
+            --cases 60 --seed 42 --store "${dogfood_store}" --fixture-demo --format json > "${smoke_dir}/ci-dogfood-canon.json"
+          python3 -m json.tool "${smoke_dir}/ci-dogfood-canon.json" >/dev/null
+          grep -q '"status":"observed_ok"' "${smoke_dir}/ci-dogfood-canon.json"
+          grep -q '"attempts":360' "${smoke_dir}/ci-dogfood-canon.json"
+          grep -q '"violation":0' "${smoke_dir}/ci-dogfood-canon.json"
+          grep -q '"ok":60' "${smoke_dir}/ci-dogfood-canon.json"
