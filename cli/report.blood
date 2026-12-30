@@ -92,11 +92,15 @@ priv fn coverage_bool_tag(value: bool) -> str {
 
 priv fn render_coverage_lines(cov: CampaignEvidence) -> str {
     let out = std.bytes.Bytes.new()
+    let explored_text = match cov.explored {
+        .Some(e) if e != cov.tried => " · explored=$e"
+        _ => ""
+    }
     if cov.possible_exact {
         let remaining = if cov.possible > cov.tried { cov.possible - cov.tried } else { 0 }
-        out.push_str("coverage: tried=${cov.tried} of ${cov.possible} possible (exact) remaining=$remaining · exhausted=${coverage_bool_tag(cov.exhausted)} · incomplete=${coverage_bool_tag(cov.incomplete)}\n")
+        out.push_str("coverage: tried=${cov.tried} of ${cov.possible} possible (exact) remaining=$remaining$explored_text · exhausted=${coverage_bool_tag(cov.exhausted)} · incomplete=${coverage_bool_tag(cov.incomplete)}\n")
     } else {
-        out.push_str("coverage: tried=${cov.tried} of at_least=${cov.possible} possible remaining=unknown · exhausted=${coverage_bool_tag(cov.exhausted)} · incomplete=${coverage_bool_tag(cov.incomplete)}\n")
+        out.push_str("coverage: tried=${cov.tried} of at_least=${cov.possible} possible remaining=unknown$explored_text · exhausted=${coverage_bool_tag(cov.exhausted)} · incomplete=${coverage_bool_tag(cov.incomplete)}\n")
     }
     let safe_gen = match cov.generator {
         .Some(g) => escape_terminal_text(g)
@@ -112,7 +116,11 @@ priv fn render_coverage_lines(cov: CampaignEvidence) -> str {
     }
     let bin_parts: Vec<str> = ["${escape_terminal_text(f.subject)}=${escape_terminal_text(f.sha256)}" for f in cov.binaries]
     let safe_bins = std.text.join(bin_parts, ",")
-    out.push_str("campaign: generator=$safe_gen · seed=$seed_text · schema_sha256=$safe_schema · binaries=$safe_bins\n")
+    let search_text = match cov.search_attempts {
+        .Some(s) => " · search_attempts=$s"
+        .None => ""
+    }
+    out.push_str("campaign: generator=$safe_gen · seed=$seed_text · schema_sha256=$safe_schema · binaries=$safe_bins$search_text\n")
     out.to_str() ?? ""
 }
 

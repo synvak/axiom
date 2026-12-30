@@ -26,7 +26,7 @@ axiom compare \
 AXIOM compare · scope=inventario · status=needs_decision · exit=1
 counts: planned=2 ok=1 needs_decision=1 violation=0 inconclusive=0 skipped=0 attempts=12
 coverage: tried=2 of 2 possible (exact) remaining=0 · exhausted=yes · incomplete=no
-campaign: generator=ax-gen-2 · seed=42 · schema_sha256=sha256:... · binaries=...
+campaign: generator=ax-gen-2 · seed=42 · schema_sha256=sha256:... · binaries=... · search_attempts=4
 case 'case_1': needs_decision (no winner selected)
   input: {"events":[{"order_id":42,"quantity":3},{"order_id":42,"quantity":3}],"initial_stock":10}
   partition [old_inv] => {"stock":4}
@@ -60,7 +60,7 @@ axiom compare --recorded tests/fixtures/inventario.json --format json
 - **Majority is not truth:** If 2 agents return `4` and 1 returns `7`, AXIOM reports `needs_decision` (`exit 1`) and never votes a winner.
 - **Errors are never equality:** If two subjects both crash, time out, or emit malformed JSON, AXIOM reports `inconclusive` (`exit 3`), never `observed_ok`.
 - **Zero-loss strict JSON (`strict-int-v1`):** Rejects duplicate object keys even via Unicode escapes (`{"a":1,"\u0061":2}`), floats (`1.0`, `1e0`), integers outside ±(2⁵³−1), UTF-8 BOM, lone surrogates, and unbounded nesting.
-- **Reproducible & offline:** Seeded generation (`ax-gen-2` SplitMix64 stream with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion; `--generator ax-gen-1` reproduces legacy campaigns), self-identifying campaign evidence (generator, seed, schema and binary SHA-256 fingerprints) with honest tried/possible coverage, 3-attempt empirical stability checks, canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, and zero network/LLM/cloud dependencies.
+- **Reproducible & offline:** Seeded generation (`ax-gen-2` SplitMix64 stream with unbiased rejection sampling, canonical dedup and proven finite-domain exhaustion; `--generator ax-gen-1` reproduces legacy campaigns), self-identifying campaign evidence (generator, seed, schema and binary SHA-256 fingerprints) with honest tried/explored coverage, separate single-execution search and 3-attempt empirical confirmation (every candidate finding plus a deterministic control sample; an unreproduced finding stays inconclusive and search alone never yields green), canonical JSON (`ax-json-1`), RFC 6901 JSON Pointer diffs, and zero network/LLM/cloud dependencies.
 
 ## Installation & Build
 
@@ -212,7 +212,7 @@ axiom compare --recorded rec.json --store prod_store \
 AXIOM audits itself with its own `compare` / `inspect` / `replay` pipeline. `blood test -k dogfood` runs two evidence-producing loops:
 
 - **Golden corpus:** records, inspects and replays the shipped fixture recordings (`inventario`, `descuentos`, `errores`).
-- **Differential `ax-json-1` audit:** compares the production canonical JSON serializer against an independent reference implementation over 60 generated cases (`360` attempts), requiring `observed_ok` with zero violations.
+- **Differential `ax-json-1` audit:** compares the production canonical JSON serializer against an independent reference implementation over 60 generated cases (60 inputs explored once per subject = 120 search attempts, control sample of 6 inputs confirmed with 3 attempts per subject = 36 verdict attempts), requiring `observed_ok` with zero violations.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test -k dogfood

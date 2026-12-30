@@ -152,13 +152,16 @@ test "dogfood_canon_reference_matches_production_canonical_json" {
         assert cmp.exit_code == EXIT_OK
         assert cmp.stderr.is_empty()
         assert dogfood_top_str(cmp.stdout, "status") == "observed_ok"
-        assert dogfood_counts_int(cmp.stdout, "planned") == 60
-        assert dogfood_counts_int(cmp.stdout, "ok") == 60
+        // Ficha 025: 60 inputs are explored once per subject (120 search attempts) and
+        // the deterministic control sample of 6 inputs is confirmed with 3 attempts
+        // per subject (36 primary attempts). Report counts cover confirmed verdict cases.
+        assert dogfood_counts_int(cmp.stdout, "planned") == 6
+        assert dogfood_counts_int(cmp.stdout, "ok") == 6
         assert dogfood_counts_int(cmp.stdout, "violation") == 0
         assert dogfood_counts_int(cmp.stdout, "needs_decision") == 0
         assert dogfood_counts_int(cmp.stdout, "inconclusive") == 0
         assert dogfood_counts_int(cmp.stdout, "skipped") == 0
-        assert dogfood_top_int(cmp.stdout, "attempts") == 360
+        assert dogfood_top_int(cmp.stdout, "attempts") == 36
         let run_id = dogfood_top_str(cmp.stdout, "run_id")
         let ev_id = dogfood_top_str(cmp.stdout, "evidence_id")
         assert run_id.starts_with("run_")
@@ -172,9 +175,9 @@ test "dogfood_canon_reference_matches_production_canonical_json" {
         assert dogfood_top_str(ins.stdout, "mode") == "compare"
         assert dogfood_top_str(ins.stdout, "evidence_id") == ev_id
         assert dogfood_top_bool(ins.stdout, "bytes_verified")
-        assert dogfood_top_int(ins.stdout, "planned") == 60
-        assert dogfood_top_int(ins.stdout, "cases") == 60
-        assert dogfood_top_int(ins.stdout, "attempts") == 360
+        assert dogfood_top_int(ins.stdout, "planned") == 6
+        assert dogfood_top_int(ins.stdout, "cases") == 6
+        assert dogfood_top_int(ins.stdout, "attempts") == 36
 
         let rep = dispatch_cli([
             "replay", "--store", store.clone(), "--run", run_id,
@@ -184,9 +187,9 @@ test "dogfood_canon_reference_matches_production_canonical_json" {
         assert rep.stderr.is_empty()
         assert dogfood_top_str(rep.stdout, "mode") == "compare"
         assert dogfood_top_str(rep.stdout, "status") == "observed_ok"
-        assert dogfood_top_int(rep.stdout, "attempts") == 360
-        assert dogfood_counts_int(rep.stdout, "planned") == 60
-        assert dogfood_counts_int(rep.stdout, "ok") == 60
+        assert dogfood_top_int(rep.stdout, "attempts") == 36
+        assert dogfood_counts_int(rep.stdout, "planned") == 6
+        assert dogfood_counts_int(rep.stdout, "ok") == 6
         assert dogfood_counts_int(rep.stdout, "violation") == 0
         assert dogfood_counts_int(rep.stdout, "needs_decision") == 0
         assert dogfood_counts_int(rep.stdout, "inconclusive") == 0

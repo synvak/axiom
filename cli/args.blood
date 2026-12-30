@@ -1,6 +1,6 @@
 namespace axiom
 
-pub const AXIOM_VERSION: str = "0.2.4"
+pub const AXIOM_VERSION: str = "0.2.5"
 
 pub struct CliOutcome {
     pub exit_code: u8
@@ -130,17 +130,19 @@ priv fn resolve_incidents_text(violations: u64, inconclusives: u64, skipped: u64
     std.text.join(parts, "; ")
 }
 
-priv fn evidence_meta_json_campaign(
+priv fn evidence_meta_json_campaign_with_unreproduced(
     env: StoreEnvironment,
     move rules: Vec<ExpectationRule>,
     skipped: u64,
     campaign: Option<CampaignEvidence>,
+    unreproduced_cases: Vec<str>,
 ) -> Option<str> {
     let meta = serialize_recording_meta(RecordingMeta {
         store_env: env
         active_rules: rules
         skipped: skipped
         campaign: campaign.clone()
+        unreproduced_cases: unreproduced_cases.clone()
     })
     if meta.len() > MAX_RECORDING_BYTES {
         return .None
@@ -149,6 +151,15 @@ priv fn evidence_meta_json_campaign(
         return .None
     }
     .Some(move meta)
+}
+
+priv fn evidence_meta_json_campaign(
+    env: StoreEnvironment,
+    move rules: Vec<ExpectationRule>,
+    skipped: u64,
+    campaign: Option<CampaignEvidence>,
+) -> Option<str> {
+    evidence_meta_json_campaign_with_unreproduced(env, move rules, skipped, campaign, [])
 }
 
 priv fn evidence_meta_json(
@@ -400,6 +411,10 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         let raw = loaded.raw
         let is_verification = loaded.is_verification
         let rec = loaded.rec
+        let meta_unreproduced: Vec<str> = match loaded.meta {
+            .Some(m) => m.unreproduced_cases.clone(),
+            .None => []
+        }
         let stored_skipped = if is_verification { 0 } else { rec.skipped }
         let imported_campaign: Option<CampaignEvidence> = match loaded.meta {
             .Some(m) => match m.campaign.clone() {
@@ -455,6 +470,16 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             recording: rec
             active_table: active_table.clone()
         }).comparison
+        // Ficha 025 (E049): an unreproduced exploration finding stays Inconclusive even
+        // when re-evaluated from recorded evidence (conservative, never a false green).
+        if !is_verification && meta_unreproduced.len() > 0 && !unreproduced_ids_present(res.cases, meta_unreproduced) {
+            return rejected("invalid recording metadata: unreproduced case id not found")
+        }
+        let res = if !is_verification && meta_unreproduced.len() > 0 {
+            force_cases_inconclusive(res, meta_unreproduced)
+        } else {
+            res
+        }
         // Presentation-only: preserve imported campaign coverage if the source metadata had it.
         res.coverage = imported_campaign.clone()
         let ev_id = if store_opt is .Some(sdir) {
@@ -467,7 +492,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                     .Some(table) => table.rules.clone()
                     .None => []
                 }
-                let .Some(meta_json) = evidence_meta_json_campaign(env, move rules, stored_skipped, imported_campaign) else {
+                let .Some(meta_json) = evidence_meta_json_campaign_with_unreproduced(env, move rules, stored_skipped, imported_campaign, meta_unreproduced) else {
                     return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
                 }
                 // R3-C01: the immutable evidence id binds both the recording bytes and its
@@ -572,7 +597,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     // R11/M04: preflight budget uses the adjusted target when a finite domain proves
     // exhaustion (e.g. bool domain with --cases 5 still only needs 2 essential cases).
     let generation_target = effective_generation_target(spec, num_cases).0
-    let needed_invocations = generation_target * 6
+    // Ficha 025: preflight covers one exploration attempt per subject (old/new) plus
+    // the deterministic control sample confirmed with three attempts per subject.
+    let needed_invocations = live_minimum_essential_invocations(generation_target, 2u64)
     let max_invocations = match max_invocations_opt {
         .Some(mv) => mv
         .None => {
@@ -627,13 +654,6 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let possible = domain_cardinality_saturated(spec)
     let possible_exact = possible < DOMAIN_CARDINALITY_CAP
     let schema_sha256 = "sha256:${sha256_hex_str(canonical_json(schema_value))}"
-    let campaign_config = LiveCampaignConfig {
-        generator: generator
-        scope: scope.clone()
-        domain: domain.clone()
-        schema: .Some(schema_value.clone())
-        profile: profile
-    }
 
     // M-03: validate the decision store and its authority BEFORE observing any subject.
     let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
@@ -661,6 +681,14 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let preflight_rules: Vec<ExpectationRule> = match active_table {
         .Some(table) => table.rules.clone()
         .None => []
+    }
+    let campaign_config = LiveCampaignConfig {
+        generator: generator
+        scope: scope.clone()
+        domain: domain.clone()
+        schema: .Some(schema_value.clone())
+        profile: profile
+        active_rules: preflight_rules.clone()
     }
     let placeholder_digest = "0000000000000000000000000000000000000000000000000000000000000000"
     let preflight_campaign = CampaignEvidence {
@@ -696,10 +724,25 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         }
     }
     let witness_error = live.witness_error.clone()
-    let generation_note = generation_stderr_note(
-        live.generation_requested, live.generation_target, live.generation_attempts,
-        live.generation_exhausted, live.generation_incomplete,
-    )
+    let coverage_exhausted = match live.comparison.coverage {
+        .Some(cov) => cov.exhausted,
+        .None => false
+    }
+    // Ficha 025: with the fast pass a finite domain can be fully explored while only
+    // the control sample is confirmed, so coverage stays exhausted=no. Do not announce
+    // "proven domain exhaustion" in that case; still report an adjusted target.
+    let generation_note = if live.generation_exhausted && !coverage_exhausted {
+        if live.generation_target < live.generation_requested {
+            "axiom: generation: target adjusted to ${live.generation_target} (requested=${live.generation_requested}, attempts=${live.generation_attempts})"
+        } else {
+            ""
+        }
+    } else {
+        generation_stderr_note(
+            live.generation_requested, live.generation_target, live.generation_attempts,
+            live.generation_exhausted, live.generation_incomplete,
+        )
+    }
     let final_comp = apply_expectation_table(live.comparison, active_table)
     let ev_id = if store_opt is .Some(sdir) {
         if read_only_store {
@@ -748,7 +791,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 .Some(t) => t.rules.clone()
                 .None => []
             }
-            let .Some(meta_json) = evidence_meta_json_campaign(env, move rules, final_comp.counts.skipped, final_comp.coverage) else {
+            let .Some(meta_json) = evidence_meta_json_campaign_with_unreproduced(
+                env, move rules, final_comp.counts.skipped, final_comp.coverage, live.unreproduced_cases,
+            ) else {
                 return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
             }
             let witness_tag = match live.witnesses_json {
@@ -1560,10 +1605,27 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
         }
     }
-    let judged_comp = compare_implementations(CompareImplementationsRequest {
+    let judged_comp_raw = compare_implementations(CompareImplementationsRequest {
         recording: rec
         active_table: move active_table
     }).comparison
+    let meta_unreproduced: Vec<str> = match meta_loaded {
+        .Some(m) => m.unreproduced_cases.clone(),
+        .None => []
+    }
+    if meta_unreproduced.len() > 0 {
+        if is_verification {
+            return rejected("invalid recording metadata: unreproduced cases are not valid for verification/1 evidence")
+        }
+        if !unreproduced_ids_present(judged_comp_raw.cases, meta_unreproduced) {
+            return rejected("invalid recording metadata: unreproduced case id not found")
+        }
+    }
+    let judged_comp = if !is_verification && meta_unreproduced.len() > 0 {
+        force_cases_inconclusive(judged_comp_raw, meta_unreproduced)
+    } else {
+        judged_comp_raw
+    }
     let violations = judged_comp.counts.violation
     let inconclusives = judged_comp.counts.inconclusive
     let skipped = judged_comp.counts.skipped
@@ -1816,6 +1878,7 @@ priv fn handle_explain(args: [str]) -> CliOutcome needs { std.sys.Fs } {
 
     let raw: str = ""
     let active_table: Option<ExpectationTable> = .None
+    let meta_unreproduced: Vec<str> = []
     if recorded_path is .Some(path) {
         if store_root.is_some() || run_id_opt.is_some() {
             return rejected("'--recorded' cannot be combined with '--store' or '--run'")
@@ -1833,6 +1896,9 @@ priv fn handle_explain(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         }
         if meta_fixture && !fixture_demo {
             return rejected("fixture-demo evidence requires '--fixture-demo'")
+        }
+        if loaded.meta is .Some(m) {
+            meta_unreproduced = m.unreproduced_cases.clone()
         }
         raw = loaded.raw
     } else if store_root is .Some(sdir) {
@@ -1859,6 +1925,7 @@ priv fn handle_explain(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             StoreError { message, .. } => return rejected("decision store error: $message")
         }
         active_table = .Some(event_log_fold_active(dlog))
+        meta_unreproduced = meta_validated.unreproduced_cases.clone()
         raw = raw_loaded
     } else {
         return rejected("explain requires '--recorded <path>' or '--store <dir> --run <id>'")
@@ -1871,10 +1938,23 @@ priv fn handle_explain(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     if is_verification && !verification_rules_cover(rec, active_table) {
         return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
     }
-    let comp = compare_implementations(CompareImplementationsRequest {
+    let comp_raw = compare_implementations(CompareImplementationsRequest {
         recording: rec
         active_table: active_table
     }).comparison
+    if meta_unreproduced.len() > 0 {
+        if is_verification {
+            return rejected("invalid recording metadata: unreproduced cases are not valid for verification/1 evidence")
+        }
+        if !unreproduced_ids_present(comp_raw.cases, meta_unreproduced) {
+            return rejected("invalid recording metadata: unreproduced case id not found")
+        }
+    }
+    let comp = if !is_verification && meta_unreproduced.len() > 0 {
+        force_cases_inconclusive(comp_raw, meta_unreproduced)
+    } else {
+        comp_raw
+    }
     match explain_difference(ExplainDifferenceRequest {
         comparison: comp.clone()
         case_id: case_id.clone()

@@ -10,8 +10,11 @@ two self-contained surfaces, producing reproducible evidence in local stores:
    `ax-json-1` serializer (`dogfood/reference.blood`) over the bounded schema
    `tests/fixtures/dogfood_canon_schema.json`. Inputs are parsed and object keys
    reversed before serialization so key sorting is exercised; outputs are
-   hex-encoded to expose byte-level drift. The campaign runs 60 cases x 2
-   subjects x 3 attempts = 360 attempts and must stay `observed_ok`.
+   hex-encoded to expose byte-level drift. The campaign explores 60 cases once
+   per subject (120 search attempts) and confirms the deterministic control
+   sample of 6 inputs with 3 attempts per subject (36 confirmation attempts, so
+   reports show `planned=6 ok=6 attempts=36` and `explored=60 search_attempts=120`)
+   and must stay `observed_ok`.
 
 `dogfood_tests.blood` runs both loops as part of `blood test`:
 
@@ -65,7 +68,7 @@ Expected results:
 | `compare --recorded inventario.json` | `1` | `needs_decision` | `planned=2`, `ok=1`, `needs_decision=1`, `attempts=18` |
 | `compare --recorded descuentos.json` | `1` | `needs_decision` | `planned=2`, `ok=1`, `needs_decision=1`, `attempts=12` |
 | `compare --recorded errores.json` | `3` | `inconclusive` | `planned=3`, `inconclusive=2`, `needs_decision=1`, `attempts=18` |
-| `compare --old canon_ref --new canon_cur ...` | `0` | `observed_ok` | `planned=60`, `ok=60`, `violation=0`, `attempts=360` |
+| `compare --old canon_ref --new canon_cur ...` | `0` | `observed_ok` | `planned=6`, `ok=6`, `violation=0`, `attempts=36`; coverage `tried=6`, `explored=60`, `search_attempts=120` |
 
 Every report carries a `run_id` and `evidence_id`; the referenced evidence can
 be inspected and replayed without executing subjects:

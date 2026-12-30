@@ -189,12 +189,34 @@ priv fn all_recording_cases_have_rules(rec: Recording, table: ExpectationTable) 
     true
 }
 
+priv fn is_unreproduced_case(id: str, ids: [str]) -> bool {
+    for u in ids {
+        if u == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_unreproduced_ids(rec: Recording, ids: [str]) -> bool {
+    for u in ids {
+        let found = for c in rec.cases {
+            if c.id == u { break true }
+        } else { false }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
 // Observation-only replay: reconstructs the raw classification from the recorded attempts.
 priv fn replay_from_raw_common(
     run_id: str,
     raw_json: str,
     skipped_override: Option<u64>,
     fixture_origin: bool,
+    unreproduced: [str],
 ) -> ReplayResult fails { RecordingError } {
     if !is_valid_id(run_id) {
         fail rec_err("invalid run_id '$run_id'")
@@ -216,7 +238,16 @@ priv fn replay_from_raw_common(
     }
     let is_verification = parse_verification_recording(raw_json).is_some()
     let rec = recording_with_skipped(move parsed, skipped)
-    let outcomes: Vec<CaseOutcome> = [evaluate_case(c) for c in rec.cases]
+    let outcomes: Vec<CaseOutcome> = []
+    for c in rec.cases {
+        let o = evaluate_case(c)
+        // Ficha 025 (E049): unreproduced exploration findings stay inconclusive.
+        if is_unreproduced_case(o.case_id, unreproduced) {
+            outcomes.push(force_outcome_inconclusive(o))
+        } else {
+            outcomes.push(o)
+        }
+    }
     // A01/M09: finalize (contradictions included) BEFORE building summaries/details
     let comparison = finalize_comparison(rec.scope, rec.domain, rec.policy, move outcomes, rec.skipped)
     let details: Vec<EvaluatedCase> = []
@@ -243,7 +274,7 @@ priv fn replay_from_raw_common(
 }
 
 priv fn replay_from_raw(run_id: str, raw_json: str) -> ReplayResult fails { RecordingError } {
-    replay_from_raw_common(run_id, raw_json, .None, false)?
+    replay_from_raw_common(run_id, raw_json, .None, false, [])?
 }
 
 // R8: a sibling recording_meta/1 next to an imported --recorded file is untrusted
@@ -266,7 +297,16 @@ priv fn replay_from_raw_observation_with_meta(
         .None => false,
     }
     let campaign: Option<CampaignEvidence> = if campaign_ok { meta.campaign.clone() } else { .None }
-    let rep = replay_from_raw_common(run_id, raw_json, .Some(meta.skipped), fixture)?
+    let unreproduced = meta.unreproduced_cases.clone()
+    if unreproduced.len() > 0 {
+        let rec_check = try { parse_recording(raw_json)? } catch {
+            RecordingError { .. } => fail rec_err("unreproduced metadata requires recording/1 evidence")
+        }
+        if !validate_unreproduced_ids(rec_check, unreproduced) {
+            fail rec_err("unreproduced metadata references an unknown case")
+        }
+    }
+    let rep = replay_from_raw_common(run_id, raw_json, .Some(meta.skipped), fixture, unreproduced)?
     rep.comparison.coverage = campaign
     rep
 }
@@ -279,6 +319,7 @@ priv fn replay_from_raw_with_table_env(
     table: ExpectationTable,
     fixture_origin: bool,
     skipped_override: Option<u64>,
+    unreproduced: [str],
 ) -> ReplayResult fails { RecordingError } {
     if !is_valid_id(run_id) {
         fail rec_err("invalid run_id '$run_id'")
@@ -295,7 +336,16 @@ priv fn replay_from_raw_with_table_env(
     if rec.cases.len() + rec.skipped > MAX_REPORT_COUNT {
         fail rec_err("recording planned count exceeds report/1 limit")
     }
-    let base = evaluate_recording(rec)
+    let base_outcomes: Vec<CaseOutcome> = []
+    for c in rec.cases {
+        let o = evaluate_case(c)
+        if is_unreproduced_case(o.case_id, unreproduced) {
+            base_outcomes.push(force_outcome_inconclusive(o))
+        } else {
+            base_outcomes.push(o)
+        }
+    }
+    let base = finalize_comparison(rec.scope, rec.domain, rec.policy, base_outcomes, rec.skipped)
     let judged = judge_evaluated_comparison(base, rec.cases, table)
     let summaries = summarize_evaluated(rec.cases, judged.comparison, judged.details)
     let applied: u64 = 0
@@ -321,7 +371,7 @@ priv fn replay_from_raw_with_table(
     raw_json: str,
     table: ExpectationTable,
 ) -> ReplayResult fails { RecordingError } {
-    replay_from_raw_with_table_env(run_id, raw_json, table, false, .None)?
+    replay_from_raw_with_table_env(run_id, raw_json, table, false, .None, [])?
 }
 
 priv fn replay_from_raw_with_meta(
@@ -364,7 +414,19 @@ priv fn replay_from_raw_with_meta(
         .None => false,
     }
     let campaign: Option<CampaignEvidence> = if campaign_ok { meta.campaign.clone() } else { .None }
-    let rep = replay_from_raw_with_table_env(run_id, raw_json, table, fixture_origin, skipped_override)?
+    let unreproduced = meta.unreproduced_cases.clone()
+    if unreproduced.len() > 0 {
+        let .Some(rec_check) = parse_any_evidence_recording(raw_json) else {
+            fail rec_err("unreproduced metadata requires valid recording evidence")
+        }
+        if is_verification {
+            fail rec_err("unreproduced metadata is not valid for verification evidence")
+        }
+        if !validate_unreproduced_ids(rec_check, unreproduced) {
+            fail rec_err("unreproduced metadata references an unknown case")
+        }
+    }
+    let rep = replay_from_raw_with_table_env(run_id, raw_json, table, fixture_origin, skipped_override, unreproduced)?
     rep.comparison.coverage = campaign
     rep
 }
