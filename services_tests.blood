@@ -549,6 +549,45 @@ test "f03_explain_cli_reports_service_result_and_rejects_unknown_case" {
     }
 }
 
+test "f03_explain_rejects_verification_evidence_without_trusted_rule_coverage" {
+    provide { std.os.Libc, std.sys.Host } {
+        let ver_one = "{\"format\":\"verification/1\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"subject\":\"s1\",\"cases\":[{\"id\":\"c1\",\"input\":{\"initial\":10},\"attempts\":[{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}},{\"kind\":\"value\",\"value\":{\"stock\":4}}]}]}"
+        let ver_file = "target/test_f03_explain_ver.json"
+        std.sys.write_text(ver_file, ver_one)?
+        let recorded = dispatch_cli([
+            "explain", "--recorded", ver_file.clone(),
+            "--case", "c1", "--format", "json",
+        ])
+        assert recorded.exit_code == EXIT_REJECTED
+        assert recorded.stderr.contains("verification/1")
+
+        let store = "target/test_f03_explain_ver_store"
+        let run_id = "run_f03_explain_ver"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let meta = serialize_recording_meta(RecordingMeta {
+            store_env: .FixtureDemo
+            active_rules: []
+            skipped: 0
+        })
+        let ev_id = make_bounded_id("ev", "$ver_one|$meta|")
+        store_put_evidence_bundle(store, ev_id, EvidenceBundleInput {
+            payload_json: ver_one
+            meta_json: meta
+            witness_opt: .None
+        })?
+        assert ensure_fixture_evidence_store_marker(store)
+        store_put_run_reference(store, run_id, ev_id)?
+        let from_store = dispatch_cli([
+            "explain", "--store", store.clone(), "--run", run_id,
+            "--case", "c1", "--fixture-demo", "--format", "json",
+        ])
+        assert from_store.exit_code == EXIT_REJECTED
+        assert from_store.stderr.contains("verification/1")
+        let _ = try std.sys.Fs.remove_tree(store)
+        let _ = try std.sys.Fs.remove(ver_file)
+    }
+}
+
 test "f03_verify_behavior_service_runs_shared_verification" {
     provide { std.os.Libc, std.sys.Host } {
         let store = "target/test_f03_services_store"

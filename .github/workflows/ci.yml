@@ -111,7 +111,8 @@ jobs:
           python3 -m json.tool "${smoke_dir}/ci-e019.json" >/dev/null
           grep -q '"source":"trusted_run"' "${smoke_dir}/ci-e020.json"
 
-          dogfood_store="$(mktemp -d)"
+          dogfood_store="${smoke_dir}/dogfood_store"
+          mkdir -m 700 "${dogfood_store}"
           set +e
           ./target/axiom compare --recorded tests/fixtures/errores.json --store "${dogfood_store}" --fixture-demo --format json > "${smoke_dir}/ci-dogfood-errores.json"
           rc_err=$?

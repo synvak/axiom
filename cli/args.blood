@@ -9,7 +9,7 @@ pub struct CliOutcome {
 }
 
 pub fn help_text() -> str {
-    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two registered subjects or a recorded evidence file\n  inspect   Read stored evidence metadata, coverage and limitations without re-execution\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
+    "axiom — local differential behavior & intent verification engine\n\nUsage:\n  axiom <command> [options]\n\nCommands:\n  compare   Compare two registered subjects or a recorded evidence file\n  inspect   Read stored evidence metadata, coverage and limitations without re-execution\n  replay    Reconstruct a recorded or stored run without spawning processes\n  resolve   Inspect unresolved questions and emit a draft proposal/1\n  explain   Explain a case's partitions, signature, diff path and counterexample availability\n  verify    Verify active intent rules against a registered subject\n  confirm-fixture  Confirm a proposal into a fixture-demo store (requires --fixture-demo)\n  help      Show this help message\n\nOptions:\n  -h, --help      Show help without executing subjects\n  -V, --version   Show version and supported profiles\n"
 }
 
 pub fn version_text() -> str {
@@ -1566,9 +1566,6 @@ priv fn handle_resolve(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     }
 }
 
-// R11/M03: read-only inspection of a private stored evidence bundle (no process spawn).
-// Validates the run reference, integrity digest and evidence-id binding, then reports
-// metadata, coverage and limitations.
 priv fn handle_explain(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     let recorded_path: Option<str> = .None
     let store_root: Option<str> = .None
@@ -1664,6 +1661,9 @@ priv fn handle_explain(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             StoreError { message, .. } => return rejected("cannot read recording file: $message")
             RecordingError { message } => return rejected("invalid recording: $message")
         }
+        if loaded.is_verification {
+            return rejected("explain --recorded requires recording/1 evidence (verification/1 is single-subject)")
+        }
         let meta_fixture = match loaded.meta {
             .Some(m) => m.store_env == .FixtureDemo
             .None => false
@@ -1703,6 +1703,10 @@ priv fn handle_explain(args: [str]) -> CliOutcome needs { std.sys.Fs } {
 
     let .Some(rec) = parse_any_evidence_recording(raw) else {
         return rejected("invalid recording")
+    }
+    let is_verification = parse_verification_recording(raw).is_some()
+    if is_verification && !verification_rules_cover(rec, active_table) {
+        return rejected("verification/1 evidence requires trusted decision-store active rules applicable to every case")
     }
     let comp = compare_implementations(CompareImplementationsRequest {
         recording: rec
@@ -1776,6 +1780,9 @@ priv fn handle_explain(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     }
 }
 
+// R11/M03: read-only inspection of a private stored evidence bundle (no process spawn).
+// Validates the run reference, integrity digest and evidence-id binding, then reports
+// metadata, coverage and limitations.
 priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     let store_root: Option<str> = .None
     let run_id_opt: Option<str> = .None
