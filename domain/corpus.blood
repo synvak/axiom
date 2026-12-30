@@ -785,7 +785,9 @@ priv fn collect_remove_values(
                 if out.len() >= cap {
                     break
                 }
-                collect_remove_values(b, v, depth, cap, mut out)
+                if validate_against_domain(b, v) {
+                    collect_remove_values(b, v, depth, cap, mut out)
+                }
             }
         }
         _ => {}
@@ -869,7 +871,9 @@ priv fn collect_repeat_values(
                 if out.len() >= cap {
                     break
                 }
-                collect_repeat_values(br, v, depth, cap, mut out)
+                if validate_against_domain(br, v) {
+                    collect_repeat_values(br, v, depth, cap, mut out)
+                }
             }
         }
         _ => {}
@@ -961,7 +965,9 @@ priv fn collect_reorder_values(
                 if out.len() >= cap {
                     break
                 }
-                collect_reorder_values(br, v, depth, cap, mut out)
+                if validate_against_domain(br, v) {
+                    collect_reorder_values(br, v, depth, cap, mut out)
+                }
             }
         }
         _ => {}
@@ -1094,7 +1100,9 @@ priv fn collect_mix_values(
                 if out.len() >= cap {
                     break
                 }
-                collect_mix_values(br, a, b, depth, cap, mut out)
+                if validate_against_domain(br, a) && validate_against_domain(br, b) {
+                    collect_mix_values(br, a, b, depth, cap, mut out)
+                }
             }
         }
         _ => {}

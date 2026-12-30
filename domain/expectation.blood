@@ -994,7 +994,7 @@ pub fn campaign_matches_recording(
                 for rc in rec.cases {
                     match case_id_index(rc.id) {
                         .Some(ci) => {
-                            if rc.id != "case_${ci}" || ci >= c.target {
+                            if rc.id != "case_${ci}" || ci >= explored {
                                 return false
                             }
                             if ci < b.tested {

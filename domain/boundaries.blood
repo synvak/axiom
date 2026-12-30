@@ -218,24 +218,28 @@ priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<Bound
                 let max_prev = repeat_pattern(a_units, max_len - 1u64)
                 bc_push(mut out, mut seen, mut truncated, "${path}:str/max-1", Value.Str(move max_prev), cap)
             }
-            let weird_len = if min_len == 0u64 {
-                if max_len >= 1u64 { 1u64 } else { 0u64 }
-            } else {
+            // REV-027-M02: sample enough characters to cover every rare ASCII/control
+            // and multibyte Unicode class whenever the allowed length permits it.
+            let sample_len = if min_len > 8u64 {
                 min_len
+            } else if max_len < 8u64 {
+                max_len
+            } else {
+                8u64
             }
             let ascii_weird: [str] = ["\"", "\\", "\n", "\t", "\u{0001}", "\u{001f}", "\u{007f}", "a"]
-            let weird_text = repeat_pattern(ascii_weird, weird_len)
+            let weird_text = repeat_pattern(ascii_weird, sample_len)
             bc_push(mut out, mut seen, mut truncated, "${path}:str/weird", Value.Str(move weird_text), cap)
             let quote_units: [str] = ["\""]
-            let quoted_text = repeat_pattern(quote_units, weird_len)
+            let quoted_text = repeat_pattern(quote_units, sample_len)
             bc_push(mut out, mut seen, mut truncated, "${path}:str/weird-quotes", Value.Str(move quoted_text), cap)
-            match unicode_weird_value(weird_len) {
+            match unicode_weird_value(sample_len) {
                 .Some(u) => {
                     bc_push(mut out, mut seen, mut truncated, "${path}:str/weird-unicode", Value.Str(move u), cap)
                 }
                 .None => {}
             }
-            if max_len > weird_len && max_len <= 16u64 {
+            if max_len > sample_len && max_len <= 16u64 {
                 let weird_max = repeat_pattern(ascii_weird, max_len)
                 bc_push(mut out, mut seen, mut truncated, "${path}:str/weird-max", Value.Str(move weird_max), cap)
             }
@@ -277,21 +281,35 @@ priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<Bound
                 let second_val = if has_second { item_plan[1].value.clone() } else { Value.Null }
                 let has_last = item_plan.len() > 2u64
                 let last_val = if has_last { item_plan[item_plan.len() - 1u64].value.clone() } else { Value.Null }
+                let overflow = false
                 for len in lengths {
-                    if out.len() >= cap {
-                        truncated = true
-                        break
+                    if !overflow {
+                        let base = array_fill(first_val, len)
+                        let b1 = false
+                        bc_push(mut out, mut seen, mut b1, "${path}:array[len=${len}]/base", base, cap)
+                        if b1 {
+                            overflow = true
+                        }
+                        if has_second && !overflow {
+                            let mixed = array_pair_pattern(first_val, second_val, len)
+                            let b2 = false
+                            bc_push(mut out, mut seen, mut b2, "${path}:array[len=${len}]/pair", mixed, cap)
+                            if b2 {
+                                overflow = true
+                            }
+                        }
+                        if has_last && len >= 2u64 && !overflow {
+                            let maxed = array_fill(last_val, len)
+                            let b3 = false
+                            bc_push(mut out, mut seen, mut b3, "${path}:array[len=${len}]/last", maxed, cap)
+                            if b3 {
+                                overflow = true
+                            }
+                        }
                     }
-                    let base = array_fill(first_val, len)
-                    bc_push(mut out, mut seen, mut truncated, "${path}:array[len=${len}]/base", base, cap)
-                    if has_second {
-                        let mixed = array_pair_pattern(first_val, second_val, len)
-                        bc_push(mut out, mut seen, mut truncated, "${path}:array[len=${len}]/pair", mixed, cap)
-                    }
-                    if has_last && len >= 2u64 {
-                        let maxed = array_fill(last_val, len)
-                        bc_push(mut out, mut seen, mut truncated, "${path}:array[len=${len}]/last", maxed, cap)
-                    }
+                }
+                if overflow {
+                    truncated = true
                 }
             } else {
                 truncated = true
@@ -328,27 +346,97 @@ priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<Bound
                 bc_push(mut out, mut seen, mut truncated, "${path}/obj:min", min_obj, cap)
                 let max_obj = build_extreme_object(props, 1u64)
                 bc_push(mut out, mut seen, mut truncated, "${path}/obj:max", max_obj, cap)
-                // Deterministic lexicographic product fills pairwise option combinations.
+                let overflow = false
+                // REV-027-B01: univariate sweep first so every property's own boundaries
+                // are represented before the candidate cap can be filled.
+                for pi in 0..props.len() {
+                    if overflow {
+                        break
+                    }
+                    for oi in 0..options[pi].len() {
+                        if overflow {
+                            break
+                        }
+                        let indices: Vec<u64> = []
+                        for k in 0..props.len() {
+                            if k == pi {
+                                indices.push(oi)
+                            } else {
+                                indices.push(0u64)
+                            }
+                        }
+                        let label = boundary_object_labels(props, options, indices, path)
+                        let obj = build_boundary_object(props, options, indices)
+                        let bucket = false
+                        bc_push(mut out, mut seen, mut bucket, label, obj, cap)
+                        if bucket {
+                            overflow = true
+                        }
+                    }
+                }
+                // REV-027-B01: deterministic pairwise combinations second.
+                for i in 0..props.len() {
+                    if overflow {
+                        break
+                    }
+                    let j = i + 1u64
+                    while j < props.len() && !overflow {
+                        for oi in 0..options[i].len() {
+                            if overflow {
+                                break
+                            }
+                            for oj in 0..options[j].len() {
+                                if overflow {
+                                    break
+                                }
+                                let indices: Vec<u64> = []
+                                for k in 0..props.len() {
+                                    if k == i {
+                                        indices.push(oi)
+                                    } else if k == j {
+                                        indices.push(oj)
+                                    } else {
+                                        indices.push(0u64)
+                                    }
+                                }
+                                let label = boundary_object_labels(props, options, indices, path)
+                                let obj = build_boundary_object(props, options, indices)
+                                let bucket = false
+                                bc_push(mut out, mut seen, mut bucket, label, obj, cap)
+                                if bucket {
+                                    overflow = true
+                                }
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+                if overflow {
+                    truncated = true
+                }
+                // Remaining mixed-radix product fills any capacity left, bounded and
+                // marking truncation only when a new unique candidate overflows the cap.
                 let indices: Vec<u64> = []
                 for _ in 0..props.len() {
                     indices.push(0u64)
                 }
-                let running = true
                 let iterations: u64 = 0
                 let iteration_limit = cap * 8u64 + 32u64
-                while running {
-                    if out.len() >= cap {
-                        truncated = true
-                        break
-                    }
+                while !overflow {
                     if iterations >= iteration_limit {
                         truncated = true
                         break
                     }
+                    iterations += 1u64
                     let label = boundary_object_labels(props, options, indices, path)
                     let obj = build_boundary_object(props, options, indices)
-                    bc_push(mut out, mut seen, mut truncated, label, obj, cap)
-                    // increment mixed radix, last property fastest
+                    let bucket = false
+                    bc_push(mut out, mut seen, mut bucket, label, obj, cap)
+                    if bucket {
+                        truncated = true
+                        overflow = true
+                        break
+                    }
                     let carry = true
                     let pos: u64 = props.len()
                     while carry && pos > 0u64 {
