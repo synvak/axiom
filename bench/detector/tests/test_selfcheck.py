@@ -6,6 +6,7 @@ Run from `producto/`:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -20,9 +21,16 @@ from lib.common import (
     ensure_sealed_outside_workspace,
     run_capture,
     sha256_file,
+    sha256_tree,
 )
 from lib.join import build_report, markdown_report, validate_comparison
-from lib.methods import behave_spec_dir, comparison_key, detected_from_status, subject_timeout
+from lib.methods import (
+    behave_spec_dir,
+    comparison_key,
+    detected_from_status,
+    differences_observed,
+    subject_timeout,
+)
 from lib.mutations import (
     classify_test_output,
     evaluate_candidate_in_worker,
@@ -353,6 +361,128 @@ class E044ComparisonKeyTest(unittest.TestCase):
         self.assertIn("(parcial)", md)
         self.assertIn("Summary by repo", md)
 
+    def _two_change_fixture(self) -> tuple[dict, dict]:
+        manifest = self._manifest()
+        manifest["changes"].append({
+            "id": "gron-02",
+            "repo": "gron",
+            "original_sha256": "orig-hash-2",
+            "changed_sha256": "changed-hash-2",
+            "diff_sha256": "diff-hash-2",
+        })
+        truth = self._truth()
+        truth["changes"].append({
+            "id": "gron-02",
+            "repo": "gron",
+            "truth": "breaking",
+            "diff_sha256": "diff-hash-2",
+            "binary_sha256": "changed-hash-2",
+            "mutation": {"kind": "int", "file": "main.go", "line": 20},
+        })
+        return manifest, truth
+
+    def test_multiseed_missing_change_rows_stay_in_denominator(self) -> None:
+        manifest, truth = self._two_change_fixture()
+        change1, change2 = manifest["changes"]
+        key1_42 = comparison_key(change1, manifest["repos"]["gron"], manifest["budget"])
+        key2_42 = comparison_key(change2, manifest["repos"]["gron"], manifest["budget"])
+        key1_43 = comparison_key(change1, manifest["repos"]["gron"], {**manifest["budget"], "seed": 43})
+        rows = [
+            {"method": "axiom_current", "change_id": "gron-01", "seed": 42, "comparison_key": key1_42, "detected": True, "confirmed": True, "status": "needs_decision", "seconds": 1.0},
+            {"method": "axiom_current", "change_id": "gron-02", "seed": 42, "comparison_key": key2_42, "detected": False, "confirmed": False, "status": "observed_ok", "seconds": 1.0},
+            {"method": "axiom_current", "change_id": "gron-01", "seed": 43, "comparison_key": key1_43, "detected": True, "confirmed": True, "status": "needs_decision", "seconds": 1.0},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            report = build_report(
+                manifest,
+                {
+                    "format": "axiom-detector-bench-results/1",
+                    "methods": ["axiom_current"],
+                    "evaluation_seeds": [42, 43],
+                    "results": rows,
+                },
+                truth,
+                Path(td),
+                {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+            )
+        vm = report["multiseed"]["by_method"]["axiom_current"]
+        self.assertEqual(vm["seeds_used"], 2)
+        by_seed = {r["seed"]: r for r in vm["by_seed"]}
+        self.assertEqual(by_seed[43]["breaking"], 2)
+        self.assertEqual(by_seed[43]["breaking_detected"], 1)
+        self.assertEqual(by_seed[43]["detection_rate_pct"], 50.0)
+        self.assertEqual(vm["detection_rate_mean_pct"], 50.0)
+        self.assertEqual(report["e044"]["annulled_count"], 0)
+
+    def test_multiseed_annulments_count_against_comparisons_checked(self) -> None:
+        manifest, truth = self._two_change_fixture()
+        rows = [
+            {
+                "method": "axiom_current",
+                "change_id": change["id"],
+                "seed": seed,
+                "comparison_key": "bad-inputs",
+                "detected": True,
+                "confirmed": True,
+                "status": "needs_decision",
+                "seconds": 1.0,
+            }
+            for seed in (42, 43)
+            for change in manifest["changes"]
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            report = build_report(
+                manifest,
+                {
+                    "format": "axiom-detector-bench-results/1",
+                    "methods": ["axiom_current"],
+                    "evaluation_seeds": [42, 43],
+                    "results": rows,
+                },
+                truth,
+                Path(td),
+                {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+            )
+        self.assertEqual(report["e044"]["changes_checked"], 2)
+        self.assertEqual(report["e044"]["comparisons_checked"], 4)
+        self.assertEqual(report["e044"]["annulled_count"], 4)
+        self.assertIn("change/seed comparisons checked = 4", markdown_report(report))
+
+    def test_neutral_confirmed_without_official_verdict_is_false_alarm(self) -> None:
+        manifest = self._manifest()
+        truth = self._truth()
+        truth["changes"][0]["truth"] = "neutral"
+        truth["changes"][0].pop("mutation", None)
+        change = manifest["changes"][0]
+        key = comparison_key(change, manifest["repos"]["gron"], manifest["budget"])
+        row = {
+            "method": "axiom_current",
+            "change_id": "gron-01",
+            "seed": 42,
+            "comparison_key": key,
+            "detected": None,
+            "confirmed": True,
+            "status": "inconclusive",
+            "counts": {"needs_decision": 1, "violation": 0, "planned": 100, "skipped": 74},
+            "seconds": 1.0,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            report = build_report(
+                manifest,
+                {"format": "axiom-detector-bench-results/1", "methods": ["axiom_current"], "results": [row]},
+                truth,
+                Path(td),
+                {"truth_sha256": "t", "results_sha256": "r", "manifest_sha256": "m", "manifest_truth_sha256": "t"},
+            )
+        cell = report["changes"][0]["methods"]["axiom_current"]
+        self.assertEqual(cell["class"], "falsa_alarma")
+        self.assertEqual(cell["verdict_class"], "sin_veredicto")
+        mm = report["metrics"]["axiom_current"]
+        self.assertEqual(mm["false_alarms"], 1)
+        self.assertEqual(mm["neutral_with_verdict"], 0)
+        self.assertEqual(mm["no_verdict"], 0)
+        self.assertEqual(mm["verdict_no_verdict"], 1)
+
     def test_multiseed_audit_reports_per_seed_range(self) -> None:
         manifest = self._manifest()
         change = manifest["changes"][0]
@@ -434,13 +564,20 @@ class BenchContractTest(unittest.TestCase):
     def test_subject_timeout_is_shared_margin(self) -> None:
         self.assertEqual(subject_timeout({"budget": {"per_call_timeout_s": 2}}), 1.75)
 
+    def test_differences_observed_rejects_booleans(self) -> None:
+        self.assertEqual(differences_observed({"needs_decision": True, "violation": False}), 0)
+        self.assertEqual(differences_observed({"needs_decision": 2, "violation": 1}), 3)
+        self.assertEqual(differences_observed(None), 0)
+
     def test_wrapper_reports_hashes_and_rejects_bad_protocol(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             wrapper = build_subjectwrap(Path(td))
+            env = {"AXIOM_BENCH_SANDBOX": td}
             rc, out, err, _ = run_capture(
                 [str(wrapper), "--timeout", "1", "/bin/cat"],
                 stdin='{"args":"","stdin":"hola"}',
                 timeout=5,
+                env=env,
             )
             self.assertEqual(rc, 0, err)
             data = json.loads(out.decode("utf-8"))
@@ -452,6 +589,7 @@ class BenchContractTest(unittest.TestCase):
                 [str(wrapper), "--timeout", "1", "/bin/cat"],
                 stdin="not-json",
                 timeout=5,
+                env=env,
             )
             self.assertNotEqual(rc_bad, 0)
             self.assertEqual(out_bad, b"")
@@ -461,30 +599,120 @@ class BenchContractTest(unittest.TestCase):
                     [str(wrapper), "--timeout", "1", "/bin/pwd"],
                     stdin='{"args":"","stdin":""}',
                     timeout=5,
+                    env=env,
                 )
                 self.assertEqual(rc_pwd, 0)
                 cwds.append(json.loads(out_pwd.decode("utf-8"))["stdout"].strip())
             self.assertNotEqual(cwds[0], cwds[1])
+            self.assertEqual(list(Path(td).glob("axiom-call-*")), [])
+
+    def test_wrapper_payload_truncation_and_invalid_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wrapper = build_subjectwrap(Path(td))
+            env = {"AXIOM_BENCH_SANDBOX": td}
+            payload = json.dumps({"args": "-c 'printf %s hi'", "stdin": ""})
+            rc, out, err, _ = run_capture(
+                [str(wrapper), "--timeout", "1", "/bin/sh"],
+                stdin=json.dumps({"payload": payload}),
+                timeout=5,
+                env=env,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out.decode("utf-8"))["stdout"], "hi")
+
+            big = json.dumps({"args": "-c 'yes | head -c 200001'", "stdin": ""})
+            rc, out, err, _ = run_capture(
+                [str(wrapper), "--timeout", "5", "/bin/sh"],
+                stdin=big,
+                timeout=10,
+                env=env,
+            )
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out.decode("utf-8"))
+            self.assertTrue(data["truncated"])
+            self.assertEqual(len(data["stdout"]), 200000)
+            expected = b"y\n" * 100000 + b"y"
+            self.assertEqual(len(expected), 200001)
+            self.assertEqual(data["stdout_sha256"], hashlib.sha256(expected).hexdigest())
+
+            bad_inputs = [
+                '{"args":null,"stdin":""}',
+                '{"args":"","stdin":null}',
+                json.dumps({"args": "'unterminated", "stdin": ""}),
+            ]
+            for raw in bad_inputs:
+                rc_bad, out_bad, _err_bad, _ = run_capture(
+                    [str(wrapper), "--timeout", "1", "/bin/cat"],
+                    stdin=raw,
+                    timeout=5,
+                    env=env,
+                )
+                self.assertEqual(rc_bad, 2, raw)
+                self.assertEqual(out_bad, b"")
+
+            for argv in (
+                [str(wrapper), "--timeout", "NaN", "/bin/cat"],
+                [str(wrapper), "--timeout", "Inf", "/bin/cat"],
+                [str(wrapper), "--timeout", "-1", "/bin/cat"],
+                [str(wrapper), "--timeout"],
+            ):
+                rc_bad, out_bad, _err_bad, _ = run_capture(
+                    argv,
+                    stdin='{"args":"","stdin":""}',
+                    timeout=5,
+                    env=env,
+                )
+                self.assertEqual(rc_bad, 2, argv)
+                self.assertEqual(out_bad, b"")
 
     def test_wrapper_timeout_and_spawn_error_emit_no_comparable_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             wrapper = build_subjectwrap(Path(td))
+            env = {"AXIOM_BENCH_SANDBOX": td}
+            pidfile = Path(td) / "child.pid"
+            script = f"sleep 30 & echo $! > {pidfile}; wait"
             rc, out, err, _ = run_capture(
-                [str(wrapper), "--timeout", "0.25", "/bin/sleep"],
-                stdin='{"args":"5","stdin":""}',
+                [str(wrapper), "--timeout", "0.25", "/bin/sh"],
+                stdin=json.dumps({"args": f"-c '{script}'", "stdin": ""}),
                 timeout=5,
+                env=env,
             )
             self.assertEqual(rc, 124)
             self.assertEqual(out, b"", "timeout must not emit a value JSON")
             self.assertIn(b"timeout", err.lower())
+            self.assertEqual(list(Path(td).glob("axiom-call-*")), [])
+            self.assertTrue(pidfile.is_file())
+            pid = int(pidfile.read_text(encoding="utf-8").strip())
+            time.sleep(0.2)
+            alive = process_is_alive(pid)
+            if alive:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    alive = False
+            self.assertFalse(alive, "timed-out wrapper child process survived the group kill")
             rc_missing, out_missing, err_missing, _ = run_capture(
                 [str(wrapper), "--timeout", "1", "/nonexistent/axiom-missing-binary"],
                 stdin='{"args":"","stdin":""}',
                 timeout=5,
+                env=env,
             )
             self.assertEqual(rc_missing, 127)
             self.assertEqual(out_missing, b"")
             self.assertTrue(err_missing)
+            self.assertEqual(list(Path(td).glob("axiom-call-*")), [])
+
+    def test_sha256_tree_framing_distinguishes_null_content(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            one = root / "one"
+            two = root / "two"
+            one.mkdir()
+            two.mkdir()
+            (one / "a").write_bytes(b"\x00b\x00")
+            (two / "a").write_bytes(b"")
+            (two / "b").write_bytes(b"")
+            self.assertNotEqual(sha256_tree([one]), sha256_tree([two]))
 
     def test_sealed_guard_rejects_workspace_inside_product_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -111,28 +113,57 @@ func splitArgs(s string) ([]string, error) {
 	return out, nil
 }
 
-func bounded(data []byte) (string, string, bool) {
-	sum := sha256.Sum256(data)
-	truncated := len(data) > maxOutputBytes
-	shown := data
-	if truncated {
-		shown = data[:maxOutputBytes]
+type capture struct {
+	head  bytes.Buffer
+	hash  hash.Hash
+	total int64
+}
+
+func newCapture() *capture {
+	return &capture{hash: sha256.New()}
+}
+
+func (c *capture) Write(p []byte) (int, error) {
+	c.hash.Write(p)
+	c.total += int64(len(p))
+	if room := maxOutputBytes - c.head.Len(); room > 0 {
+		if len(p) <= room {
+			c.head.Write(p)
+		} else {
+			c.head.Write(p[:room])
+		}
 	}
-	text := strings.ToValidUTF8(string(shown), "\uFFFD")
-	return text, hex.EncodeToString(sum[:]), truncated
+	return len(p), nil
+}
+
+func (c *capture) result() (string, string, bool) {
+	text := strings.ToValidUTF8(c.head.String(), "\uFFFD")
+	return text, hex.EncodeToString(c.hash.Sum(nil)), c.total > int64(maxOutputBytes)
 }
 
 func main() {
+	parseTimeout := func(raw string) (float64, bool) {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed <= 0 {
+			return 0, false
+		}
+		return parsed, true
+	}
 	argv := os.Args[1:]
 	timeoutSec := 2.0
 	if v := os.Getenv("AXIOM_BENCH_TIMEOUT"); v != "" {
-		if parsed, err := strconv.ParseFloat(v, 64); err == nil {
-			timeoutSec = parsed
+		parsed, ok := parseTimeout(v)
+		if !ok {
+			fail(2, "wrapper: invalid timeout")
 		}
+		timeoutSec = parsed
 	}
-	if len(argv) >= 2 && argv[0] == "--timeout" {
-		parsed, err := strconv.ParseFloat(argv[1], 64)
-		if err != nil {
+	if len(argv) >= 1 && argv[0] == "--timeout" {
+		if len(argv) < 2 {
+			fail(2, "wrapper: invalid timeout")
+		}
+		parsed, ok := parseTimeout(argv[1])
+		if !ok {
 			fail(2, "wrapper: invalid timeout")
 		}
 		timeoutSec = parsed
@@ -164,15 +195,19 @@ func main() {
 	}
 	rawArgs := ""
 	if v, ok := top["args"]; ok {
-		if err := json.Unmarshal(v, &rawArgs); err != nil {
+		var parsed *string
+		if err := json.Unmarshal(v, &parsed); err != nil || parsed == nil {
 			fail(2, "wrapper: bad input: args/stdin must be strings")
 		}
+		rawArgs = *parsed
 	}
 	rawStdin := ""
 	if v, ok := top["stdin"]; ok {
-		if err := json.Unmarshal(v, &rawStdin); err != nil {
+		var parsed *string
+		if err := json.Unmarshal(v, &parsed); err != nil || parsed == nil {
 			fail(2, "wrapper: bad input: args/stdin must be strings")
 		}
+		rawStdin = *parsed
 	}
 	args, err := splitArgs(rawArgs)
 	if err != nil {
@@ -193,9 +228,10 @@ func main() {
 	cmd.Dir = callDir
 	cmd.Env = []string{"NO_COLOR=1", "LC_ALL=C.UTF-8", "TZ=UTC"}
 	cmd.Stdin = bytes.NewReader([]byte(rawStdin))
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	outCap := newCapture()
+	errCap := newCapture()
+	cmd.Stdout = outCap
+	cmd.Stderr = errCap
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := cmd.Start(); err != nil {
@@ -213,7 +249,10 @@ func main() {
 		if cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
-		<-done
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
 		_ = os.RemoveAll(callDir)
 		fail(124, "wrapper: timeout")
 	}
@@ -229,8 +268,8 @@ func main() {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
 	}
-	stdout, outHash, outTrunc := bounded(outBuf.Bytes())
-	stderr, errHash, errTrunc := bounded(errBuf.Bytes())
+	stdout, outHash, outTrunc := outCap.result()
+	stderr, errHash, errTrunc := errCap.result()
 	result := wrapperOutput{
 		Exit:         exitCode,
 		Stdout:       stdout,
@@ -242,6 +281,7 @@ func main() {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(result); err != nil {
+		_ = os.RemoveAll(callDir)
 		fail(127, "wrapper: output encoding failed: %v", err)
 	}
 }

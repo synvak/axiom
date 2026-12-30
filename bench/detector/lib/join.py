@@ -129,7 +129,11 @@ def build_report(
     all_seeds: set[Any] = {official_seed}
     for by_seed in rows_by_change_seed.values():
         all_seeds.update(by_seed.keys())
+    declared_seeds = results_obj.get("evaluation_seeds", [])
+    if isinstance(declared_seeds, list):
+        all_seeds.update(declared_seeds)
     seed_list = sorted(all_seeds, key=lambda s: (s is None, s))
+    comparisons_checked = len(manifest["changes"]) * len(seed_list)
 
     per_change: list[dict] = []
     annulled: list[dict] = []
@@ -153,6 +157,9 @@ def build_report(
                 continue
             srows = by_seed.get(seed, {})
             if not srows:
+                # Missing rows are kept in the denominator as no-verdict, never
+                # dropped (which would silently inflate multi-seed rates).
+                seed_valid[cid][seed] = True
                 continue
             sinfo = validate_comparison_for_seed(change, srows, manifest, seed)
             seed_valid[cid][seed] = sinfo["valid"]
@@ -251,23 +258,26 @@ def build_report(
             seed_false_alarms = 0
             seed_neutral = 0
             seed_neutral_with_verdict = 0
-            usable = False
+            if not any(
+                m in rows_by_change_seed.get(change["id"], {}).get(seed, {})
+                for change in manifest["changes"]
+            ):
+                continue
             for change in manifest["changes"]:
                 cid = change["id"]
                 by_seed = rows_by_change_seed.get(cid, {})
                 srows = by_seed.get(seed, {})
-                if not srows:
-                    continue
                 if not seed_valid.get(cid, {}).get(seed, False):
-                    info = validate_comparison_for_seed(change, srows, manifest, seed)
-                    if not info["valid"]:
+                    if srows:
+                        info = validate_comparison_for_seed(change, srows, manifest, seed)
+                        if not info["valid"]:
+                            continue
+                    else:
                         continue
                 t = truth_by_id.get(cid)
                 if t is None:
                     continue
                 row = srows.get(m)
-                if row is not None:
-                    usable = True
                 if t["truth"] == "breaking":
                     seed_breaking += 1
                     if row is not None and classify("breaking", row) == "acierto":
@@ -280,8 +290,6 @@ def build_report(
                         seed_false_alarms += 1
                     if row is not None and row.get("detected") is not None:
                         seed_neutral_with_verdict += 1
-            if not usable:
-                continue
             per_seed_rows.append({
                 "seed": seed,
                 "breaking": seed_breaking,
@@ -352,6 +360,7 @@ def build_report(
         "e044": {
             "rule": "two methods compared with different inputs -> comparison annulled",
             "changes_checked": len(per_change),
+            "comparisons_checked": comparisons_checked,
             "annulled_count": len(annulled),
             "annulled": annulled,
         },
@@ -453,8 +462,10 @@ def markdown_report(report: dict) -> str:
         f"(compile-error discards = {report['e043']['compile_error_discarded_total']}, "
         f"unproven-no-oracle-diff discards = {report['e043']['unproven_discarded_total']})."
     )
+    comparisons_checked = report["e044"].get("comparisons_checked", report["e044"]["changes_checked"])
     lines.append(
-        f"- E044: changes checked = {report['e044']['changes_checked']}; annulled comparisons = "
+        f"- E044: changes checked = {report['e044']['changes_checked']}; "
+        f"change/seed comparisons checked = {comparisons_checked}; annulled comparisons = "
         f"**{report['e044']['annulled_count']}**."
     )
     lines.append("")

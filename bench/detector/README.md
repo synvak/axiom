@@ -150,7 +150,9 @@ truth is outside the workspace.
   and annuls every method row of a change when any row carries a
   different/missing key (`reason: inputs_mismatch`); annulled changes are
   excluded from metrics and listed under `e044.annulled`. Duplicate
-  `(change_id, method, seed)` rows are rejected by `join.build_report`.
+  `(change_id, method, seed)` rows are rejected by `join.build_report` and
+  `e044.comparisons_checked` counts every validated `(change_id, seed)` pair
+  (missing rows in a non-official seed stay in the denominator as no-verdict).
   Each row also records `inputs_sha256` as an input-plan fingerprint
   (schema+seed for AXIOM variants; for an incomplete campaign it identifies
   the requested plan, not the executed subset; executed examples for the

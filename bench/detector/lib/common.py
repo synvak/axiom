@@ -171,6 +171,8 @@ def sha256_tree(paths: Sequence[os.PathLike[str] | str]) -> str:
     for rel, path in items:
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
+        h.update(str(path.stat().st_size).encode("ascii"))
+        h.update(b"\0")
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)

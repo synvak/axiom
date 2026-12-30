@@ -45,7 +45,7 @@ def differences_observed(counts: dict | None) -> int:
     total = 0
     for key in ("needs_decision", "violation"):
         val = counts.get(key)
-        if isinstance(val, int) and val > 0:
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
             total += val
     return total
 
