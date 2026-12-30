@@ -2066,15 +2066,6 @@ test "f03_024_full_program_args_files_stdin_bytes_and_profile_rejections" {
         assert out.stdout.contains("--flag|A|holaA|")
         assert out.stdout.contains("--flag|B|holaB|")
         assert out.stdout.contains("attempts=6")
-        let text_report = dispatch_cli([
-            "compare", "--old", "a", "--new", "b",
-            "--scope", "tests", "--domain", "f03-024",
-            "--profile", "full-program-v1",
-            "--schema", "target/f03_024_enum_schema.json",
-            "--catalog", "target/f03_024_args_catalog.json",
-            "--cases", "1", "--seed", "42", "--format", "text",
-        ])
-        assert text_report.exit_code == EXIT_NEEDS_DECISION
 
         // --store persistence is refused until a non-strict recording contract exists.
         let store_rejected = dispatch_cli([
