@@ -3,7 +3,7 @@
   "active": "0.2.7",
   "status": "in_progress",
   "last_verified": "0.2.6",
-  "revision": "main (8366f4a)",
+  "revision": "main (1635c33)",
   "blood_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
   "checks": [
     "F01 (0.0.1-0.1.0) COMPLETE & published as v0.1.0 pre-release (CI green)",
@@ -52,7 +52,8 @@
     "Round 43 (2026-12-30, Ficha 026 multiseed audit): repeated the frozen 0.2.2 detector bench with evaluation seeds 42-46 on isolated workspace 0.2.6-corpus-multiseed (same 50 changes/truth/corpus, results sha256=5157fc8d..., E044 annulled=0). axiom_current confirmed mean 60.5% (min 55.0%, max 67.5%) vs axiom_corpus 77.5% (min 72.5%, max 82.5%), +17.0pp mean, improvement in all 5 seeds (+5..+8 breaking detections per seed), 0/10 false alarms in every seed/method, 10/10 neutrals with verdict; docs/progress/0.2.6-bench-multiseed.md added and 0.2.6-bench.md/0.2.6.md updated. Pending external blind review of the branch.",
     "Round 44 (2026-12-30, Ficha 026 external review R1 + fixes): external blind adversarial review (Gemini 4 Neon Medium via agy) on 0e92587 -> NO APTO 0C/1A/3M/2B (REV-026-A01 preflight budget vs corpus mutation/control-sample mismatch; M01 corpus metadata parser/internal counters + origins not checked against recording; M02 dead attempts guard in collect_text_values with no truncated signal; M03 control-char corpus filenames lost provenance; B01 adapter_lines omitted corpus_fixture.py; B02 compare usage/HANDOFF tag SHA). All fixed with regression tests: corpus_max_added_cases=max_cases when rounds>0 (even empty seeds), control sampling uses max_planned_target reserved by preflight, parser rejects rounds=0+mutated>0 and cases>unique+mutated, corpus_matches_recording enforced in compare --recorded and inspect, extractor caps 4096 attempts/file marks truncated and filters control-char relative paths without empty-reference seeds, join.adapter_lines adds corpus_fixture.py (1154/1179), usage/HANDOFF corrected. Red->green targeted f03_026 6 passed/6 failed -> 12/12; full gate check ok, lint 0, 207/207 Blood tests cold, bench self-checks 33/33; bench reports regenerated with unchanged results hashes (official b6a3bf32..., multiseed 5157fc8d...). Pending external re-review, PR/CI.",
     "Round 45 (2026-12-30, Ficha 026 external re-review R2 + low fix): external blind adversarial re-review (Gemini 4 Neon Medium via agy) on 9373651 -> APTO 0C/0A/0M/1B; all Round 1 findings A01/M01/M02/M03/B01/B02 verified closed by code, tests and black-box; low REV-026-R2-B01 (replay --recorded/--store did not invoke corpus_matches_recording) fixed in branch with closed RecordingError validation in replay_from_raw_observation_with_meta and replay_from_raw_with_meta plus regression assertions in f03_026_imported_corpus_origins_must_exist_in_recording. Full gate green: check ok, lint 0, 207/207 Blood tests cold, bench self-checks 33/33, build ok, metadata 0.2.6. Ready for PR/CI.",
-    "Round 46 (2026-12-30, 0.2.6 closure): PR #21 (Ficha 026/0.2.6, head 3b9f139) CI green (Blood Check/Lint/Test 207 tests cold + Detector Bench Self-Checks 33/33) and merged into main as 8366f4a after external R2 APTO 0C/0A/0M/1B (low REV-026-R2-B01 fixed in 3b9f139); main CI run 52822810470 green. Docs closure updates 0.2.6.md/HANDOFF/current.json/README/CHANGELOG. 0.2.6/Ficha 026 CLOSED."
+    "Round 46 (2026-12-30, 0.2.6 closure): PR #21 (Ficha 026/0.2.6, head 3b9f139) CI green (Blood Check/Lint/Test 207 tests cold + Detector Bench Self-Checks 33/33) and merged into main as 8366f4a after external R2 APTO 0C/0A/0M/1B (low REV-026-R2-B01 fixed in 3b9f139); main CI run 52822810470 green. Docs closure updates 0.2.6.md/HANDOFF/current.json/README/CHANGELOG. 0.2.6/Ficha 026 CLOSED.",
+    "Round 47 (2026-12-30, release v0.2.6): PR #22 (0.2.6 docs closure, ca7f8d1) CI green and merged into main as 1635c33; main CI run 52827117800 green. Annotated tag v0.2.6 on 1635c33 pushed; Release workflow run 52827336195 green (Validate Release Tag, Quality Gate 207/207 tests cold + 33/33 bench self-checks, Package & Publish with release environment approval); immutable pre-release v0.2.6 published with axiom-v0.2.6-linux-x86_64.tar.gz and SHA256SUMS.txt; downloaded archive verified locally (sha256sum -c OK, axiom --version 0.2.6)."
   ],
   "open_questions": [],
   "external_gates": [
@@ -83,7 +84,9 @@
     "Ficha 026 external blind review R1 (Gemini 4 Neon Medium via agy) on 0e92587: NO APTO 0C/1A/3M/2B (REV-026-A01/M01/M02/M03/B01/B02) -> fixed in 9373651 with regression tests",
     "Ficha 026 external blind re-review R2 on 9373651: APTO 0C/0A/0M/1B; low REV-026-R2-B01 (replay corpus-origin validation) fixed in 3b9f139; ready for PR/CI",
     "PR #21 feat/f03-026-corpus-alteration: CI green (Blood Check/Lint/Test 207 tests cold + Detector Bench Self-Checks 33/33) and merged into main as 8366f4a",
-    "main CI run 52822810470 green on 8366f4a (207/207 Blood tests cold + 33 bench self-checks); 0.2.6/Ficha 026 closed"
+    "main CI run 52822810470 green on 8366f4a (207/207 Blood tests cold + 33 bench self-checks); 0.2.6/Ficha 026 closed",
+    "PR #22 docs/f03-close-026 CI green and merged into main as 1635c33; main CI run 52827117800 green",
+    "v0.2.6 release: annotated tag v0.2.6 -> 1635c33; Release run 52827336195 green; immutable pre-release v0.2.6 with axiom-v0.2.6-linux-x86_64.tar.gz and SHA256SUMS.txt (sha256 verified locally, binary reports 0.2.6)"
   ],
-  "next_action": "Publish authorized v0.2.6 release/tag after closure merge, then start Ficha 027 (0.2.7 free text/edges/optionals)."
+  "next_action": "Start Ficha 027 (0.2.7: free text, edges and optionals); redesign detector ideas before 0.2.8."
 }
