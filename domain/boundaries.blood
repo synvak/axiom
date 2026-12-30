@@ -164,7 +164,12 @@ priv fn boundary_object_labels(
     cap_boundary_label(out)
 }
 
-priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<BoundaryCandidate>, bool) {
+priv fn boundary_values(
+    spec: DomainSpec,
+    path_arg: str,
+    cap: u64,
+    in_object: bool,
+) -> (Vec<BoundaryCandidate>, bool) {
     let path = cap_boundary_label(path_arg)
     let out: Vec<BoundaryCandidate> = []
     let seen: Set<str> = Set.new()
@@ -199,9 +204,28 @@ priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<Bound
             }
         }
         .StrEnum { values } => {
-            for i in 0..values.len() {
-                let v = values[i].clone()
-                bc_push(mut out, mut seen, mut truncated, "${path}:enum/${i}", Value.Str(move v), cap)
+            // Ficha 027 correction: inside an object (including nested alternatives
+            // and array items) an enum contributes only its first and last value as
+            // boundaries; the seeded exploration stream covers the interior. Root
+            // enums keep enumerating every value.
+            if in_object {
+                if values.len() > 0u64 {
+                    let first = values[0].clone()
+                    bc_push(mut out, mut seen, mut truncated, "${path}:enum/0", Value.Str(move first), cap)
+                    if values.len() > 1u64 {
+                        let last = values.len() - 1u64
+                        let last_val = values[last].clone()
+                        bc_push(
+                            mut out, mut seen, mut truncated,
+                            "${path}:enum/${last}", Value.Str(move last_val), cap,
+                        )
+                    }
+                }
+            } else {
+                for i in 0..values.len() {
+                    let v = values[i].clone()
+                    bc_push(mut out, mut seen, mut truncated, "${path}:enum/${i}", Value.Str(move v), cap)
+                }
             }
         }
         .StrFree { min_len, max_len } => {
@@ -246,7 +270,7 @@ priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<Bound
         }
         .Array { item, min_items, max_items } => {
             let item_path = "${path}[]"
-            let (item_plan, item_trunc) = boundary_values(item.view(), item_path, cap)
+            let (item_plan, item_trunc) = boundary_values(item.view(), item_path, cap, in_object)
             truncated = truncated || item_trunc
             if item_plan.len() > 0u64 {
                 let lengths: Vec<u64> = []
@@ -328,7 +352,7 @@ priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<Bound
                     })
                 }
                 let prop_path = "${path}.p${pi}"
-                let (sub, sub_trunc) = boundary_values(p.spec, prop_path, cap)
+                let (sub, sub_trunc) = boundary_values(p.spec, prop_path, cap, true)
                 truncated = truncated || sub_trunc
                 for c in sub {
                     prop_options.push(BoundaryOption {
@@ -461,7 +485,7 @@ priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<Bound
         .Alternative { branches } => {
             for bi in 0..branches.len() {
                 let branch_path = "${path}|alt${bi}"
-                let (sub, sub_trunc) = boundary_values(branches[bi], branch_path, cap)
+                let (sub, sub_trunc) = boundary_values(branches[bi], branch_path, cap, in_object)
                 truncated = truncated || sub_trunc
                 for c in sub {
                     bc_push(mut out, mut seen, mut truncated, c.label, c.value, cap)
@@ -473,7 +497,7 @@ priv fn boundary_values(spec: DomainSpec, path_arg: str, cap: u64) -> (Vec<Bound
 }
 
 pub fn boundary_plan(spec: DomainSpec) -> BoundaryPlan {
-    let (raw, raw_trunc) = boundary_values(spec, "$", MAX_BOUNDARY_CANDIDATES)
+    let (raw, raw_trunc) = boundary_values(spec, "$", MAX_BOUNDARY_CANDIDATES, false)
     let out: Vec<BoundaryCandidate> = []
     let seen: Set<str> = Set.new()
     let filtered_trunc = false
