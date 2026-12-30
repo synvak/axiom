@@ -10,6 +10,7 @@ from typing import Any
 
 from .adapters.base import (
     build_fields_schema,
+    build_free_fields_schema,
     build_ideas_probes,
     build_payload_schema,
     extract_change_words,
@@ -129,6 +130,30 @@ def capture_help(binary: str) -> str:
     return (out + err).decode("utf-8", "replace")
 
 
+def prepare_change_inputs(workspace: Path, change: dict, ev_dir: Path) -> dict[str, str]:
+    """Materialize inert help texts for the change variant and return hashes only.
+
+    The benchmark's change inputs are the pinned unified diff plus the captured
+    --help text of the original and changed binaries. The help texts are read
+    by AXIOM as inert files; result metadata records only their hashes.
+    """
+    diff_path = (workspace / change["diff_file"]).resolve()
+    help_old = capture_help(str((workspace / change["original_bin"]).resolve()))
+    help_new = capture_help(str((workspace / change["changed_bin"]).resolve()))
+    help_old_path = ev_dir / "help_old.txt"
+    help_new_path = ev_dir / "help_new.txt"
+    write_text(help_old_path, help_old)
+    write_text(help_new_path, help_new)
+    return {
+        "diff_path": str(diff_path),
+        "diff_sha256": sha256_file(diff_path),
+        "help_old_path": str(help_old_path),
+        "help_new_path": str(help_new_path),
+        "help_old_sha256": sha256_file(help_old_path),
+        "help_new_sha256": sha256_file(help_new_path),
+    }
+
+
 def make_launcher(path: Path, wrapper_bin: Path, binary: Path, timeout_s: float) -> None:
     text = (
         "#!/bin/sh\n"
@@ -182,12 +207,21 @@ def run_axiom_variant(
 
     meta: dict[str, Any] = {"variant": variant}
     corpus_dir: Path | None = None
-    if variant in ("current", "corpus"):
-        schema = build_fields_schema(seed["args_variants"], seed["stdin_samples"])
-        meta.update({"schema_kind": "documented-fields", "args_enum": len(seed["args_variants"]), "stdin_enum": len(seed["stdin_samples"])})
-        if variant == "corpus":
+    change_inputs: dict[str, str] | None = None
+    if variant in ("current", "corpus", "change", "corpus_free"):
+        if variant in ("change", "corpus_free"):
+            schema = build_free_fields_schema(seed["args_variants"])
+            meta.update({"schema_kind": "documented-fields-free", "args_enum": len(seed["args_variants"])})
+        else:
+            schema = build_fields_schema(seed["args_variants"], seed["stdin_samples"])
+            meta.update({
+                "schema_kind": "documented-fields",
+                "args_enum": len(seed["args_variants"]),
+                "stdin_enum": len(seed["stdin_samples"]),
+            })
+        if variant in ("corpus", "change", "corpus_free"):
             if corpus_root is None:
-                raise ValueError("corpus variant requires a corpus root")
+                raise ValueError("corpus/change variant requires a corpus root")
             corpus_dir = (Path(corpus_root) / change["repo"]).resolve()
             if not corpus_dir.is_dir():
                 raise RuntimeError(f"missing materialized corpus directory: {corpus_dir}")
@@ -196,6 +230,13 @@ def run_axiom_variant(
                 "corpus_sha256": sha256_tree([corpus_dir]),
                 "corpus_rounds": corpus_rounds,
                 "corpus_cases_requested": corpus_cases,
+            })
+        if variant == "change":
+            change_inputs = prepare_change_inputs(workspace, change, ev_dir)
+            meta.update({
+                "change_diff_sha256": change_inputs["diff_sha256"],
+                "change_help_old_sha256": change_inputs["help_old_sha256"],
+                "change_help_new_sha256": change_inputs["help_new_sha256"],
             })
     elif variant == "ideas":
         diff_text = (workspace / change["diff_file"]).read_text(encoding="utf-8", errors="replace")
@@ -217,6 +258,12 @@ def run_axiom_variant(
             "corpus_sha256": meta["corpus_sha256"],
             "corpus_rounds": corpus_rounds,
             "corpus_cases": corpus_cases,
+        })
+    if change_inputs is not None:
+        inputs_plan.update({
+            "change_diff_sha256": change_inputs["diff_sha256"],
+            "change_help_old_sha256": change_inputs["help_old_sha256"],
+            "change_help_new_sha256": change_inputs["help_new_sha256"],
         })
     meta["inputs_sha256"] = sha256_json(inputs_plan)
 
@@ -241,6 +288,12 @@ def run_axiom_variant(
             "--corpus", str(corpus_dir),
             "--corpus-rounds", str(corpus_rounds),
             "--corpus-cases", str(corpus_cases),
+        ])
+    if change_inputs is not None:
+        cmd.extend([
+            "--change-diff", change_inputs["diff_path"],
+            "--change-help-old", change_inputs["help_old_path"],
+            "--change-help-new", change_inputs["help_new_path"],
         ])
     rc, out, err, elapsed = run_capture(
         cmd, cwd=workspace, timeout=budget["axiom_deadline_ms"] / 1000.0 + 30.0, env=env,

@@ -16,7 +16,7 @@ import time
 import unittest
 from pathlib import Path
 
-from lib.adapters.base import RepoAdapter, build_ideas_probes, extract_change_words
+from lib.adapters.base import RepoAdapter, build_free_fields_schema, build_ideas_probes, extract_change_words
 from lib.common import (
     count_lines,
     ensure_sealed_outside_workspace,
@@ -25,12 +25,14 @@ from lib.common import (
     sha256_tree,
 )
 from lib.corpus_fixture import materialize
+from lib.evaluate import ALL_METHODS
 from lib.join import adapter_lines, build_report, markdown_report, validate_comparison
 from lib.methods import (
     behave_spec_dir,
     comparison_key,
     detected_from_status,
     differences_observed,
+    prepare_change_inputs,
     subject_timeout,
 )
 from lib.mutations import (
@@ -578,7 +580,74 @@ class CorpusFixtureTest(unittest.TestCase):
                 materialize(workspace, PRODUCT_DIR / "target" / "bad-corpus")
 
 
+class ChangeInputsFixtureTest(unittest.TestCase):
+    def test_prepare_change_inputs_writes_only_hashed_help_text(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td) / "work"
+            ev_dir = workspace / "eval" / "change" / "demo-01"
+            ev_dir.mkdir(parents=True)
+            for name, text in (("original", "Usage: old --help"), ("changed", "Usage: new --help")):
+                binary = workspace / "bins" / name / "demo"
+                binary.parent.mkdir(parents=True)
+                binary.write_text(f"#!/bin/sh\necho '{text}'\n", encoding="utf-8")
+                binary.chmod(0o755)
+            diff = workspace / "changes" / "demo-01.diff"
+            diff.parent.mkdir(parents=True)
+            diff.write_text("--- a\n+++ b\n-old\n+new\n", encoding="utf-8")
+            change = {
+                "id": "demo-01",
+                "original_bin": "bins/original/demo",
+                "changed_bin": "bins/changed/demo",
+                "diff_file": "changes/demo-01.diff",
+                "diff_sha256": sha256_file(diff),
+            }
+            first = prepare_change_inputs(workspace, change, ev_dir)
+            second = prepare_change_inputs(workspace, change, ev_dir)
+            self.assertEqual(first, second)
+            self.assertEqual(first["diff_sha256"], sha256_file(diff))
+            self.assertEqual(first["help_old_sha256"], sha256_file(ev_dir / "help_old.txt"))
+            self.assertEqual(first["help_new_sha256"], sha256_file(ev_dir / "help_new.txt"))
+            self.assertEqual((ev_dir / "help_old.txt").read_text(encoding="utf-8"), "Usage: old --help\n")
+            self.assertEqual((ev_dir / "help_new.txt").read_text(encoding="utf-8"), "Usage: new --help\n")
+            self.assertNotIn("usage", json.dumps(first, sort_keys=True).lower())
+
+    def test_axiom_change_method_is_registered(self) -> None:
+        self.assertIn("axiom_change", ALL_METHODS)
+        self.assertIn("axiom_corpus", ALL_METHODS)
+        self.assertIn("axiom_corpus_free", ALL_METHODS)
+
+    def test_free_fields_schema_opens_stdin_and_keeps_recorded_args(self) -> None:
+        schema = build_free_fields_schema(["--a", "--b"])
+        props = schema["properties"]
+        self.assertEqual(props["args"], {"type": "string", "enum": ["--a", "--b"]})
+        self.assertEqual(props["stdin"], {"type": "string", "minLength": 0, "maxLength": 8192})
+        self.assertEqual(schema["required"], ["args", "stdin"])
+        self.assertFalse(schema["additionalProperties"])
+
+
 class BenchContractTest(unittest.TestCase):
+    def test_axiom_corpus_free_adapter_lines_include_corpus_fixture(self) -> None:
+        fixture_lines = count_lines(DETECTOR_DIR / "lib" / "corpus_fixture.py")
+        self.assertEqual(
+            adapter_lines("axiom_corpus_free", "gron"),
+            adapter_lines("axiom_current", "gron") + fixture_lines,
+        )
+        self.assertEqual(
+            adapter_lines("axiom_corpus_free", "minify"),
+            adapter_lines("axiom_current", "minify") + fixture_lines,
+        )
+
+    def test_axiom_change_adapter_lines_include_corpus_fixture(self) -> None:
+        fixture_lines = count_lines(DETECTOR_DIR / "lib" / "corpus_fixture.py")
+        self.assertEqual(
+            adapter_lines("axiom_change", "gron"),
+            adapter_lines("axiom_current", "gron") + fixture_lines,
+        )
+        self.assertEqual(
+            adapter_lines("axiom_change", "minify"),
+            adapter_lines("axiom_current", "minify") + fixture_lines,
+        )
+
     def test_axiom_corpus_adapter_lines_include_corpus_fixture(self) -> None:
         fixture_lines = count_lines(DETECTOR_DIR / "lib" / "corpus_fixture.py")
         self.assertEqual(

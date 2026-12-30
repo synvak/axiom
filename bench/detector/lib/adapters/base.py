@@ -376,6 +376,26 @@ def build_fields_schema(args_variants: list[str], stdin_samples: list[str]) -> d
     }
 
 
+def build_free_fields_schema(args_variants: list[str]) -> dict:
+    """Open stdin text while keeping recorded CLI args for change-word measurement.
+
+    Change words can only alter free-text fields; the closed enum schema used by
+    the historical methods rejects tokens outside its recorded values. Args stay
+    on their recorded CLI variants because arbitrary shell-like strings are not
+    valid argument lists for the subject wrapper; stdin is the text body whose
+    literals, identifiers and numbers change-word mutation targets.
+    """
+    return {
+        "type": "object",
+        "properties": {
+            "args": {"type": "string", "enum": args_variants},
+            "stdin": {"type": "string", "minLength": 0, "maxLength": MAX_INPUT_BYTES},
+        },
+        "required": ["args", "stdin"],
+        "additionalProperties": False,
+    }
+
+
 class RepoAdapter:
     id: str = ""
     binary_name: str = ""
