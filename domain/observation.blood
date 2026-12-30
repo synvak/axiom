@@ -10,6 +10,32 @@ pub const EXIT_REJECTED: u8 = 4
 pub const EXIT_INTERNAL: u8 = 70
 
 pub const PROFILE_VALUE: str = "strict-int-v1"
+// Ficha 024 / ADR-039: complete-program observation profile (arguments, stdin and files
+// in; exit code, stdout and stderr out as text or bytes).
+pub const PROFILE_FULL_PROGRAM: str = "full-program-v1"
+
+@derive(Copy, Eq, Show)
+pub enum ProgramProfile {
+    StrictIntV1
+    FullProgramV1
+}
+
+pub fn program_profile_tag(profile: ProgramProfile) -> str {
+    match profile {
+        .StrictIntV1 => PROFILE_VALUE
+        .FullProgramV1 => PROFILE_FULL_PROGRAM
+    }
+}
+
+pub fn parse_program_profile(raw: str) -> Option<ProgramProfile> {
+    if raw == PROFILE_VALUE {
+        return .Some(.StrictIntV1)
+    }
+    if raw == PROFILE_FULL_PROGRAM {
+        return .Some(.FullProgramV1)
+    }
+    .None
+}
 pub const LIVE_CAMPAIGN_SCOPE: str = "live"
 pub const LIVE_CAMPAIGN_DOMAIN: str = "ax-domain-1"
 pub const PROFILE_CANON: str = "ax-json-1"

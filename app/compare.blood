@@ -35,6 +35,7 @@ pub struct LiveCampaignConfig {
     pub scope: str
     pub domain: str
     pub schema: Option<Value> = .None
+    pub profile: ProgramProfile = .StrictIntV1
 }
 
 priv fn normalize_binary_digest(digest: Option<str>) -> str {
@@ -118,7 +119,7 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
                     for it in items {
                         match it {
                             .Object(se) => {
-                                check_allowed_keys(se, ["id", "path", "digest"], "catalog subject")?
+                                check_allowed_keys(se, ["id", "path", "digest", "args", "files"], "catalog subject")?
                                 let sid = expect_id_field(se, "id")?
                                 let spath = expect_str_field(se, "path")?
                                 if spath.is_empty() {
@@ -129,10 +130,76 @@ priv fn parse_trusted_catalog(raw: str) -> TrustedCatalog fails { RecordingError
                                     .Some(_) => fail rec_err("catalog subject '$sid' digest must be a string")
                                     .None => .None
                                 }
+                                let sargs: Vec<str> = []
+                                match obj_field(se, "args") {
+                                    .None => {}
+                                    .Some(.Array(items)) => {
+                                        if items.len() > MAX_SUBJECT_ARGS {
+                                            fail rec_err("catalog subject '$sid' exceeds maximum arg count ($MAX_SUBJECT_ARGS)")
+                                        }
+                                        for it in items {
+                                            match it {
+                                                .Str(a) => {
+                                                    if !catalog_arg_valid(a) {
+                                                        fail rec_err("catalog subject '$sid' has an invalid argument")
+                                                    }
+                                                    sargs.push(a.clone())
+                                                }
+                                                _ => fail rec_err("catalog subject '$sid' args must be strings")
+                                            }
+                                        }
+                                    }
+                                    .Some(_) => fail rec_err("catalog subject '$sid' args must be an array")
+                                }
+                                let sfiles: Vec<TrustedFile> = []
+                                match obj_field(se, "files") {
+                                    .None => {}
+                                    .Some(.Array(items)) => {
+                                        if items.len() > MAX_SUBJECT_FILES {
+                                            fail rec_err("catalog subject '$sid' exceeds maximum file count ($MAX_SUBJECT_FILES)")
+                                        }
+                                        let files_total: u64 = 0
+                                        for it in items {
+                                            match it {
+                                                .Object(fe) => {
+                                                    check_allowed_keys(fe, ["path", "content"], "catalog file")?
+                                                    let fpath = expect_str_field(fe, "path")?
+                                                    let fcontent = expect_str_field(fe, "content")?
+                                                    if !valid_catalog_file_path(fpath) {
+                                                        fail rec_err("catalog subject '$sid' has an invalid file path")
+                                                    }
+                                                    if fcontent.len() > MAX_FILE_BYTES {
+                                                        fail rec_err("catalog subject '$sid' file exceeds byte limit")
+                                                    }
+                                                    files_total += fcontent.len()
+                                                    if files_total > MAX_FILES_TOTAL_BYTES {
+                                                        fail rec_err("catalog subject '$sid' files exceed total byte limit")
+                                                    }
+                                                    sfiles.push(TrustedFile { path: move fpath, content: move fcontent })
+                                                }
+                                                _ => fail rec_err("catalog subject '$sid' files must be objects")
+                                            }
+                                        }
+                                        for ai in 0..sfiles.len() {
+                                            for bi in ai + 1..sfiles.len() {
+                                                if catalog_file_paths_conflict(sfiles[ai].path, sfiles[bi].path) {
+                                                    fail rec_err("catalog subject '$sid' has duplicate or conflicting file paths")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .Some(_) => fail rec_err("catalog subject '$sid' files must be an array")
+                                }
                                 if !seen.insert(sid.clone()) {
                                     fail rec_err("duplicate catalog subject '$sid'")
                                 }
-                                out.push(TrustedSubject { id: move sid, binary_path: move spath, expected_digest: move sdig })
+                                out.push(TrustedSubject {
+                                    id: move sid
+                                    binary_path: move spath
+                                    expected_digest: move sdig
+                                    args: move sargs
+                                    files: move sfiles
+                                })
                             }
                             _ => fail rec_err("catalog subject entry must be an object")
                         }
@@ -268,19 +335,20 @@ priv fn serialize_witnesses_json(witnesses: [ReducedWitness], secondary_attempts
     .Some(move json)
 }
 
-priv fn observe_case_live_recorded(
+priv fn observe_case_live_recorded_profile(
     cat: TrustedCatalog,
     subject_ids: [str],
     case_id: str,
     input: Value,
     mut budget: Budget,
     deadline_ns: u64,
+    profile: ProgramProfile,
 ) -> LiveObservedCase needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let series: Vec<SubjectSeries> = []
     for sid in subject_ids {
         let attempts: Vec<Attempt> = []
         for _ in 0..3 {
-            attempts.push(observe_subject_process_until(cat, sid, input, mut budget, deadline_ns))
+            attempts.push(observe_subject_profile_until(cat, sid, input, mut budget, deadline_ns, profile))
         }
         series.push(SubjectSeries { subject: sid.clone(), attempts: move attempts })
     }
@@ -294,6 +362,17 @@ priv fn observe_case_live_recorded(
         recorded: move rc
         outcome: move outcome
     }
+}
+
+priv fn observe_case_live_recorded(
+    cat: TrustedCatalog,
+    subject_ids: [str],
+    case_id: str,
+    input: Value,
+    mut budget: Budget,
+    deadline_ns: u64,
+) -> LiveObservedCase needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    observe_case_live_recorded_profile(cat, subject_ids, case_id, input, mut budget, deadline_ns, .StrictIntV1)
 }
 
 priv fn observe_case_live(
@@ -408,6 +487,11 @@ priv fn run_live_campaign_with_evidence_core(
     // R11/M04: exact cardinality up to the saturation cap. A finite domain with fewer
     // values than requested adjusts the target and proves exhaustion only if every
     // planned unique input is actually generated.
+    let profile = config.profile
+    let policy_tag = program_profile_tag(profile)
+    if collect_evidence && profile == .FullProgramV1 {
+        fail VerifyError { message: "full-program-v1 does not support evidence persistence: recording/1 is strict-int-v1" }
+    }
     let target_info = effective_generation_target(spec, num_cases)
     let target = target_info.0
     let per_case = subject_ids.len() * 3
@@ -496,7 +580,7 @@ priv fn run_live_campaign_with_evidence_core(
             skipped = target - idx
             break
         }
-        let obs = observe_case_live_recorded(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns)
+        let obs = observe_case_live_recorded_profile(pinned_cat, subject_ids, cid, input, mut essential_budget, deadline_ns, profile)
         let outcome = obs.outcome
         let rec_case = obs.recorded
         let case_extra = retained_outcome_bytes(outcome)
@@ -514,9 +598,9 @@ priv fn run_live_campaign_with_evidence_core(
         // R4: witnesses are only generated when evidence was requested; any witness error
         // is diagnostic and never aborts the campaign or loses the primary comparison.
         if !over_after_case && !evidence_over_after && collect_evidence && outcome.category == .NeedsDecision && witness_error.is_none() {
-            if compute_signature(outcome, PROFILE_VALUE) is .Some(sig) {
+            if compute_signature(outcome, policy_tag) is .Some(sig) {
                 let shrunk = shrink_case_events_recorded(spec, outcome.input, sig, MAX_SHRINK_CANDIDATES_PER_FINDING) { cand =>
-                    let red_obs = observe_case_live_recorded(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget, deadline_ns)
+                    let red_obs = observe_case_live_recorded_profile(pinned_cat, subject_ids, "${cid}_witness", cand, mut shrink_budget, deadline_ns, profile)
                     let red_out = red_obs.outcome.clone()
                     (move red_out, .Some(red_obs.recorded))
                 }
@@ -589,10 +673,10 @@ priv fn run_live_campaign_with_evidence_core(
         exhausted: exhausted
         incomplete: incomplete
     }
-    let comparison = finalize_comparison(config.scope, config.domain, PROFILE_VALUE, move outcomes, skipped)
+    let comparison = finalize_comparison(config.scope, config.domain, policy_tag, move outcomes, skipped)
     comparison.coverage = .Some(move campaign)
     let recording_json: Option<str> = if collect_evidence && !recorded_cases.is_empty() {
-        let rj = serialize_recording_json(config.scope, config.domain, PROFILE_VALUE, subject_ids, recorded_cases)
+        let rj = serialize_recording_json(config.scope, config.domain, policy_tag, subject_ids, recorded_cases)
         if rj.len() > MAX_RECORDING_BYTES {
             if witness_error.is_none() {
                 witness_error = .Some("campaign recording exceeds the 16 MiB document limit")

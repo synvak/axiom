@@ -65,7 +65,7 @@ Thank you for your interest in contributing to **AXIOM**.
 
 - **Blood core only:** CLI, domain, application, adapters, and tests are written in Blood. Do not introduce a second core in Rust or Python.
 - **Zero-warning policy:** Every pull request must pass `blood check`, `blood lint` (0 findings), and `blood test` (0 failures, 0 skipped).
-- **Red → Green discipline:** Reproduce the missing behavior or bug with a failing test before implementing the minimal vertical fix.
+- **TDD rule (Red → Green → Refactor):** Before writing production code, write a short behavior/test list and start with a failing test that fails for the expected reason (run `blood test -k <filter>` and record the red evidence in `docs/progress/<version>.md`). Make the minimal vertical change to pass it, then refactor only while the suite is green. Every bug fix or behavior change adds a regression test; keep tests deterministic, offline, one behavior per test, with meaningful negative controls. Never weaken assertions or alter fixtures/budgets to force a green result. The full gate (`blood check`, `blood lint` 0 findings, `blood test` 0 failures/0 skipped) must pass before commit and PR.
 - **Explicit effects:** Keep `domain/` pure (no `Fs`, `Process`, `Clock`, `Env`, or `Stdio`). Pass host services through explicit Blood `needs` clauses.
 - **No silent catches or secret leaks:** Match expected error types explicitly and keep public outputs free of machine paths or secrets.
 - **Conventional Commits:** Use `feat(...)`, `fix(...)`, `chore(...)`, `docs(...)`, `test(...)` with clear scope.
