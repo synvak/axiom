@@ -1,6 +1,6 @@
 namespace axiom
 
-pub const AXIOM_VERSION: str = "0.2.2"
+pub const AXIOM_VERSION: str = "0.2.3"
 
 pub struct CliOutcome {
     pub exit_code: u8
@@ -130,15 +130,17 @@ priv fn resolve_incidents_text(violations: u64, inconclusives: u64, skipped: u64
     std.text.join(parts, "; ")
 }
 
-priv fn evidence_meta_json(
+priv fn evidence_meta_json_campaign(
     env: StoreEnvironment,
     move rules: Vec<ExpectationRule>,
     skipped: u64,
+    campaign: Option<CampaignEvidence>,
 ) -> Option<str> {
     let meta = serialize_recording_meta(RecordingMeta {
         store_env: env
         active_rules: rules
         skipped: skipped
+        campaign: campaign.clone()
     })
     if meta.len() > MAX_RECORDING_BYTES {
         return .None
@@ -147,6 +149,14 @@ priv fn evidence_meta_json(
         return .None
     }
     .Some(move meta)
+}
+
+priv fn evidence_meta_json(
+    env: StoreEnvironment,
+    move rules: Vec<ExpectationRule>,
+    skipped: u64,
+) -> Option<str> {
+    evidence_meta_json_campaign(env, move rules, skipped, .None)
 }
 
 priv fn load_decision_store_for_cli(
@@ -171,7 +181,10 @@ priv fn generation_stderr_note(
     incomplete: bool,
 ) -> str {
     let notes: Vec<str> = []
-    if exhausted {
+    // Only announce the adjusted target when the request was actually shortened; a
+    // campaign whose request equals the finite domain still reports exhausted=yes in
+    // its coverage without cluttering stderr.
+    if exhausted && target < requested {
         notes.push("axiom: generation: proven domain exhaustion; adjusted target=$target (requested=$requested, attempts=$attempts)")
     }
     if incomplete {
@@ -200,6 +213,9 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     let catalog_path: Option<str> = .None
     let cases_opt: Option<u64> = .None
     let seed_opt: Option<u64> = .None
+    let scope_opt: Option<str> = .None
+    let domain_opt: Option<str> = .None
+    let generator_opt: Option<GeneratorKind> = .None
     let max_invocations_opt: Option<u64> = .None
     let deadline_ms_opt: Option<u64> = .None
     let format_opt: Option<str> = .None
@@ -259,6 +275,25 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 return rejected("'--seed' must be between 0 and 4294967295")
             }
             seed_opt = .Some(s)
+            i += 2
+        } else if flag == "--scope" {
+            if scope_opt.is_some() { return rejected("duplicate option '--scope'") }
+            if i + 1 >= args.len() { return rejected("option '--scope' requires a scope id") }
+            scope_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--domain" {
+            if domain_opt.is_some() { return rejected("duplicate option '--domain'") }
+            if i + 1 >= args.len() { return rejected("option '--domain' requires a domain id") }
+            domain_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--generator" {
+            if generator_opt.is_some() { return rejected("duplicate option '--generator'") }
+            if i + 1 >= args.len() { return rejected("option '--generator' requires 'ax-gen-1' or 'ax-gen-2'") }
+            let gv = args[i + 1]
+            let .Some(gk) = parse_generator_kind(gv) else {
+                return rejected("unsupported generator '$gv' (expected 'ax-gen-1' or 'ax-gen-2')")
+            }
+            generator_opt = .Some(gk)
             i += 2
         } else if flag == "--max-invocations" {
             if max_invocations_opt.is_some() { return rejected("duplicate option '--max-invocations'") }
@@ -340,7 +375,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     if recorded_path is .Some(path) {
-        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() {
+        if old_subj.is_some() || new_subj.is_some() || schema_path.is_some() || catalog_path.is_some() || cases_opt.is_some() || seed_opt.is_some() || scope_opt.is_some() || domain_opt.is_some() || generator_opt.is_some() || max_invocations_opt.is_some() || deadline_ms_opt.is_some() {
             return rejected("generation or live-subject flags cannot be combined with '--recorded'")
         }
         let loaded = try { load_recorded_evidence_file(path)? } catch {
@@ -356,6 +391,21 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         let is_verification = loaded.is_verification
         let rec = loaded.rec
         let stored_skipped = if is_verification { 0 } else { rec.skipped }
+        let imported_campaign: Option<CampaignEvidence> = match loaded.meta {
+            .Some(m) => match m.campaign.clone() {
+                .Some(c) => {
+                    // Untrusted sibling metadata is presentation-only and must agree with
+                    // the actual recording (mode, subjects, schema, cases and accounting).
+                    if campaign_matches_recording(c, rec, rec.skipped, false) {
+                        .Some(c)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            .None => .None
+        }
         let meta_fixture = match loaded.meta {
             .Some(m) => m.store_env == .FixtureDemo
             .None => false
@@ -395,6 +445,8 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
             recording: rec
             active_table: active_table.clone()
         }).comparison
+        // Presentation-only: preserve imported campaign coverage if the source metadata had it.
+        res.coverage = imported_campaign.clone()
         let ev_id = if store_opt is .Some(sdir) {
             if read_only_store {
                 // R5: an external approval-source access is strictly read-only; never
@@ -405,7 +457,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                     .Some(table) => table.rules.clone()
                     .None => []
                 }
-                let .Some(meta_json) = evidence_meta_json(env, move rules, stored_skipped) else {
+                let .Some(meta_json) = evidence_meta_json_campaign(env, move rules, stored_skipped, imported_campaign) else {
                     return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
                 }
                 // R3-C01: the immutable evidence id binds both the recording bytes and its
@@ -466,7 +518,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
 
     let .Some(old_id) = old_subj else {
-        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --schema <path> --catalog <path>'")
+        return rejected("compare requires '--recorded <path>' or '--old <id> --new <id> --scope <id> --domain <id> --schema <path> --catalog <path>'")
     }
     let .Some(new_id) = new_subj else {
         return rejected("live compare requires '--new <id>'")
@@ -486,6 +538,10 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
     let spec = try { parse_domain_spec(schema_raw)? } catch {
         DomainError { path, message } => return rejected("invalid domain schema at '$path': $message")
+    }
+    let schema_value = match try parse_strict_json(schema_raw) {
+        .Ok(v) => v
+        .Err(_) => return rejected("invalid domain schema JSON")
     }
 
     let cat_raw = try { read_text_bounded(cp, MAX_JSON_BYTES)? } catch {
@@ -521,6 +577,33 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
     }
     let deadline_ms = deadline_ms_opt ?? MAX_CAMPAIGN_DEADLINE_MS
     let seed = seed_opt ?? 42
+    // Ficha 023 / ADR-019: a live campaign always declares its own scope and domain
+    // version so two projects sharing a store never share a rule by accident.
+    let .Some(scope) = scope_opt else {
+        return rejected("live compare requires '--scope <id>' (own project scope)")
+    }
+    let .Some(domain) = domain_opt else {
+        return rejected("live compare requires '--domain <id>' (domain version id)")
+    }
+    if !is_valid_id(scope) {
+        return rejected("'--scope' must be a valid scope id (1..64 alphanumeric, '_' or '-')")
+    }
+    if !is_valid_id(domain) {
+        return rejected("'--domain' must be a valid domain id (1..64 alphanumeric, '_' or '-')")
+    }
+    let generator = match generator_opt {
+        .Some(g) => g
+        .None => GeneratorKind.AxGen2
+    }
+    let possible = domain_cardinality_saturated(spec)
+    let possible_exact = possible < DOMAIN_CARDINALITY_CAP
+    let schema_sha256 = "sha256:${sha256_hex_str(canonical_json(schema_value))}"
+    let campaign_config = LiveCampaignConfig {
+        generator: generator
+        scope: scope.clone()
+        domain: domain.clone()
+        schema: .Some(schema_value.clone())
+    }
 
     // M-03: validate the decision store and its authority BEFORE observing any subject.
     let env = if fixture_demo { StoreEnvironment.FixtureDemo } else { StoreEnvironment.Production }
@@ -549,10 +632,33 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
         .Some(table) => table.rules.clone()
         .None => []
     }
-    if collect_evidence && evidence_meta_json(env, move preflight_rules, 0).is_none() {
+    let placeholder_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+    let preflight_campaign = CampaignEvidence {
+        generator: .Some(generator_kind_tag(generator))
+        seed: .Some(seed)
+        schema_sha256: .Some(schema_sha256.clone())
+        schema: .Some(schema_value.clone())
+        binaries: [
+            SubjectFingerprint { subject: old_id.clone(), sha256: placeholder_digest.clone() }
+            SubjectFingerprint { subject: new_id.clone(), sha256: placeholder_digest.clone() }
+        ]
+        requested: num_cases
+        target: generation_target
+        tried: 0
+        possible: possible
+        possible_exact: possible_exact
+        exhausted: false
+        incomplete: true
+    }
+    // The placeholder accounts all target cases as skipped so it satisfies the
+    // campaign-metadata consistency invariants checked by the strict parser.
+    if collect_evidence && evidence_meta_json_campaign(env, move preflight_rules, generation_target, .Some(move preflight_campaign)).is_none() {
         return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
     }
-    let live = try { run_live_campaign_with_evidence_configured(spec, cat, [old_id.clone(), new_id.clone()], num_cases, seed, collect_evidence, max_invocations, deadline_ms, MAX_CAMPAIGN_RETAINED_BYTES)? } catch {
+    let live = try { run_live_campaign_with_evidence_configured_campaign(
+        spec, cat, [old_id.clone(), new_id.clone()], num_cases, seed, collect_evidence,
+        max_invocations, deadline_ms, MAX_CAMPAIGN_RETAINED_BYTES, campaign_config,
+    )? } catch {
         VerifyError { message } => return CliOutcome {
             exit_code: EXIT_INCONCLUSIVE
             stdout: ""
@@ -612,7 +718,7 @@ priv fn handle_compare(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pr
                 .Some(t) => t.rules.clone()
                 .None => []
             }
-            let .Some(meta_json) = evidence_meta_json(env, move rules, final_comp.counts.skipped) else {
+            let .Some(meta_json) = evidence_meta_json_campaign(env, move rules, final_comp.counts.skipped, final_comp.coverage) else {
                 return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
             }
             let witness_tag = match live.witnesses_json {
@@ -973,15 +1079,25 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
         expectation_rule_new(c.rule_id, c.rule_scope, c.input, c.expected)
         for c in suite.cases
     ]
-    let verify_meta_json = if read_only_store {
-        ""
-    } else {
-        let .Some(mj) = evidence_meta_json(env, move suite_rules.clone(), 0) else {
+    // Ficha 023: preflight verification metadata before pinning/spawning any subject so
+    // an oversized suite cannot execute work that could never be persisted.
+    let meta_possible = suite.cases.len()
+    if !read_only_store && meta_possible > 0 && is_valid_id(sid) {
+        let zero_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+        let preflight_campaign = CampaignEvidence {
+            binaries: [SubjectFingerprint { subject: sid.clone(), sha256: zero_digest }]
+            requested: meta_possible
+            target: meta_possible
+            tried: 0
+            possible: meta_possible
+            possible_exact: true
+            exhausted: false
+            incomplete: true
+        }
+        if evidence_meta_json_campaign(env, suite_rules.clone(), 0, .Some(preflight_campaign)).is_none() {
             return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
         }
-        mj
     }
-
     let cat_raw = try { read_text_bounded(cp, MAX_JSON_BYTES)? } catch {
         StoreError { message, .. } => return rejected("cannot read catalog file: $message")
     }
@@ -1018,6 +1134,15 @@ priv fn handle_verify(args: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Pro
         VerifyError { message } => return rejected(message)
     }
     let res = ver.comparison
+    // Ficha 023: verification evidence also carries its binary fingerprint and coverage.
+    let verify_meta_json = if read_only_store {
+        ""
+    } else {
+        let .Some(mj) = evidence_meta_json_campaign(env, move suite_rules, 0, res.coverage) else {
+            return rejected("evidence metadata exceeds 16 MiB limit or is invalid")
+        }
+        mj
+    }
 
     // R3-A01: never persist or announce a verification document that its own strict
     // parser cannot read back (depth/size/closed-format limits). An all-skipped campaign
@@ -1875,10 +2000,35 @@ priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
         }
     }
     let source_tag = if meta.store_env == .FixtureDemo { "fixture" } else { "trusted_run" }
+    let campaign_opt: Option<CampaignEvidence> = match meta.campaign.clone() {
+        .Some(c) => {
+            if campaign_matches_recording(c, rec, skipped, is_verification) {
+                .Some(c)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
     let limitations: Vec<str> = ["no_reexecution", "judgment_not_recomputed"]
     if skipped > 0 { limitations.push("partial_coverage") }
     if missing > 0 { limitations.push("missing_attempts") }
     if is_verification && meta.active_rules.len() == 0 { limitations.push("no_active_rules_recorded") }
+    match campaign_opt {
+        .Some(c) => {
+            let not_exhaustive = match c.generator {
+                // Generated campaigns prove exhaustion only when exhausted=yes; anything
+                // else (partial, saturated-cap domain, requested<possible) is nonexhaustive.
+                .Some(_) => !c.exhausted,
+                // Verification campaigns cover their whole suite or are explicitly partial.
+                .None => c.incomplete || c.tried < c.target,
+            }
+            if not_exhaustive {
+                limitations.push("not_exhaustive")
+            }
+        }
+        .None => {}
+    }
 
     if fmt == "json" {
         let subj_vals: Vec<Value> = [Value.Str(s.clone()) for s in rec.subjects]
@@ -1901,6 +2051,10 @@ priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
             ObjectEntry { key: "bytes_verified", value: Value.Bool(true) }
             ObjectEntry { key: "limitations", value: Value.Array(move lim_vals) }
         ]
+        match campaign_opt {
+            .Some(c) => root_entries.push(ObjectEntry { key: "campaign", value: campaign_to_value(c) })
+            .None => {}
+        }
         let json = canonical_json(Value.Object(move root_entries))
         return CliOutcome { exit_code: EXIT_OK, stdout: "${json}\n", stderr: "" }
     }
@@ -1915,6 +2069,10 @@ priv fn handle_inspect(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     out.push_str("AXIOM inspect · run=$safe_run · evidence_id=$safe_ev · mode=$mode · source=$safe_source · bytes_verified=yes\n")
     out.push_str("scope=$safe_scope · domain=$safe_domain · policy=$safe_policy\n")
     out.push_str("coverage: planned=$planned cases=${rec.cases.len()} skipped=$skipped attempts=$attempts missing_attempts=$missing\n")
+    match campaign_opt {
+        .Some(c) => out.push_str(render_coverage_lines(c))
+        .None => {}
+    }
     let safe_subjects = std.text.join(rec.subjects, ", ")
     out.push_str("subjects: ${escape_terminal_text(safe_subjects)}\n")
     let safe_limits = std.text.join(limitations, ", ")

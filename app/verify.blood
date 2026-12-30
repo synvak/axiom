@@ -218,6 +218,7 @@ priv fn verify_subject_live_recorded_configured(
         policy: suite.policy.clone()
         subject: subject_id.clone()
     }
+    let tried = recorded_cases.len()
     // An all-skipped campaign (deadline/retained budget exhausted before the first case)
     // has no observations to persist: signal an empty recording instead of emitting an
     // unparseable verification/1 with zero cases.
@@ -235,8 +236,24 @@ priv fn verify_subject_live_recorded_configured(
         skipped: skipped
     }
     let evaluated = evaluate_recording_with_expectations(recording, table)
+    // Ficha 023: verification evidence carries the verified binary fingerprint and its
+    // own coverage; verification does not generate inputs, so generator/seed/schema stay
+    // absent while binaries and tried/possible remain self-identifying.
+    let possible = suite.cases.len()
+    let campaign = CampaignEvidence {
+        binaries: campaign_fingerprints(pinned_cat, [subject_id.clone()])
+        requested: possible
+        target: possible
+        tried: tried
+        possible: possible
+        possible_exact: true
+        exhausted: false
+        incomplete: tried < possible
+    }
+    let comparison = evaluated.comparison
+    comparison.coverage = .Some(move campaign)
     VerifyOutput {
-        comparison: evaluated.comparison
+        comparison: comparison
         details: evaluated.details
         recording_json: move recording_json
     }

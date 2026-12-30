@@ -335,7 +335,7 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
         let cmp = run_axiom([
             "compare",
             "--old", "inv_apply_all",
-            "--new", "inv_dedup",
+            "--new", "inv_dedup", "--scope", "inventario", "--domain", "orders-1",
             "--schema", "tests/fixtures/input.json",
             "--catalog", "target/m08_real_cat.json",
             "--cases", "2",
@@ -406,8 +406,8 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
         let green = run_axiom([
             "verify",
             "--store", fix_store.clone(),
-            "--scope", "live",
-            "--domain", "ax-domain-1",
+            "--scope", "inventario",
+            "--domain", "orders-1",
             "--subject", "inv_dedup",
             "--catalog", "target/m08_real_cat.json",
             "--fixture-demo",
@@ -419,8 +419,8 @@ test "m08_real_binary_restart_blackbox_compare_resolve_confirm_verify_replay" {
         let red = run_axiom([
             "verify",
             "--store", fix_store.clone(),
-            "--scope", "live",
-            "--domain", "ax-domain-1",
+            "--scope", "inventario",
+            "--domain", "orders-1",
             "--subject", "inv_apply_all",
             "--catalog", "target/m08_real_cat.json",
             "--fixture-demo",

@@ -22,6 +22,34 @@ pub struct DomainError {
     pub message: str
 }
 
+// Ficha 023: explicit generator identifiers. ax-gen-1 stays reproducible forever for
+// old campaigns; new campaigns use ax-gen-2 unless the operator asks for ax-gen-1.
+pub const GENERATOR_AX_GEN_1: str = "ax-gen-1"
+pub const GENERATOR_AX_GEN_2: str = "ax-gen-2"
+
+@derive(Copy, Eq, Show)
+pub enum GeneratorKind {
+    AxGen1
+    AxGen2
+}
+
+pub fn generator_kind_tag(kind: GeneratorKind) -> str {
+    match kind {
+        .AxGen1 => GENERATOR_AX_GEN_1
+        .AxGen2 => GENERATOR_AX_GEN_2
+    }
+}
+
+pub fn parse_generator_kind(raw: str) -> Option<GeneratorKind> {
+    if raw == GENERATOR_AX_GEN_1 {
+        return .Some(.AxGen1)
+    }
+    if raw == GENERATOR_AX_GEN_2 {
+        return .Some(.AxGen2)
+    }
+    .None
+}
+
 priv fn dom_err(path: str, message: str) -> DomainError {
     DomainError { path: path.clone(), message: message.clone() }
 }
@@ -404,11 +432,12 @@ priv fn domain_cardinality_saturated(spec: DomainSpec) -> u64 {
     }
 }
 
-// Returns (target, proven_exhaustion): when the finite domain has fewer values than
-// requested, the adjusted target equals the exact cardinality and exhaustion is proven.
+// Returns (target, exhaustion_possible): for a finite domain with at most the requested
+// number of values, the target equals the exact cardinality and completion proves
+// exhaustion (whether or not the target had to be adjusted down).
 priv fn effective_generation_target(spec: DomainSpec, requested: u64) -> (u64, bool) {
     let card = domain_cardinality_saturated(spec)
-    if card < DOMAIN_CARDINALITY_CAP && card < requested {
+    if card < DOMAIN_CARDINALITY_CAP && card <= requested {
         (card, true)
     } else {
         (requested, false)
@@ -417,20 +446,29 @@ priv fn effective_generation_target(spec: DomainSpec, requested: u64) -> (u64, b
 
 @derive(Copy)
 priv struct AxGen {
-    state: u32
+    kind: GeneratorKind
+    state: u64
 }
 
+// ax-gen-1 (legacy reference generator for reproducing old campaigns).
 priv fn ax_gen_new(seed: u64) -> AxGen {
-    AxGen { state: (seed & 4294967295u64).to_u32() }
+    AxGen { kind: .AxGen1, state: seed & 4294967295u64 }
+}
+
+priv fn ax_gen_new_kind(seed: u64, kind: GeneratorKind) -> AxGen {
+    match kind {
+        .AxGen1 => AxGen { kind: .AxGen1, state: seed & 4294967295u64 }
+        .AxGen2 => AxGen { kind: .AxGen2, state: seed }
+    }
 }
 
 // Guide 04 normative ax-gen-1 word: x = (1664525*x + 1013904223) mod 2^32 using a
 // 64-bit intermediate. Seed 42 yields 1083814273, 378494188, 2479403867.
 priv fn ax_gen_next_word(mut g: AxGen) -> u32 {
-    let x = g.state.to_u64()
+    let x = g.state
     let next = (1664525u64 * x + 1013904223u64) % 4294967296u64
-    g.state = next.to_u32()
-    g.state
+    g.state = next
+    next.to_u32()
 }
 
 priv fn ax_gen_next_u64(mut g: AxGen) -> u64 {
@@ -439,10 +477,58 @@ priv fn ax_gen_next_u64(mut g: AxGen) -> u64 {
     (hi << 32u64) | lo
 }
 
-// Unbiased range sampling in [0, span). Uses rejection above floor(2^32/span)*span for
-// 32-bit spans and high-low 64-bit words with the same scheme for larger spans; the
-// remainder-zero case accepts every word (threshold 2^32 or 2^64).
+// ax-gen-2: SplitMix64 output stream (no reliance on the alternating low bit of the
+// ax-gen-1 LCG; every output bit is mixed before sampling). Seed is the 64-bit state
+// initial value and the stream is fully reproducible for the same seed.
+priv fn ax_gen2_next_u64(mut g: AxGen) -> u64 {
+    g.state = g.state.wrapping_add(0x9E3779B97F4A7C15u64)
+    let z = g.state
+    let z1 = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+// Compute 2^64 mod span without overflowing: r = 2^64 mod span by 64 modular
+// doublings of 1 (all intermediates stay < span and avoid 2*r overflow).
+priv fn two_pow_64_mod(span: u64) -> u64 {
+    let r: u64 = 1u64 % span
+    for _ in 0..64 {
+        if r >= span - r {
+            r = r - (span - r)
+        } else {
+            r = r + r
+        }
+    }
+    r
+}
+
+// Unbiased 64-bit range sampling using rejection above floor(2^64/span)*span. The
+// remainder-zero case accepts every word (threshold 2^64).
+priv fn ax_gen2_below(mut g: AxGen, span: u64) -> u64 {
+    if span <= 1u64 {
+        return 0
+    }
+    let r = two_pow_64_mod(span)
+    if r == 0u64 {
+        return ax_gen2_next_u64(mut g) % span
+    }
+    let limit = u64.MAX - (r - 1u64)
+    loop () {
+        let v = ax_gen2_next_u64(mut g)
+        if v < limit {
+            break v % span
+        }
+    }
+}
+
+// Unbiased range sampling in [0, span). ax-gen-1 uses rejection above
+// floor(2^32/span)*span for 32-bit spans and high-low 64-bit words with the same scheme
+// for larger spans; ax-gen-2 uses a mixed 64-bit stream. The remainder-zero case
+// accepts every word (threshold 2^32 or 2^64).
 priv fn ax_gen_below(mut g: AxGen, span: u64) -> u64 {
+    if g.kind == .AxGen2 {
+        return ax_gen2_below(mut g, span)
+    }
     if span <= 1u64 {
         return 0
     }
@@ -459,16 +545,7 @@ priv fn ax_gen_below(mut g: AxGen, span: u64) -> u64 {
             }
         }
     } else {
-        // Compute 2^64 mod span without overflowing: r = 2^64 mod span by 64 modular
-        // doublings of 1 (all intermediates stay < span and avoid 2*r overflow).
-        let r: u64 = 1u64 % span
-        for _ in 0..64 {
-            if r >= span - r {
-                r = r - (span - r)
-            } else {
-                r = r + r
-            }
-        }
+        let r = two_pow_64_mod(span)
         if r == 0u64 {
             return ax_gen_next_u64(mut g) % span
         }
@@ -543,14 +620,15 @@ priv fn gen_node(spec: DomainSpec, mut rng: AxGen, bias: u64) -> Value {
 }
 
 // Ordinals 0 and 1 are the structural minimum and maximum exemplars; ordinal >= 2 draws
-// from the sequential ax-gen-1 stream (each candidate consumes words from the same state).
+// from the selected sequential generator stream (each candidate consumes words from the
+// same state).
 priv fn generate_candidate(spec: DomainSpec, mut gen: AxGen, ordinal: u64) -> Value {
     let bias = if ordinal == 0 { 0u64 } else if ordinal == 1 { 1u64 } else { 2u64 }
     gen_node(spec, mut gen, bias)
 }
 
-priv fn generate_case_value(spec: DomainSpec, seed: u64, index: u64) -> Value {
-    let gen = ax_gen_new(seed)
+priv fn generate_case_value_with(spec: DomainSpec, seed: u64, generator: GeneratorKind, index: u64) -> Value {
+    let gen = ax_gen_new_kind(seed, generator)
     let v = Value.Null
     for k in 0..(index + 1) {
         v = generate_candidate(spec, mut gen, k)
@@ -558,20 +636,33 @@ priv fn generate_case_value(spec: DomainSpec, seed: u64, index: u64) -> Value {
     v
 }
 
+priv fn generate_case_value(spec: DomainSpec, seed: u64, index: u64) -> Value {
+    generate_case_value_with(spec, seed, .AxGen2, index)
+}
+
 // A07/R11-M04: generation bounded both structurally and by serialized size. When a
 // candidate exceeds MAX_JSON_BYTES, the structural minimum (bias 0) is tried; if even
 // that exceeds the limit, .None is returned and the caller must fail the campaign.
-priv fn generate_case_value_bounded(spec: DomainSpec, seed: u64, index: u64) -> Option<Value> {
-    let v = generate_case_value(spec, seed, index)
+priv fn generate_case_value_bounded_with(
+    spec: DomainSpec,
+    seed: u64,
+    generator: GeneratorKind,
+    index: u64,
+) -> Option<Value> {
+    let v = generate_case_value_with(spec, seed, generator, index)
     if canonical_json(v).len() <= MAX_JSON_BYTES {
         return .Some(move v)
     }
-    let gen = ax_gen_new(seed)
+    let gen = ax_gen_new_kind(seed, generator)
     let min_v = gen_node(spec, mut gen, 0)
     if canonical_json(min_v).len() <= MAX_JSON_BYTES {
         return .Some(move min_v)
     }
     .None
+}
+
+priv fn generate_case_value_bounded(spec: DomainSpec, seed: u64, index: u64) -> Option<Value> {
+    generate_case_value_bounded_with(spec, seed, .AxGen2, index)
 }
 
 priv fn validate_against_domain(spec: DomainSpec, v: Value) -> bool {

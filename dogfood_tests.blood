@@ -143,7 +143,7 @@ test "dogfood_canon_reference_matches_production_canonical_json" {
         let store = "target/test_dogfood_canon_store"
         let _ = try std.sys.Fs.remove_tree(store)
         let cmp = dispatch_cli([
-            "compare", "--old", "canon_ref", "--new", "canon_cur",
+            "compare", "--old", "canon_ref", "--new", "canon_cur", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "tests/fixtures/dogfood_canon_schema.json",
             "--catalog", catalog.clone(),
             "--cases", "60", "--seed", "42",

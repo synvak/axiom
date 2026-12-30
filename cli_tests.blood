@@ -711,7 +711,7 @@ test "r9_live_compare_with_many_nodes_roundtrips_evidence" {
         let out = dispatch_cli([
             "compare",
             "--old", "t1",
-            "--new", "t2",
+            "--new", "t2", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/r9_node_schema.json",
             "--catalog", "target/r9_node_catalog.json",
             "--cases", "16",
@@ -1079,7 +1079,7 @@ test "r11_m04_cli_exhaustion_note_and_adjusted_budget_precheck" {
         // Requested 2000 cases would exceed the default invocation budget (2000*6)
         // if not adjusted for the proven 2-value bool domain.
         let out = dispatch_cli([
-            "compare", "--old", "t1", "--new", "t2",
+            "compare", "--old", "t1", "--new", "t2", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/r11_bool_schema.json",
             "--catalog", "target/r11_bool_catalog.json",
             "--cases", "2000", "--seed", "42", "--format", "json",
@@ -1306,7 +1306,7 @@ test "r14_rev3_m01_store_path_trailing_slash_and_dot_do_not_bypass_dir_validatio
 
             // Write paths: live compare (evidence) and confirm-fixture (decisions).
             let cmp_live = dispatch_cli([
-                "compare", "--old", "old_inv", "--new", "new_inv",
+                "compare", "--old", "old_inv", "--new", "new_inv", "--scope", "tests", "--domain", "test-domain-1",
                 "--schema", "tests/fixtures/input.json",
                 "--catalog", "target/r14_live_cat.json",
                 "--cases", "2", "--seed", "42",
@@ -1375,9 +1375,10 @@ test "r25_audit_cli_does_not_announce_proven_exhaustion_when_incomplete" {
             "{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}",
         )?
         let out = dispatch_cli([
-            "compare", "--old", "c1", "--new", "c2",
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/r25_two_bools_schema.json",
             "--catalog", "target/r25_cat_catalog.json",
+            "--generator", "ax-gen-1",
             "--cases", "10", "--seed", "42", "--format", "json",
         ])
         assert out.exit_code == EXIT_INCONCLUSIVE
@@ -1397,12 +1398,556 @@ test "r25_audit_cli_does_not_announce_proven_exhaustion_when_incomplete" {
         assert obj_field(counts, "skipped") == .Some(Value.Int(1))
 
         let out3 = dispatch_cli([
-            "compare", "--old", "c1", "--new", "c2",
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
             "--schema", "target/r25_two_bools_schema.json",
             "--catalog", "target/r25_cat_catalog.json",
+            "--generator", "ax-gen-1",
             "--cases", "3", "--seed", "42", "--format", "json",
         ])
         assert out3.exit_code == EXIT_OK
         assert !out3.stderr.contains("proven domain exhaustion")
+    }
+}
+
+test "f03_023_ax_gen_2_text_report_coverage_and_generator_selection" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text(
+            "target/f03_023_two_bools_schema.json",
+            "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\"]}",
+        )?
+        std.sys.write_text(
+            "target/f03_023_cat.json",
+            "{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}",
+        )?
+        // E045 at the CLI: default ax-gen-2 reaches all four boolean combinations and the
+        // text report declares tried/possible and campaign identity.
+        let out = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
+            "--schema", "target/f03_023_two_bools_schema.json",
+            "--catalog", "target/f03_023_cat.json",
+            "--cases", "10", "--seed", "42", "--format", "text",
+        ])
+        assert out.exit_code == EXIT_OK
+        assert out.stderr.contains("proven domain exhaustion")
+        assert out.stderr.contains("adjusted target=4")
+        assert out.stdout.contains("coverage: tried=4 of 4 possible (exact) remaining=0")
+        assert out.stdout.contains("exhausted=yes")
+        assert out.stdout.contains("incomplete=no")
+        assert out.stdout.contains("campaign: generator=ax-gen-2")
+        assert out.stdout.contains("seed=42")
+        assert out.stdout.contains("schema_sha256=sha256:")
+        assert out.stdout.contains("binaries=c1=")
+        assert out.stdout.contains("c2=")
+
+        // report/1 JSON remains the closed schema without presentation coverage fields.
+        let as_json = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
+            "--schema", "target/f03_023_two_bools_schema.json",
+            "--catalog", "target/f03_023_cat.json",
+            "--cases", "10", "--seed", "42", "--format", "json",
+        ])
+        assert as_json.exit_code == EXIT_OK
+        let parsed = parse_strict_json(as_json.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(entries, "coverage") is .None
+        assert obj_field(entries, "status") == .Some(Value.Str("observed_ok"))
+
+        // ax-gen-1 remains selectable for old campaigns and never overclaims coverage.
+        let legacy = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
+            "--schema", "target/f03_023_two_bools_schema.json",
+            "--catalog", "target/f03_023_cat.json",
+            "--generator", "ax-gen-1",
+            "--cases", "10", "--seed", "42", "--format", "text",
+        ])
+        assert legacy.exit_code == EXIT_INCONCLUSIVE
+        assert legacy.stderr.contains("campaign incomplete")
+        assert !legacy.stderr.contains("proven domain exhaustion")
+        assert legacy.stdout.contains("coverage: tried=3 of 4 possible (exact) remaining=1")
+        assert legacy.stdout.contains("campaign: generator=ax-gen-1")
+        assert legacy.stdout.contains("exhausted=no")
+        assert legacy.stdout.contains("incomplete=yes")
+
+        let bad_gen = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
+            "--schema", "target/f03_023_two_bools_schema.json",
+            "--catalog", "target/f03_023_cat.json", "--generator", "ax-gen-9",
+        ])
+        assert bad_gen.exit_code == EXIT_REJECTED
+        assert bad_gen.stderr.contains("unsupported generator")
+        let mixed = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json",
+            "--generator", "ax-gen-1",
+        ])
+        assert mixed.exit_code == EXIT_REJECTED
+        assert mixed.stderr.contains("cannot be combined")
+        let bad_scope = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/f03_023_two_bools_schema.json",
+            "--catalog", "target/f03_023_cat.json",
+            "--scope", "bad scope!", "--domain", "test-domain-1",
+        ])
+        assert bad_scope.exit_code == EXIT_REJECTED
+        assert bad_scope.stderr.contains("--scope")
+        let bad_domain = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/f03_023_two_bools_schema.json",
+            "--catalog", "target/f03_023_cat.json",
+            "--scope", "tests", "--domain", "bad/domain",
+        ])
+        assert bad_domain.exit_code == EXIT_REJECTED
+        assert bad_domain.stderr.contains("--domain")
+        let missing_scope = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/f03_023_two_bools_schema.json",
+            "--catalog", "target/f03_023_cat.json", "--domain", "test-domain-1",
+        ])
+        assert missing_scope.exit_code == EXIT_REJECTED
+        assert missing_scope.stderr.contains("--scope")
+        let missing_domain = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/f03_023_two_bools_schema.json",
+            "--catalog", "target/f03_023_cat.json", "--scope", "tests",
+        ])
+        assert missing_domain.exit_code == EXIT_REJECTED
+        assert missing_domain.stderr.contains("--domain")
+        let scope_recorded = dispatch_cli([
+            "compare", "--recorded", "tests/fixtures/inventario.json", "--scope", "inventario",
+        ])
+        assert scope_recorded.exit_code == EXIT_REJECTED
+        assert scope_recorded.stderr.contains("cannot be combined")
+    }
+}
+
+test "e046_same_input_in_two_scopes_does_not_share_rule" {
+    provide { std.os.Libc, std.sys.Host } {
+        let store = "target/test_e046_scope_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        std.sys.write_text(
+            "target/e046_two_bools_schema.json",
+            "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\"]}",
+        )?
+        std.sys.write_text(
+            "target/e046_cat.json",
+            "{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}",
+        )?
+        std.sys.write_text(
+            "target/e046_prop.json",
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_e046\",\"scope\":\"project_a\",\"domain\":\"axes-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"c_false\",\"input\":{\"a\":false,\"b\":false},\"expected\":{\"a\":true,\"b\":true},\"status\":\"proposed\"}",
+        )?
+        let conf = dispatch_cli([
+            "confirm-fixture", "--store", store.clone(), "--proposal", "target/e046_prop.json",
+            "--event-id", "e_e046_1", "--approval-ref", "demo_e046_1", "--fixture-demo",
+        ])
+        assert conf.exit_code == EXIT_OK
+
+        // Project A owns a rule for {"a":false,"b":false}; both subjects echo the same input,
+        // so the rule makes that case a violation (3 ok + 1 violation).
+        let cmp_a = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/e046_two_bools_schema.json",
+            "--catalog", "target/e046_cat.json",
+            "--cases", "4", "--seed", "42",
+            "--scope", "project_a", "--domain", "axes-1",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert cmp_a.exit_code == EXIT_VIOLATION
+        let pa = parse_strict_json(cmp_a.stdout)?
+        let ea = match pa {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(ea, "status") == .Some(Value.Str("violation"))
+        let .Some(Value.Object(ca)) = obj_field(ea, "counts") else {
+            assert false
+            return
+        }
+        assert obj_field(ca, "ok") == .Some(Value.Int(3))
+        assert obj_field(ca, "violation") == .Some(Value.Int(1))
+
+        // Project B uses the very same input and schema in the same store: no shared rule.
+        let cmp_b = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/e046_two_bools_schema.json",
+            "--catalog", "target/e046_cat.json",
+            "--cases", "4", "--seed", "42",
+            "--scope", "project_b", "--domain", "axes-1",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert cmp_b.exit_code == EXIT_OK
+        let pb = parse_strict_json(cmp_b.stdout)?
+        let eb = match pb {
+            .Object(e) => e
+            _ => []
+        }
+        assert obj_field(eb, "status") == .Some(Value.Str("observed_ok"))
+
+        // Same scope with a different domain version must not share the rule either.
+        let cmp_domain_b = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2",
+            "--schema", "target/e046_two_bools_schema.json",
+            "--catalog", "target/e046_cat.json",
+            "--cases", "4", "--seed", "42",
+            "--scope", "project_a", "--domain", "axes-2",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert cmp_domain_b.exit_code == EXIT_OK
+        assert cmp_domain_b.stdout.contains("\"status\":\"observed_ok\"")
+        let _ = try std.sys.Fs.remove_tree(store)
+    }
+}
+
+test "f03_023_store_campaign_evidence_inspect_replay_and_verify" {
+    provide { std.os.Libc, std.sys.Host } {
+        let store = "target/test_f03_023_campaign_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        std.sys.write_text(
+            "target/f03_023_campaign_schema.json",
+            "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\"]}",
+        )?
+        std.sys.write_text(
+            "target/f03_023_campaign_cat.json",
+            "{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}",
+        )?
+        let cmp = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
+            "--schema", "target/f03_023_campaign_schema.json",
+            "--catalog", "target/f03_023_campaign_cat.json",
+            "--cases", "10", "--seed", "42",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert cmp.exit_code == EXIT_OK
+        let parsed = parse_strict_json(cmp.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = match obj_field(entries, "run_id") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        assert run_id.starts_with("run_")
+
+        // Evidence metadata itself identifies generator, seed, schema and binary digests.
+        let ins = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(),
+            "--fixture-demo", "--format", "json",
+        ])
+        assert ins.exit_code == EXIT_OK
+        let ip = parse_strict_json(ins.stdout)?
+        let ie = match ip {
+            .Object(e) => e
+            _ => []
+        }
+        let .Some(Value.Object(camp)) = obj_field(ie, "campaign") else {
+            assert false
+            return
+        }
+        assert obj_field(camp, "generator") == .Some(Value.Str("ax-gen-2"))
+        assert obj_field(camp, "seed") == .Some(Value.Int(42))
+        let schema_sha = match obj_field(camp, "schema_sha256") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        assert schema_sha.starts_with("sha256:")
+        assert schema_sha.len() == 71
+        assert obj_field(camp, "schema") is .Some(_)
+        assert obj_field(camp, "requested") == .Some(Value.Int(10))
+        assert obj_field(camp, "target") == .Some(Value.Int(4))
+        assert obj_field(camp, "tried") == .Some(Value.Int(4))
+        assert obj_field(camp, "possible") == .Some(Value.Int(4))
+        assert obj_field(camp, "possible_exact") == .Some(Value.Bool(true))
+        assert obj_field(camp, "exhausted") == .Some(Value.Bool(true))
+        assert obj_field(camp, "incomplete") == .Some(Value.Bool(false))
+        let .Some(Value.Array(bins)) = obj_field(camp, "binaries") else {
+            assert false
+            return
+        }
+        assert bins.len() == 2
+        let expected_cat = normalize_binary_digest(compute_binary_identity("/bin/cat"))
+        assert expected_cat.len() == 64
+        for bv in bins {
+            let .Object(be) = bv else {
+                assert false
+                continue
+            }
+            assert obj_field(be, "sha256") == .Some(Value.Str(expected_cat.clone()))
+        }
+
+        let ins_text = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id.clone(),
+            "--fixture-demo", "--format", "text",
+        ])
+        assert ins_text.exit_code == EXIT_OK
+        assert ins_text.stdout.contains("coverage: tried=4 of 4 possible (exact) remaining=0")
+        assert ins_text.stdout.contains("campaign: generator=ax-gen-2")
+        assert ins_text.stdout.contains("seed=42")
+        assert ins_text.stdout.contains("schema_sha256=sha256:")
+        assert ins_text.stdout.contains("binaries=c1=")
+        assert !ins_text.stdout.contains("not_exhaustive")
+
+        // Replay reconstructs the same presentation coverage without spawning processes.
+        let rep_text = dispatch_cli([
+            "replay", "--store", store.clone(), "--run", run_id.clone(),
+            "--fixture-demo", "--format", "text",
+        ])
+        assert rep_text.exit_code == EXIT_OK
+        assert rep_text.stdout.contains("processes_spawned=0")
+        assert rep_text.stdout.contains("coverage: tried=4 of 4 possible (exact) remaining=0")
+        assert rep_text.stdout.contains("campaign: generator=ax-gen-2")
+        assert rep_text.stdout.contains("seed=42")
+
+        // Verification evidence carries the verified binary fingerprint and coverage.
+        let vstore = "target/test_f03_023_verify_store"
+        let _ = try std.sys.Fs.remove_tree(vstore)
+        std.sys.write_text(
+            "target/f03_023_verify_prop.json",
+            "{\"format\":\"proposal/1\",\"proposal_id\":\"p_f03_023_v\",\"scope\":\"inventario\",\"domain\":\"orders-1\",\"policy\":\"strict-int-v1\",\"base_head\":\"genesis\",\"case_id\":\"duplicate\",\"input\":{\"initial_stock\":10,\"events\":[{\"order_id\":42,\"quantity\":3},{\"order_id\":42,\"quantity\":3}]},\"expected\":{\"stock\":7},\"status\":\"proposed\"}",
+        )?
+        std.sys.write_text(
+            "target/f03_023_verify_cat.json",
+            "{\"subjects\":[{\"id\":\"inv_dedup\",\"path\":\"target/subjects/inv_dedup\"}]}",
+        )?
+        let conf = dispatch_cli([
+            "confirm-fixture", "--store", vstore.clone(),
+            "--proposal", "target/f03_023_verify_prop.json", "--event-id", "e_f03_023_v",
+            "--approval-ref", "demo_f03_023_v", "--fixture-demo",
+        ])
+        assert conf.exit_code == EXIT_OK
+        let ver = dispatch_cli([
+            "verify", "--store", vstore.clone(), "--scope", "inventario",
+            "--domain", "orders-1", "--subject", "inv_dedup",
+            "--catalog", "target/f03_023_verify_cat.json", "--fixture-demo", "--format", "json",
+        ])
+        assert ver.exit_code == EXIT_OK
+        let vp = parse_strict_json(ver.stdout)?
+        let ve = match vp {
+            .Object(e) => e
+            _ => []
+        }
+        let vrun = match obj_field(ve, "run_id") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        let vins = dispatch_cli([
+            "inspect", "--store", vstore.clone(), "--run", vrun,
+            "--fixture-demo", "--format", "json",
+        ])
+        assert vins.exit_code == EXIT_OK
+        let vip = parse_strict_json(vins.stdout)?
+        let vie = match vip {
+            .Object(e) => e
+            _ => []
+        }
+        let .Some(Value.Object(vcamp)) = obj_field(vie, "campaign") else {
+            assert false
+            return
+        }
+        assert obj_field(vcamp, "generator") is .None
+        assert obj_field(vcamp, "seed") is .None
+        assert obj_field(vcamp, "possible_exact") == .Some(Value.Bool(true))
+        assert obj_field(vcamp, "tried") == .Some(Value.Int(1))
+        assert obj_field(vcamp, "possible") == .Some(Value.Int(1))
+        let .Some(Value.Array(vbins)) = obj_field(vcamp, "binaries") else {
+            assert false
+            return
+        }
+        assert vbins.len() == 1
+        let expected_inv = normalize_binary_digest(compute_binary_identity("target/subjects/inv_dedup"))
+        let .Object(vbe) = vbins[0] else {
+            assert false
+            return
+        }
+        assert obj_field(vbe, "subject") == .Some(Value.Str("inv_dedup"))
+        assert obj_field(vbe, "sha256") == .Some(Value.Str(expected_inv))
+        let _ = try std.sys.Fs.remove_tree(store)
+        let _ = try std.sys.Fs.remove_tree(vstore)
+    }
+}
+
+test "f03_023_forged_campaign_metadata_is_not_shown_when_case_count_mismatches" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rec_path = "target/f03_023_forged_meta_rec.json"
+        let meta_path = "target/f03_023_forged_meta_rec.meta.json"
+        std.sys.write_text(rec_path, std.sys.Fs.read_text("tests/fixtures/inventario.json")?)?
+        let schema_v = parse_strict_json("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\"]}")?
+        let schema_sha = "sha256:${sha256_hex_str(canonical_json(schema_v))}"
+        let zero = "0000000000000000000000000000000000000000000000000000000000000000"
+        let meta_raw = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 0
+            campaign: .Some(CampaignEvidence {
+                generator: .Some("ax-gen-2")
+                seed: .Some(42)
+                schema_sha256: .Some(schema_sha.clone())
+                schema: .Some(schema_v.clone())
+                binaries: [
+                    SubjectFingerprint { subject: "subj_a", sha256: zero.clone() }
+                    SubjectFingerprint { subject: "subj_b", sha256: zero.clone() }
+                ]
+                requested: 4
+                target: 4
+                tried: 4
+                possible: 4
+                possible_exact: true
+                exhausted: true
+                incomplete: false
+            })
+        })
+        // The metadata is internally valid, but the recording only contains 2 executed cases.
+        assert parse_recording_meta(meta_raw).is_some()
+        std.sys.write_text(meta_path, meta_raw)?
+        let cmp = dispatch_cli(["compare", "--recorded", rec_path.clone(), "--format", "text"])
+        assert cmp.exit_code == EXIT_NEEDS_DECISION
+        assert !cmp.stdout.contains("coverage:")
+        let rep = dispatch_cli(["replay", "--recorded", rec_path.clone(), "--format", "text"])
+        assert rep.exit_code == EXIT_INCONCLUSIVE
+        assert !rep.stdout.contains("coverage:")
+
+        // A different (but internally valid) campaign with wrong subject fingerprints is
+        // also rejected against the recording (I07: imported metadata never forges identity).
+        let input_schema_v = parse_strict_json(std.sys.Fs.read_text("tests/fixtures/input.json")?)?
+        let input_sha = "sha256:${sha256_hex_str(canonical_json(input_schema_v))}"
+        let subject_meta = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 0
+            campaign: .Some(CampaignEvidence {
+                generator: .Some("ax-gen-2")
+                seed: .Some(42)
+                schema_sha256: .Some(input_sha)
+                schema: .Some(input_schema_v)
+                binaries: [
+                    SubjectFingerprint { subject: "fake_a", sha256: zero.clone() }
+                    SubjectFingerprint { subject: "fake_b", sha256: zero.clone() }
+                ]
+                requested: 2
+                target: 2
+                tried: 2
+                possible: 2
+                possible_exact: true
+                exhausted: true
+                incomplete: false
+            })
+        })
+        assert parse_recording_meta(subject_meta).is_some()
+        std.sys.write_text(meta_path, subject_meta)?
+        let cmp_subjects = dispatch_cli(["compare", "--recorded", rec_path.clone(), "--format", "text"])
+        assert cmp_subjects.exit_code == EXIT_NEEDS_DECISION
+        assert !cmp_subjects.stdout.contains("coverage:")
+
+        // Valid subjects but a schema that does not accept the recorded inputs is rejected.
+        let wrong_schema_v = parse_strict_json("{\"type\":\"boolean\"}")?
+        let wrong_schema_sha = "sha256:${sha256_hex_str(canonical_json(wrong_schema_v))}"
+        let wrong_schema_meta = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 0
+            campaign: .Some(CampaignEvidence {
+                generator: .Some("ax-gen-2")
+                seed: .Some(42)
+                schema_sha256: .Some(wrong_schema_sha)
+                schema: .Some(wrong_schema_v)
+                binaries: [
+                    SubjectFingerprint { subject: "old_inv", sha256: zero.clone() }
+                    SubjectFingerprint { subject: "new_inv", sha256: zero.clone() }
+                ]
+                requested: 2
+                target: 2
+                tried: 2
+                possible: 2
+                possible_exact: true
+                exhausted: true
+                incomplete: false
+            })
+        })
+        assert parse_recording_meta(wrong_schema_meta).is_some()
+        std.sys.write_text(meta_path, wrong_schema_meta)?
+        let cmp_schema = dispatch_cli(["compare", "--recorded", rec_path.clone(), "--format", "text"])
+        assert cmp_schema.exit_code == EXIT_NEEDS_DECISION
+        assert !cmp_schema.stdout.contains("coverage:")
+
+        // A verification-shaped campaign cannot be attached to a compare recording.
+        let verify_meta = serialize_recording_meta(RecordingMeta {
+            store_env: .Production
+            active_rules: []
+            skipped: 0
+            campaign: .Some(CampaignEvidence {
+                binaries: [SubjectFingerprint { subject: "old_inv", sha256: zero.clone() }]
+                requested: 2
+                target: 2
+                tried: 2
+                possible: 2
+                possible_exact: true
+                exhausted: false
+                incomplete: false
+            })
+        })
+        assert parse_recording_meta(verify_meta).is_some()
+        std.sys.write_text(meta_path, verify_meta)?
+        let cmp_mode = dispatch_cli(["compare", "--recorded", rec_path.clone(), "--format", "text"])
+        assert cmp_mode.exit_code == EXIT_NEEDS_DECISION
+        assert !cmp_mode.stdout.contains("coverage:")
+
+        let _ = try std.sys.Fs.remove(rec_path)
+        let _ = try std.sys.Fs.remove(meta_path)
+    }
+}
+
+test "f03_023_requested_equals_possible_is_exhausted_and_saturated_domain_marks_not_exhaustive" {
+    provide { std.os.Libc, std.sys.Host } {
+        std.sys.write_text(
+            "target/f03_023_bools_schema.json",
+            "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\"]}",
+        )?
+        std.sys.write_text(
+            "target/f03_023_bools_cat.json",
+            "{\"subjects\":[{\"id\":\"c1\",\"path\":\"/bin/cat\"},{\"id\":\"c2\",\"path\":\"/bin/cat\"}]}",
+        )?
+        let exact = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
+            "--schema", "target/f03_023_bools_schema.json",
+            "--catalog", "target/f03_023_bools_cat.json",
+            "--cases", "4", "--seed", "42", "--format", "text",
+        ])
+        assert exact.exit_code == EXIT_OK
+        assert exact.stdout.contains("coverage: tried=4 of 4 possible (exact) remaining=0 · exhausted=yes · incomplete=no")
+        assert !exact.stderr.contains("proven domain exhaustion")
+
+        std.sys.write_text(
+            "target/f03_023_huge_schema.json",
+            "{\"type\":\"integer\",\"minimum\":0,\"maximum\":2000000000}",
+        )?
+        let store = "target/test_f03_023_saturated_store"
+        let _ = try std.sys.Fs.remove_tree(store)
+        let big = dispatch_cli([
+            "compare", "--old", "c1", "--new", "c2", "--scope", "tests", "--domain", "test-domain-1",
+            "--schema", "target/f03_023_huge_schema.json",
+            "--catalog", "target/f03_023_bools_cat.json",
+            "--cases", "5", "--seed", "42",
+            "--store", store.clone(), "--fixture-demo", "--format", "json",
+        ])
+        assert big.exit_code == EXIT_OK
+        let parsed = parse_strict_json(big.stdout)?
+        let entries = match parsed {
+            .Object(e) => e
+            _ => []
+        }
+        let run_id = match obj_field(entries, "run_id") {
+            .Some(.Str(s)) => s
+            _ => ""
+        }
+        let ins = dispatch_cli([
+            "inspect", "--store", store.clone(), "--run", run_id,
+            "--fixture-demo", "--format", "text",
+        ])
+        assert ins.exit_code == EXIT_OK
+        assert ins.stdout.contains("coverage: tried=5 of at_least=3000001 possible remaining=unknown")
+        assert ins.stdout.contains("not_exhaustive")
+        let _ = try std.sys.Fs.remove_tree(store)
     }
 }

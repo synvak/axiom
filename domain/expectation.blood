@@ -227,7 +227,9 @@ priv fn judge_evaluated_comparison(
     }
     let details = align_judgments_with_contradictions(comp, details)
     let judged_outcomes: Vec<CaseOutcome> = [d.outcome.clone() for d in details]
+    let coverage = comp.coverage.clone()
     let comparison = finalize_comparison(comp.scope, comp.domain, comp.policy, move judged_outcomes, comp.counts.skipped)
+    comparison.coverage = coverage
     ReplayJudgment {
         comparison: move comparison
         details: move details
@@ -301,6 +303,43 @@ priv fn rule_to_value(r: ExpectationRule) -> Value {
     ])
 }
 
+priv fn fingerprint_to_value(f: SubjectFingerprint) -> Value {
+    Value.Object([
+        ObjectEntry { key: "subject", value: Value.Str(f.subject.clone()) }
+        ObjectEntry { key: "sha256", value: Value.Str(f.sha256.clone()) }
+    ])
+}
+
+priv fn campaign_to_value(c: CampaignEvidence) -> Value {
+    let entries: Vec<ObjectEntry> = []
+    match c.generator {
+        .Some(g) => entries.push(ObjectEntry { key: "generator", value: Value.Str(g.clone()) })
+        .None => {}
+    }
+    match c.seed {
+        .Some(s) => entries.push(ObjectEntry { key: "seed", value: Value.Int(s.to_i64()) })
+        .None => {}
+    }
+    match c.schema_sha256 {
+        .Some(h) => entries.push(ObjectEntry { key: "schema_sha256", value: Value.Str(h.clone()) })
+        .None => {}
+    }
+    match c.schema {
+        .Some(v) => entries.push(ObjectEntry { key: "schema", value: v.clone() })
+        .None => {}
+    }
+    let bin_vals: Vec<Value> = [fingerprint_to_value(f) for f in c.binaries]
+    entries.push(ObjectEntry { key: "binaries", value: Value.Array(move bin_vals) })
+    entries.push(ObjectEntry { key: "requested", value: Value.Int(c.requested.to_i64()) })
+    entries.push(ObjectEntry { key: "target", value: Value.Int(c.target.to_i64()) })
+    entries.push(ObjectEntry { key: "tried", value: Value.Int(c.tried.to_i64()) })
+    entries.push(ObjectEntry { key: "possible", value: Value.Int(c.possible.to_i64()) })
+    entries.push(ObjectEntry { key: "possible_exact", value: Value.Bool(c.possible_exact) })
+    entries.push(ObjectEntry { key: "exhausted", value: Value.Bool(c.exhausted) })
+    entries.push(ObjectEntry { key: "incomplete", value: Value.Bool(c.incomplete) })
+    Value.Object(move entries)
+}
+
 pub fn serialize_recording_meta(meta: RecordingMeta) -> str {
     let rules_vals: Vec<Value> = [rule_to_value(r) for r in meta.active_rules]
     let entries: Vec<ObjectEntry> = [
@@ -311,7 +350,334 @@ pub fn serialize_recording_meta(meta: RecordingMeta) -> str {
     if meta.skipped > 0 {
         entries.push(ObjectEntry { key: "skipped", value: Value.Int(meta.skipped.to_i64()) })
     }
+    match meta.campaign {
+        .Some(c) => entries.push(ObjectEntry { key: "campaign", value: campaign_to_value(c) })
+        .None => {}
+    }
     canonical_json(Value.Object(move entries))
+}
+
+priv fn is_lower_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_sha256_prefixed(s: str) -> bool {
+    if !s.starts_with("sha256:") {
+        return false
+    }
+    is_lower_hex64(s[7..s.len()])
+}
+
+priv fn campaign_int_field(entries: [ObjectEntry], key: str) -> Option<u64> {
+    match obj_field(entries, key) {
+        .Some(.Int(n)) => {
+            if n < 0 {
+                .None
+            } else {
+                .Some(n.to_u64())
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_campaign_value(v: Value) -> Option<CampaignEvidence> {
+    let .Object(entries) = v else {
+        return .None
+    }
+    for e in entries {
+        if e.key != "generator"
+            && e.key != "seed"
+            && e.key != "schema_sha256"
+            && e.key != "schema"
+            && e.key != "binaries"
+            && e.key != "requested"
+            && e.key != "target"
+            && e.key != "tried"
+            && e.key != "possible"
+            && e.key != "possible_exact"
+            && e.key != "exhausted"
+            && e.key != "incomplete"
+        {
+            return .None
+        }
+    }
+    let generator: Option<str> = match obj_field(entries, "generator") {
+        .None => .None
+        .Some(.Str(g)) => {
+            if parse_generator_kind(g) is .None {
+                return .None
+            }
+            .Some(g)
+        }
+        _ => return .None
+    }
+    let seed: Option<u64> = match obj_field(entries, "seed") {
+        .None => .None
+        .Some(.Int(n)) => {
+            if n < 0 || n.to_u64() > 4294967295u64 {
+                return .None
+            }
+            .Some(n.to_u64())
+        }
+        _ => return .None
+    }
+    let schema_sha256: Option<str> = match obj_field(entries, "schema_sha256") {
+        .None => .None
+        .Some(.Str(h)) => {
+            if !is_sha256_prefixed(h) {
+                return .None
+            }
+            .Some(h)
+        }
+        _ => return .None
+    }
+    let schema: Option<Value> = match obj_field(entries, "schema") {
+        .None => .None
+        .Some(inner) => {
+            if !value_depth_ok(inner) || !value_nodes_ok(inner) {
+                return .None
+            }
+            let canon = canonical_json(inner)
+            if canon.len() > MAX_JSON_BYTES {
+                return .None
+            }
+            match try parse_domain_spec(canon) {
+                .Ok(_) => {}
+                .Err(_) => return .None
+            }
+            .Some(inner)
+        }
+    }
+    match schema {
+        .Some(s) => {
+            let .Some(h) = schema_sha256 else {
+                return .None
+            }
+            let expected = "sha256:${sha256_hex_str(canonical_json(s))}"
+            if h != expected {
+                return .None
+            }
+        }
+        .None => {
+            if schema_sha256 is .Some(_) {
+                return .None
+            }
+        }
+    }
+    // Persisted campaign evidence carries generator+seed+schema+hash together for live
+    // campaigns, or none of them for verification evidence. Mixed shapes are rejected.
+    if generator.is_some() != seed.is_some() {
+        return .None
+    }
+    if generator.is_some() != schema.is_some() {
+        return .None
+    }
+    let .Some(.Array(bin_vals)) = obj_field(entries, "binaries") else {
+        return .None
+    }
+    if bin_vals.len() == 0 || bin_vals.len() > 8 {
+        return .None
+    }
+    let binaries: Vec<SubjectFingerprint> = []
+    let seen_bins: Set<str> = Set.new()
+    for bv in bin_vals {
+        match bv {
+            .Object(be) => {
+                if be.len() != 2 {
+                    return .None
+                }
+                for e in be {
+                    if e.key != "subject" && e.key != "sha256" {
+                        return .None
+                    }
+                }
+                let sid = match obj_field(be, "subject") {
+                    .Some(.Str(s)) if is_valid_id(s) => s
+                    _ => return .None
+                }
+                let dig = match obj_field(be, "sha256") {
+                    .Some(.Str(d)) => {
+                        if !is_lower_hex64(d) && d != "unresolvable" {
+                            return .None
+                        }
+                        d
+                    }
+                    _ => return .None
+                }
+                if !seen_bins.insert(sid.clone()) {
+                    return .None
+                }
+                binaries.push(SubjectFingerprint { subject: sid, sha256: dig })
+            }
+            _ => return .None
+        }
+    }
+    let .Some(requested) = campaign_int_field(entries, "requested") else {
+        return .None
+    }
+    let .Some(target) = campaign_int_field(entries, "target") else {
+        return .None
+    }
+    let .Some(tried) = campaign_int_field(entries, "tried") else {
+        return .None
+    }
+    let .Some(possible) = campaign_int_field(entries, "possible") else {
+        return .None
+    }
+    let possible_exact = match obj_field(entries, "possible_exact") {
+        .Some(.Bool(b)) => b
+        _ => return .None
+    }
+    let exhausted = match obj_field(entries, "exhausted") {
+        .Some(.Bool(b)) => b
+        _ => return .None
+    }
+    let incomplete = match obj_field(entries, "incomplete") {
+        .Some(.Bool(b)) => b
+        _ => return .None
+    }
+    if requested == 0 || requested > MAX_REPORT_COUNT || target == 0 || target > requested || target > MAX_REPORT_COUNT || tried > target {
+        return .None
+    }
+    if possible == 0 || possible > DOMAIN_CARDINALITY_CAP {
+        return .None
+    }
+    if possible_exact {
+        if possible >= DOMAIN_CARDINALITY_CAP || tried > possible || target > possible {
+            return .None
+        }
+    } else {
+        if possible != DOMAIN_CARDINALITY_CAP {
+            return .None
+        }
+    }
+    if incomplete != (tried < target) {
+        return .None
+    }
+    if exhausted && (!possible_exact || tried != possible || incomplete) {
+        return .None
+    }
+    match schema {
+        .Some(s) => {
+            let spec_opt: Option<DomainSpec> = match try parse_domain_spec(canonical_json(s)) {
+                .Ok(sp) => .Some(sp)
+                .Err(_) => .None
+            }
+            let .Some(spec) = spec_opt else {
+                return .None
+            }
+            let card = domain_cardinality_saturated(spec)
+            let expected_exact = card < DOMAIN_CARDINALITY_CAP
+            if possible != card || possible_exact != expected_exact {
+                return .None
+            }
+            let target_info = effective_generation_target(spec, requested)
+            if target != target_info.0 {
+                return .None
+            }
+            let expected_exhausted = target_info.1 && tried == possible && !incomplete
+            if exhausted != expected_exhausted {
+                return .None
+            }
+        }
+        .None => {
+            // Verification campaigns do not generate inputs: every suite case is one
+            // possible comparison, the target equals the suite and exhaustion is never proved.
+            if requested != possible || target != possible || !possible_exact || exhausted {
+                return .None
+            }
+        }
+    }
+    .Some(CampaignEvidence {
+        generator: generator
+        seed: seed
+        schema_sha256: schema_sha256
+        schema: schema
+        binaries: move binaries
+        requested: requested
+        target: target
+        tried: tried
+        possible: possible
+        possible_exact: possible_exact
+        exhausted: exhausted
+        incomplete: incomplete
+    })
+}
+
+// Ficha 023 / I07: untrusted campaign metadata (sibling .meta.json or imported evidence)
+// must agree with the actual recording before its coverage is shown or persisted.
+pub fn campaign_matches_recording(
+    c: CampaignEvidence,
+    rec: Recording,
+    skipped: u64,
+    is_verification: bool,
+) -> bool {
+    if is_verification != c.generator.is_none() {
+        return false
+    }
+    if c.binaries.len() != rec.subjects.len() {
+        return false
+    }
+    for i in 0..c.binaries.len() {
+        if c.binaries[i].subject != rec.subjects[i] {
+            return false
+        }
+    }
+    if c.tried != rec.cases.len() {
+        return false
+    }
+    if tried_with_skipped_overflows(c.tried, skipped) || c.tried + skipped != c.target {
+        return false
+    }
+    let seen_inputs: Set<str> = Set.new()
+    for rc in rec.cases {
+        if !seen_inputs.insert(canonical_json(rc.input)) {
+            return false
+        }
+    }
+    if seen_inputs.len() != c.tried {
+        return false
+    }
+    match c.schema {
+        .Some(schema_v) => {
+            let spec_opt: Option<DomainSpec> = match try parse_domain_spec(canonical_json(schema_v)) {
+                .Ok(sp) => .Some(sp)
+                .Err(_) => .None
+            }
+            let .Some(spec) = spec_opt else {
+                return false
+            }
+            for rc in rec.cases {
+                if !validate_against_domain(spec, rc.input) {
+                    return false
+                }
+            }
+            if c.exhausted && c.tried != c.possible {
+                return false
+            }
+        }
+        .None => {
+            if c.generator.is_some() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn tried_with_skipped_overflows(tried: u64, skipped: u64) -> bool {
+    tried > u64.MAX - skipped
 }
 
 pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
@@ -323,7 +689,7 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
         .Object(entries) => {
             // B03/R3: the metadata format is closed: reject unknown keys and invalid identifiers.
             for e in entries {
-                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" && e.key != "skipped" {
+                if e.key != "format" && e.key != "store_env" && e.key != "active_rules" && e.key != "skipped" && e.key != "campaign" {
                     return .None
                 }
             }
@@ -424,10 +790,24 @@ pub fn parse_recording_meta(raw: str) -> Option<RecordingMeta> {
                     _ => return .None
                 }
             }
+            let campaign: Option<CampaignEvidence> = match obj_field(entries, "campaign") {
+                .None => .None
+                .Some(cv) => {
+                    let .Some(c) = parse_campaign_value(cv) else {
+                        return .None
+                    }
+                    // Generated live campaigns account every target case as executed or skipped.
+                    if c.generator.is_some() && c.tried + skipped != c.target {
+                        return .None
+                    }
+                    .Some(move c)
+                }
+            }
             .Some(RecordingMeta {
                 store_env: env
                 active_rules: move rules
                 skipped: skipped
+                campaign: move campaign
             })
         }
         _ => .None
