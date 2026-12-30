@@ -271,4 +271,4 @@ See [SECURITY.md](SECURITY.md) for our threat model, trust boundaries, and vulne
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, Blood verification gates (`blood check`, `blood lint`, `blood test`), and milestone workflow.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, Blood verification gates (`blood check`, `blood lint`, `blood test`), pull-request and release workflow, and the [Code of Conduct](CODE_OF_CONDUCT.md). Security reports follow [SECURITY.md](SECURITY.md).

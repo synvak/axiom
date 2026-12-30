@@ -1,0 +1,8 @@
+# Default owner for everything in the repository.
+* @Dani1lopez
+
+# Security-sensitive surfaces.
+/.github/ @Dani1lopez
+/SECURITY.md @Dani1lopez
+/.github/scripts/ @Dani1lopez
+/.github/workflows/ @Dani1lopez

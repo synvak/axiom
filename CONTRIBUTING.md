@@ -42,6 +42,21 @@ Thank you for your interest in contributing to **AXIOM**.
   GitHub environment with **Required reviewers** and a tag protection ruleset
   for `v*`, so publishing has an explicit external authorization gate.
 
+## Pull Requests, CI and Branch Protection
+
+- `main` requires a Pull Request with both required checks green
+  (`Blood Check, Lint, Test & Build` and `Detector Bench Self-Checks`),
+  up-to-date with `main`, resolved review conversations, no force-push and no
+  direct deletion.
+- PR titles must follow **Conventional Commits** (`feat(scope): summary`,
+  `fix(scope): summary`, `docs: ...`, `chore(ci): ...`) and are validated by CI.
+- Releases are protected by the `release` environment with a required reviewer
+  and by a `v*` tag ruleset.
+- Never report security vulnerabilities in a public issue; follow
+  [SECURITY.md](SECURITY.md) instead.
+- By participating you agree to follow our
+  [Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Engineering Rules
 
 - **Blood core only:** CLI, domain, application, adapters, and tests are written in Blood. Do not introduce a second core in Rust or Python.

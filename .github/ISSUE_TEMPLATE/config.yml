@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/synvak/axiom/security/advisories/new
+    about: Report vulnerabilities privately; do not open a public issue.
+  - name: Read the security policy
+    url: https://github.com/synvak/axiom/blob/main/SECURITY.md
+    about: Threat model, trust boundaries and supported reporting channels.
+  - name: Read the contribution guide
+    url: https://github.com/synvak/axiom/blob/main/CONTRIBUTING.md
+    about: Development setup, quality gates and pull-request expectations.
